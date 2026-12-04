@@ -28,13 +28,13 @@
       "language": "ru",
       "version": "medium",
       "description": "Мужской голос той же модели и того же размера, что и Ирина.",
-      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/e7229f7d33a10e145e109b886d661984201ac3c4/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
       "sha256": "f073356ebc4bd0f80c5af58df2953a5988bd5bdab1eb38635ce960b071fbefcb",
       "size_bytes": 63201294,
       "requires_ram_mb": 512,
       "extra_files": [
         {
-          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/e7229f7d33a10e145e109b886d661984201ac3c4/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx.json",
           "sha256": "667ef3117bc642c2892dff7690d8bdc8ca4228aeaa783b2dc1416df632855e0d",
           "size_bytes": 4824
         }
@@ -66,13 +66,13 @@
       "language": "ru",
       "version": "medium",
       "description": "Третий мужской голос, чуть быстрее по темпу речи.",
-      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/e7229f7d33a10e145e109b886d661984201ac3c4/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
       "sha256": "15fab56e11a097858ee115545d0f697fc2a316c41a291a5362349fb870411b0a",
       "size_bytes": 63201294,
       "requires_ram_mb": 512,
       "extra_files": [
         {
-          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/e7229f7d33a10e145e109b886d661984201ac3c4/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx.json",
           "sha256": "831c860dac0b5073eaa81610a0a638ec23d90a6cf8e5f871b4485c2cec3767c8",
           "size_bytes": 4823
         }
@@ -85,13 +85,13 @@
       "language": "en",
       "version": "medium",
       "description": "Английский голос: нужен, если помощник должен читать английский текст.",
-      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx",
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/e7229f7d33a10e145e109b886d661984201ac3c4/en/en_US/amy/medium/en_US-amy-medium.onnx",
       "sha256": "b3a6e47b57b8c7fbe6a0ce2518161a50f59a9cdd8a50835c02cb02bdd6206c18",
       "size_bytes": 63201294,
       "requires_ram_mb": 512,
       "extra_files": [
         {
-          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/e7229f7d33a10e145e109b886d661984201ac3c4/en/en_US/amy/medium/en_US-amy-medium.onnx.json",
           "sha256": "95a23eb4d42909d38df73bb9ac7f45f597dbfcde2d1bf9526fdeaf5466977d77",
           "size_bytes": 4882
         }
