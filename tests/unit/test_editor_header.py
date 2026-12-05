@@ -13,6 +13,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import textwrap
 from collections.abc import Iterator
 
 import pytest
@@ -129,6 +133,48 @@ def test_tag_chips_chip_button_removes_its_tag(app: QApplication, theme: ThemeMa
     assert button is not None
     button.click()  # крестик на чипе зовёт _remove
     assert chips.tags() == []
+
+
+def test_tag_chips_release_after_removal_survives_event_loop() -> None:
+    """Отложенное удаление кнопки после закрытия родителя не роняет Qt."""
+    code = textwrap.dedent(
+        """
+        import weakref
+        from PySide6.QtCore import QEventLoop, QTimer
+        from PySide6.QtWidgets import QApplication, QPushButton
+        from ayris.gui.theme import ThemeManager
+        from ayris.gui.widgets.editor_header import TagChips
+
+        app = QApplication([])
+        theme = ThemeManager(app)
+        theme.apply()
+        chips = TagChips(theme)
+        chips.set_tags(["кино"])
+        button = chips._chip_host.findChild(QPushButton)
+        assert button is not None
+        button.click()
+        assert chips.tags() == []
+        parent_ref = weakref.ref(chips)
+        chips.close()
+        del button, chips
+
+        loop = QEventLoop()
+        QTimer.singleShot(20, loop.quit)
+        loop.exec()
+        assert parent_ref() is None
+        """
+    )
+    # Регрессия была native abort: процесс изолирован, чтобы pytest сообщил
+    # обычное падение теста и не потерял оставшуюся очередь xdist.
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_tag_chips_rebuild_clears_old_chips(app: QApplication, theme: ThemeManager) -> None:

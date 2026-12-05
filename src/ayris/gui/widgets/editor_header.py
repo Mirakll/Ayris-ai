@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QCompleter,
     QHBoxLayout,
@@ -107,10 +107,20 @@ class TagChips(QWidget):
     def _make_chip(self, tag: str) -> QWidget:
         chip = QPushButton(f"{tag}  ✕")
         chip.setProperty("chip", True)
+        chip.setProperty("tag", tag)
         chip.setCursor(Qt.CursorShape.PointingHandCursor)
         chip.setToolTip("Убрать тег")
-        chip.clicked.connect(lambda: self._remove(tag))
+        # QObject-слот не удерживает родителя до deleteLater дочерней кнопки.
+        chip.clicked.connect(self._on_chip_clicked)
         return chip
+
+    @Slot()
+    def _on_chip_clicked(self) -> None:
+        chip = self.sender()
+        if isinstance(chip, QPushButton):
+            tag = chip.property("tag")
+            if isinstance(tag, str):
+                self._remove(tag)
 
 
 class EditorHeader(QWidget):
