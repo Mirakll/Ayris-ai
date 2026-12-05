@@ -118,13 +118,12 @@ def _microphone() -> RawDevice:
 
 
 @pytest.fixture
-def app() -> Iterator[QApplication]:
-    existing = QApplication.instance()
-    application = existing if isinstance(existing, QApplication) else QApplication([])
-    yield application
-    for widget in application.topLevelWidgets():
+def app(qapp: QApplication) -> Iterator[QApplication]:
+    # Keep the application alive across async polling tests and deferred Qt cleanup.
+    yield qapp
+    for widget in qapp.topLevelWidgets():
         widget.close()
-    application.processEvents()
+    qapp.processEvents()
 
 
 @pytest.fixture
