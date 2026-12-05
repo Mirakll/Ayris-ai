@@ -21,14 +21,15 @@ last :attr:`SegmenterSettings.pre_roll_ms` and prepends it, so recognition sees
 
 **Pauses inside a sentence are not the end of it.**  People stop for a third of
 a second mid-thought.  Only :attr:`SegmenterSettings.silence_ms` of continuous
-silence - 700 ms by default - closes a phrase, and any speech frame resets that
+silence - 800 ms by default - closes a phrase, and any speech frame resets that
 counter.
 
 **Nothing records forever.**  A microphone left next to a television would
 otherwise grow one unbounded segment until memory runs out.  At
-:attr:`SegmenterSettings.max_utterance_ms` the segment is cut and handed over
-with ``reason="max_length"``, and collection continues immediately so the
-speaker loses nothing but the seam.
+:attr:`SegmenterSettings.max_utterance_ms` the worker rejects the incomplete
+utterance and waits for continuous silence before accepting another onset.
+Standalone callers can opt into legacy chunking with ``reject_on_limit=False``;
+those chunks are not final commands.
 
 The segmenter owns its audio: it works on the frames pushed into it and needs no
 access to the capture ring buffer, which is what makes it testable against a WAV
@@ -39,12 +40,12 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from ayris.audio.ring_buffer import DEFAULT_PRE_ROLL_MS, SAMPLE_WIDTH
-from ayris.audio.vad import VadFrame, VadSettings, VadStream
+from ayris.audio.vad import FrameSplitter, VadFrame, VadSettings, VadStream
 from ayris.core.errors import AudioError
 
 if TYPE_CHECKING:
@@ -70,9 +71,9 @@ __all__ = [
 _log = logging.getLogger(__name__)
 
 #: Continuous silence that ends a phrase.  Section 8.1 offers 200-5000 ms in the
-#: settings; 700 ms is long enough for a mid-sentence pause and short enough
+#: settings; 800 ms is long enough for a mid-sentence pause and short enough
 #: that the assistant does not feel sluggish.
-DEFAULT_SILENCE_MS: Final = 700
+DEFAULT_SILENCE_MS: Final = 800
 
 #: Below this much *speech* a segment is discarded as a click or a cough.
 DEFAULT_MIN_SPEECH_MS: Final = 300
@@ -135,6 +136,9 @@ class SegmenterSettings:
     max_utterance_ms: int = DEFAULT_MAX_UTTERANCE_MS
     pre_roll_ms: int = DEFAULT_PRE_ROLL_MS
     tail_ms: int = DEFAULT_TAIL_MS
+    profile: str = "custom"
+    #: В диалоге лимит отклоняет всю реплику; утилиты могут явно резать на части.
+    reject_on_limit: bool = False
 
     def __post_init__(self) -> None:
         if self.start_frames < 1:
@@ -200,6 +204,9 @@ class SpeechSegment:
     speech_ms: int
     reason: EndReason
     accepted: bool = True
+    endpoint_silence_ms: int = 0
+    profile: str = "custom"
+    max_utterance_ms: int = DEFAULT_MAX_UTTERANCE_MS
 
     @property
     def frames(self) -> int:
@@ -299,7 +306,19 @@ class Segmenter:
     that is the audio worker's processing thread.
     """
 
-    __slots__ = ("_callbacks", "_collector", "_pre_roll", "_settings", "_state", "_stats", "_vad")
+    __slots__ = (
+        "_callbacks",
+        "_collector",
+        "_limit_silence_frames",
+        "_over_limit",
+        "_pending_settings",
+        "_pre_roll",
+        "_recording",
+        "_settings",
+        "_state",
+        "_stats",
+        "_vad",
+    )
 
     def __init__(
         self,
@@ -311,11 +330,15 @@ class Segmenter:
     ) -> None:
         self._settings = settings or SegmenterSettings()
         self._vad = stream if stream is not None else VadStream(vad_settings or VadSettings())
+        self._recording = FrameSplitter(self._vad.settings.frame_bytes)
         self._callbacks = callbacks or SegmenterCallbacks()
         self._pre_roll: deque[bytes] = deque(maxlen=self._pre_roll_capacity())
         self._collector = _Collector()
         self._state = SegmentState.IDLE
         self._stats = SegmenterStats()
+        self._pending_settings: SegmenterSettings | None = None
+        self._over_limit = False
+        self._limit_silence_frames = 0
 
     # -------------------------------------------------------------- read-only
 
@@ -328,6 +351,25 @@ class Segmenter:
     def vad(self) -> VadStream:
         """The detector feeding the state machine."""
         return self._vad
+
+    @property
+    def pending_settings(self) -> SegmenterSettings | None:
+        """Пороги следующей реплики, если текущая ещё не закончилась."""
+        return self._pending_settings
+
+    def configure_endpoint(self, settings: SegmenterSettings) -> None:
+        """Сменить профиль без FLUSH, перезапуска VAD и потери pre-roll."""
+        if self.is_speech or self._over_limit:
+            self._pending_settings = settings if settings != self._settings else None
+        else:
+            self._settings = settings
+            self._pending_settings = None
+            self._pre_roll = deque(self._pre_roll, maxlen=self._pre_roll_capacity())
+
+    def _apply_pending_endpoint(self) -> None:
+        if self._pending_settings is not None:
+            self._settings, self._pending_settings = self._pending_settings, None
+            self._pre_roll = deque(self._pre_roll, maxlen=self._pre_roll_capacity())
 
     @property
     def state(self) -> SegmentState:
@@ -364,22 +406,35 @@ class Segmenter:
 
     # ------------------------------------------------------------------ input
 
-    def push(self, pcm: bytes | bytearray | memoryview) -> tuple[SpeechSegment, ...]:
+    def push(
+        self,
+        pcm: bytes | bytearray | memoryview,
+        *,
+        recording: bytes | bytearray | memoryview | None = None,
+    ) -> tuple[SpeechSegment, ...]:
         """Feed captured audio in and collect whatever phrases it completed.
 
         Args:
             pcm: Little-endian ``int16`` mono at the detector's sample rate.
                 Any length: framing is handled inside.
+            recording: PCM тех же границ для распознавания. VAD классифицирует
+                ``pcm``, а pre-roll, речь и хвост сохраняются из ``recording``.
+                При отсутствии отдельной записи сохраняется сам ``pcm``.
 
         Returns:
             Segments closed by this block, in order.  Usually empty - a phrase
             takes many blocks - and occasionally holds two when a maximum-length
             cut is followed by the real end.
         """
+        recorded = pcm if recording is None else recording
+        if len(recorded) != len(pcm) or len(pcm) % SAMPLE_WIDTH:
+            raise AudioError("classification and recording PCM must have identical int16 bounds")
+        recordings = self._recording.push(recorded)
+        frames = self._vad.push(pcm)
         segments: list[SpeechSegment] = []
-        for frame in self._vad.push(pcm):
+        for frame, original in zip(frames, recordings, strict=True):
             self._callbacks.on_frame(frame)
-            segments.extend(self._consume(frame))
+            segments.extend(self._consume(replace(frame, pcm=original)))
         return tuple(segments)
 
     def flush(self) -> tuple[SpeechSegment, ...]:
@@ -394,9 +449,10 @@ class Segmenter:
             empty when nothing was being collected.
         """
         segments: list[SpeechSegment] = []
+        original = self._recording.flush()
         for frame in self._vad.flush():
             self._callbacks.on_frame(frame)
-            segments.extend(self._consume(frame))
+            segments.extend(self._consume(replace(frame, pcm=original)))
         forced = self._force_close(EndReason.FLUSH)
         if forced is not None:
             segments.append(forced)
@@ -405,10 +461,14 @@ class Segmenter:
     def reset(self) -> None:
         """Drop everything: the phrase in progress, the pre-roll and the stats."""
         self._vad.reset()
+        self._recording.reset()
         self._pre_roll.clear()
         self._collector.clear(0)
         self._state = SegmentState.IDLE
         self._stats = SegmenterStats()
+        self._over_limit = False
+        self._limit_silence_frames = 0
+        self._apply_pending_endpoint()
 
     def configure(
         self,
@@ -423,11 +483,15 @@ class Segmenter:
         """
         if self._state is SegmentState.SPEECH:
             self._force_close(EndReason.FLUSH)
+        self._pending_settings = None
+        self._over_limit = False
         if settings is not None:
             self._settings = settings
             self._pre_roll = deque(self._pre_roll, maxlen=self._pre_roll_capacity())
         if vad_settings is not None:
             self._vad.configure(vad_settings)
+            if self._recording.frame_bytes != vad_settings.frame_bytes:
+                self._recording = FrameSplitter(vad_settings.frame_bytes)
             self._pre_roll = deque(maxlen=self._pre_roll_capacity())
 
     # --------------------------------------------------------------- internal
@@ -444,6 +508,13 @@ class Segmenter:
     def _consume(self, frame: VadFrame) -> list[SpeechSegment]:
         """Advance the state machine by one frame."""
         self._stats = _bump(self._stats, frames=1, speech_frames=int(frame.speech))
+        if self._over_limit:
+            self._limit_silence_frames = 0 if frame.speech else self._limit_silence_frames + 1
+            if self._limit_silence_frames * self._frame_ms >= self._settings.silence_ms:
+                self._over_limit = False
+                self._limit_silence_frames = 0
+                self._apply_pending_endpoint()
+            return []
         if self._state is SegmentState.IDLE:
             return self._while_idle(frame)
         return self._while_speaking(frame)
@@ -500,6 +571,16 @@ class Segmenter:
             return [segment]
 
         if len(collector.frames) * self._frame_ms >= self._settings.max_utterance_ms:
+            if self._settings.reject_on_limit:
+                silence = collector.silence_frames
+                segment = self._close(EndReason.MAX_LENGTH)
+                self._over_limit = True
+                self._limit_silence_frames = silence
+                self._stats = _bump(self._stats, truncated=1)
+                if segment is not None:
+                    self._callbacks.on_speech_ended(segment)
+                    return [segment]
+                return []
             segment = self._cut()
             self._callbacks.on_speech_ended(segment)
             return [segment]
@@ -557,6 +638,8 @@ class Segmenter:
         self._state = SegmentState.IDLE
         self._pre_roll.clear()
         collector.clear(collector.frame_index + consumed)
+        if reason is not EndReason.MAX_LENGTH:
+            self._apply_pending_endpoint()
         if segment is None:
             return None
         self._stats = _bump(
@@ -580,15 +663,19 @@ class Segmenter:
     def _build(self, frames: list[bytes], reason: EndReason, speech_frames: int) -> SpeechSegment:
         """Assemble the segment and decide whether it is worth keeping."""
         speech_ms = speech_frames * self._frame_ms
-        accepted = speech_ms >= self._settings.min_speech_ms
+        limited = reason is EndReason.MAX_LENGTH and self._settings.reject_on_limit
+        accepted = speech_ms >= self._settings.min_speech_ms and not limited
         return SpeechSegment(
             pcm=b"".join(frames),
             sample_rate=self._vad.settings.sample_rate,
             frame_index=self._collector.frame_index,
             pre_roll_ms=self._collector.pre_roll_frames * self._frame_ms,
             speech_ms=speech_ms,
-            reason=reason if accepted else EndReason.TOO_SHORT,
+            reason=reason if accepted or limited else EndReason.TOO_SHORT,
             accepted=accepted,
+            endpoint_silence_ms=self._collector.silence_frames * self._frame_ms,
+            profile=self._settings.profile,
+            max_utterance_ms=self._settings.max_utterance_ms,
         )
 
     def __repr__(self) -> str:

@@ -41,6 +41,8 @@ from typing import TYPE_CHECKING, Any, Final, Self
 from ayris.core import errors as error_module
 from ayris.core.errors import AyrisError
 from ayris.core.models import JsonObject
+from ayris.core.pipeline_trace import TimingMark
+from ayris.core.request_scope import RequestScope, current_scope
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -86,7 +88,7 @@ __all__ = [
 
 #: Bumped whenever a message class changes shape. A mismatch is refused rather
 #: than guessed at, which only happens when a stale worker survives an update.
-PROTOCOL_VERSION: Final = 1
+PROTOCOL_VERSION: Final = 3
 
 #: Frame prefix. Short on purpose: it is paid per message.
 MAGIC: Final = b"AYW"
@@ -284,6 +286,8 @@ class Request:
     id: int
     method: str
     params: JsonObject = field(default_factory=dict)
+    trace_id: str = ""
+    scope: RequestScope = field(default_factory=current_scope)
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +299,10 @@ class Response:
     payload: Any = None
     error: ErrorInfo | None = None
     duration_ms: float = 0.0
+    trace_id: str = ""
+    timing_marks: tuple[TimingMark, ...] = ()
+    scope: RequestScope = field(default_factory=current_scope)
+    stop_requested: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +316,7 @@ class WorkerEvent:
 
     kind: str
     payload: JsonObject = field(default_factory=dict)
+    scope: RequestScope = field(default_factory=current_scope)
 
 
 @dataclass(frozen=True, slots=True)

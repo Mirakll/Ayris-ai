@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -477,14 +478,17 @@ class _FakeRegistry:
     def has(self, name: str) -> bool:
         return self._has
 
+    def get(self, name: str) -> SimpleNamespace:
+        return SimpleNamespace(meta=SimpleNamespace(is_dangerous=False))
+
     def describe_all(self) -> list[object]:
         return []
 
 
-def test_instant_answer_requires_detector_kind_and_action() -> None:
-    """Мгновенный ответ идёт только когда есть детектор, вид и действие-провайдер."""
+def test_instant_answer_uses_default_detector_and_requires_action() -> None:
+    """Штатный детектор работает без отдельной настройки; нужен зарегистрированный провайдер."""
     registry = _FakeRegistry(result=_Result(message_ru="Сейчас 14:30."))
-    assert RegistryGateway(registry).instant_answer("сколько времени") is None  # детектора нет
+    assert RegistryGateway(registry).instant_answer("сколько времени") == "Сейчас 14:30."
     quiet = RegistryGateway(registry, detect=lambda _u: "")
     assert quiet.instant_answer("просто болтаю") is None  # детектор молчит
     missing = RegistryGateway(_FakeRegistry(has=False), detect=lambda _u: "time")

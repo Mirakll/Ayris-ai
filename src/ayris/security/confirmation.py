@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from contextvars import copy_context
 from difflib import SequenceMatcher
 from typing import Protocol, TypeVar
 
@@ -53,6 +55,8 @@ class ConfirmationManager:
         self._hello = hello or WindowsHello()
 
     def __call__(self, request: ConfirmationRequest) -> ConfirmationVerdict:
+        if request.cancel is not None and request.cancel():
+            return ConfirmationVerdict.no("cancelled", user_message="Действие отменено.")
         settings = self._settings()
         if not settings.require_confirmation:
             return ConfirmationVerdict.yes()
@@ -75,7 +79,7 @@ class ConfirmationManager:
         if method is ConfirmationMethod.VOICE:
             return self._voice_verdict(request, settings)
         if method is ConfirmationMethod.PIN:
-            return self._pin_verdict(settings)
+            return self._pin_verdict(request, settings)
         if method is ConfirmationMethod.DIALOG:
             return self._dialog_verdict(request, settings.confirmation_timeout_sec)
         if method is ConfirmationMethod.BOTH:
@@ -83,7 +87,15 @@ class ConfirmationManager:
             if first.confirmed or first.reason not in {"unavailable", "timeout"}:
                 return first
             return self._dialog_verdict(request, settings.confirmation_timeout_sec)
-        hello = self._hello.verify(request.question_ru, timeout=settings.confirmation_timeout_sec)
+        completed, hello = _bounded(
+            lambda: self._hello.verify(
+                request.question_ru, timeout=settings.confirmation_timeout_sec
+            ),
+            settings.confirmation_timeout_sec,
+            cancel=request.cancel,
+        )
+        if not completed or hello is None:
+            return _interrupted(request)
         if hello.confirmed:
             return ConfirmationVerdict.yes()
         if hello.available:
@@ -116,11 +128,10 @@ class ConfirmationManager:
                     settings.confirmation_timeout_sec,
                 ),
                 settings.confirmation_timeout_sec,
+                cancel=request.cancel,
             )
         if not completed or answer is None:
-            return ConfirmationVerdict.no(
-                "timeout", user_message="Время ожидания подтверждения истекло."
-            )
+            return _interrupted(request)
         decision = _voice_decision(answer, settings.confirmation_fuzzy_threshold)
         if decision is True:
             return ConfirmationVerdict.yes()
@@ -130,7 +141,9 @@ class ConfirmationManager:
             "unclear", user_message="Подтверждение не распознано, действие отменено."
         )
 
-    def _pin_verdict(self, settings: PrivacyConfig) -> ConfirmationVerdict:
+    def _pin_verdict(
+        self, request: ConfirmationRequest, settings: PrivacyConfig
+    ) -> ConfirmationVerdict:
         if self._pin is None or self._ask_pin is None or not self._pin.configured():
             return ConfirmationVerdict.no("unavailable", user_message="ПИН-код не настроен.")
         pin = self._pin
@@ -142,11 +155,10 @@ class ConfirmationManager:
                 delay_sec=settings.confirmation_pin_delay_sec,
             ),
             settings.confirmation_timeout_sec,
+            cancel=request.cancel,
         )
         if not completed:
-            return ConfirmationVerdict.no(
-                "timeout", user_message="Время ожидания ПИН-кода истекло."
-            )
+            return _interrupted(request)
         if accepted:
             return ConfirmationVerdict.yes()
         return ConfirmationVerdict.no(
@@ -159,9 +171,11 @@ class ConfirmationManager:
                 "unavailable", user_message="Окно подтверждения недоступно."
             )
         dialog = self._dialog
-        completed, answer = _bounded(lambda: dialog(request, timeout), timeout)
+        completed, answer = _bounded(
+            lambda: dialog(request, timeout), timeout, cancel=request.cancel
+        )
         if not completed:
-            answer = None
+            return _interrupted(request)
         if answer is True:
             return ConfirmationVerdict.yes()
         reason = "timeout" if answer is None else "rejected"
@@ -204,14 +218,39 @@ def windows_dialog_prompt(request: ConfirmationRequest, timeout: float) -> bool 
         message_box_timeout = prototype(("MessageBoxTimeoutW", user32))
     except AttributeError:
         return None
-    result = message_box_timeout(
-        c_void_p(),
-        request.question_ru,
-        "Подтверждение Ayris",
-        0x00000004 | 0x00000020 | 0x00000100,
-        0,
-        max(1, round(timeout * 1000)),
-    )
+    if request.cancel is not None and request.cancel():
+        return None
+    done = threading.Event()
+    owner_thread = threading.get_native_id()
+
+    def watch_cancel() -> None:
+        while not done.wait(0.02):
+            if request.cancel is not None and request.cancel():
+                # Диалог создаётся в отдельном потоке _bounded. Адресуем только
+                # его HWND, никогда не ищем окно по общему заголовку.
+                _dismiss_confirmation_dialog(owner_thread, request.question_ru)
+
+    watcher = None
+    if request.cancel is not None:
+        watcher = threading.Thread(
+            target=watch_cancel, name="ayris-confirmation-close", daemon=True
+        )
+        watcher.start()
+    try:
+        result = message_box_timeout(
+            c_void_p(),
+            request.question_ru,
+            "Подтверждение Ayris",
+            0x00000004 | 0x00000020 | 0x00000100,
+            0,
+            max(1, round(timeout * 1000)),
+        )
+    finally:
+        done.set()
+        if watcher is not None:
+            watcher.join()
+    if request.cancel is not None and request.cancel():
+        return None
     if result == 6:
         return True
     if result == 7:
@@ -219,22 +258,87 @@ def windows_dialog_prompt(request: ConfirmationRequest, timeout: float) -> bool 
     return None
 
 
-def _bounded(call: Callable[[], _T], timeout: float) -> tuple[bool, _T | None]:
+def _dismiss_confirmation_dialog(owner_thread: int, question: str) -> None:
+    """Закрыть лишь окно подтверждения своего потока, как нажатие «Нет»."""
+    from ctypes import WINFUNCTYPE, WinDLL, create_unicode_buffer, wintypes
+
+    user32 = WinDLL("user32", use_last_error=True)
+    callback_type = WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    enum_windows = user32.EnumThreadWindows
+    enum_windows.argtypes = [wintypes.DWORD, callback_type, wintypes.LPARAM]
+    enum_windows.restype = wintypes.BOOL
+    get_text = user32.GetWindowTextW
+    get_text.argtypes = [wintypes.HWND, wintypes.LPWSTR, wintypes.INT]
+    get_text.restype = wintypes.INT
+    get_class = user32.GetClassNameW
+    get_class.argtypes = [wintypes.HWND, wintypes.LPWSTR, wintypes.INT]
+    get_class.restype = wintypes.INT
+    get_item = user32.GetDlgItem
+    get_item.argtypes = [wintypes.HWND, wintypes.INT]
+    get_item.restype = wintypes.HWND
+    post = user32.PostMessageW
+    post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    post.restype = wintypes.BOOL
+
+    def close_owned(hwnd: int, _param: int) -> bool:
+        buffer = create_unicode_buffer(max(256, len(question) + 1))
+        get_class(hwnd, buffer, len(buffer))
+        if buffer.value != "#32770":
+            return True
+        get_text(hwnd, buffer, len(buffer))
+        if buffer.value != "Подтверждение Ayris":
+            return True
+        # 0xffff — статический текст стандартного MessageBox; фильтр защищает
+        # от другого диалога, даже если id завершённого потока переиспользован.
+        label = get_item(hwnd, 0xFFFF)
+        if label:
+            get_text(label, buffer, len(buffer))
+            if buffer.value == question:
+                post(hwnd, 0x0111, 7, 0)  # WM_COMMAND / IDNO
+        return True
+
+    enum_windows(owner_thread, callback_type(close_owned), 0)
+
+
+def _interrupted(request: ConfirmationRequest) -> ConfirmationVerdict:
+    if request.cancel is not None and request.cancel():
+        return ConfirmationVerdict.no("cancelled", user_message="Действие отменено.")
+    return ConfirmationVerdict.no("timeout", user_message="Время ожидания подтверждения истекло.")
+
+
+def _bounded(
+    call: Callable[[], _T], timeout: float, *, cancel: Callable[[], bool] | None = None
+) -> tuple[bool, _T | None]:
     """Bound an integration callback even when its implementation wedges."""
     values: list[_T] = []
     failed: list[Exception] = []
+    done = threading.Event()
+    context = copy_context()
 
     def run() -> None:
         try:
             values.append(call())
         except Exception as exc:
             failed.append(exc)
+        finally:
+            done.set()
 
-    worker = threading.Thread(target=run, name="ayris-confirmation", daemon=True)
-    worker.start()
-    worker.join(max(0.0, timeout))
-    if worker.is_alive():
+    if cancel is not None and cancel():
         return False, None
+    worker = threading.Thread(
+        target=context.run, args=(run,), name="ayris-confirmation", daemon=True
+    )
+    worker.start()
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if cancel is not None and cancel():
+            return False, None
+        if done.is_set():
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, None
+        done.wait(min(0.05, remaining))
     if failed:
         return True, None
     return True, values[0] if values else None

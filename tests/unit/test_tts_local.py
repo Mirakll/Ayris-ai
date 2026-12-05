@@ -89,6 +89,7 @@ from ayris.audio.tts.sentence_split import (
 )
 from ayris.core.errors import TtsError
 from ayris.core.events import NotificationRequested
+from ayris.core.request_scope import RequestScope
 from ayris.workers.protocol import AUDIO_PARAM, open_audio
 from ayris.workers.tts_worker import EVENT_TRANSLATOR, TtsWorker, translate_tts_event
 
@@ -215,7 +216,13 @@ class FakeContext:
     def check_cancelled(self) -> None:
         return None
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
+    def emit(
+        self,
+        kind: str,
+        payload: JsonObject | None = None,
+        *,
+        scope: RequestScope | None = None,
+    ) -> None:
         self.events.append((kind, dict(payload or {})))
 
     def logger(self, suffix: str = "") -> Any:
@@ -846,6 +853,56 @@ class TestPiperEngine:
                 TtsOptions(),
             )
 
+    @pytest.mark.parametrize("threads,gpu", [(1, "cpu"), (3, "cpu"), (2, "cuda")])
+    def test_loading_honors_cpu_budget_without_replacing_vendor_session_factory(
+        self, monkeypatch, tmp_path, threads, gpu
+    ):
+        import sys
+        from types import SimpleNamespace
+
+        sessions = []
+
+        class SessionOptions:
+            def __init__(self) -> None:
+                self.entries = {}
+
+            def add_session_config_entry(self, key, value) -> None:
+                self.entries[key] = value
+
+        def factory(model, **kwargs: Any) -> object:
+            sessions.append((model, kwargs))
+            return object()
+
+        runtime = SimpleNamespace(
+            SessionOptions=SessionOptions,
+            ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL="sequential"),
+            InferenceSession=factory,
+        )
+        vendor_config = SimpleNamespace(PiperConfig=SimpleNamespace(from_dict=lambda c: c))
+        piper = SimpleNamespace(PiperVoice=lambda **kwargs: SimpleNamespace(**kwargs))
+        monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
+        monkeypatch.setitem(sys.modules, "piper.config", vendor_config)
+        monkeypatch.setattr(piper_engine, "_espeak_argument", lambda _: {})
+        model = tmp_path / "voice.onnx"
+        voice = piper_engine._load_voice(
+            piper, model, {"audio": {}}, TtsOptions(threads=threads, gpu=gpu)
+        )
+        assert voice.session is not None
+        options = sessions[0][1]["sess_options"]
+        assert options.intra_op_num_threads == threads
+        assert options.inter_op_num_threads == 1
+        assert options.execution_mode == "sequential"
+        assert options.entries == {
+            "session.intra_op.allow_spinning": "0",
+            "session.inter_op.allow_spinning": "0",
+        }
+        assert sessions[0][1]["providers"][0] == (
+            ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})
+            if gpu == "cuda"
+            else "CPUExecutionProvider"
+        )
+        assert runtime.InferenceSession is factory
+
     def test_a_voice_id_ending_in_onnx_is_not_doubled(self):
         """«Своя модель» stores the file name, so the id may already end in .onnx.
 
@@ -959,6 +1016,26 @@ class TestPiperEngine:
 class TestSileroEngine:
     """The same, for Silero."""
 
+    @pytest.mark.parametrize("factor", [0.5, 1 / 1.08, 1.0, 1.37, 2.0])
+    def test_whole_sentence_conversion_preserves_pcm(self, factor):
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from ayris.audio.capture import Resampler
+        from ayris.audio.tts.silero_engine import _resample, _tensor_to_pcm
+
+        values = np.random.default_rng(731).uniform(-1.2, 1.2, 4801).astype(np.float32)
+        tensor = SimpleNamespace(detach=lambda: SimpleNamespace(numpy=lambda: values))
+        expected = np.array(
+            [max(-32768, min(32767, int(float(v) * 32767))) for v in values], dtype="<i2"
+        ).tobytes()
+        assert _tensor_to_pcm(tensor) == expected
+        for samples in (b"", expected[:2], expected):
+            assert _resample(samples, 48000, factor) == Resampler(
+                round(48000 * factor), 48000
+            ).process(samples)
+
     def test_the_engine_is_registered_under_its_name(self):
         assert engine_class("silero").name == "silero"
 
@@ -971,6 +1048,22 @@ class TestSileroEngine:
 
     def test_the_voices_declare_a_rate(self):
         assert all(spec.sample_rate > 0 for spec in engine_class("silero").voices())
+
+    @pytest.mark.parametrize("files", [(), ("v4_ru.pt",), ("v5_ru.pt",), ("v4_ru.pt", "v5_ru.pt")])
+    def test_model_selection_matches_voice_enumeration_and_loader(self, tmp_path, files):
+        from ayris.audio.tts.silero_engine import _resolve_model_path
+
+        for name in files:
+            (tmp_path / name).write_bytes(b"model")
+        expected = tmp_path / ("v5_ru.pt" if files == ("v5_ru.pt",) else "v4_ru.pt")
+        spec = next(
+            voice for voice in engine_class("silero").voices(tmp_path) if voice.voice_id == "baya"
+        )
+        assert Path(spec.path) == expected
+        assert (
+            _resolve_model_path(VoiceSpec(engine="silero", voice_id="baya", path=str(tmp_path)))
+            == expected
+        )
 
     def test_loading_without_torch_says_what_to_install(self):
         engine = engine_class("silero")()
@@ -985,24 +1078,42 @@ class TestSileroEngine:
         with pytest.raises(TtsError):
             engine.load(VoiceSpec(engine="silero", voice_id="нет такого"), TtsOptions())
 
-    def test_a_non_ascii_model_path_without_a_short_name_is_explained(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("broken", [False, True])
+    def test_a_non_ascii_model_path_without_a_short_name_uses_a_stream(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: bool
     ):
-        """torch.package opens the file through a narrow fopen, so a Cyrillic
-        profile folder (``C:\\Users\\Артём\\…``) with 8.3 names off has to be
-        reported, not fail deep in native code - see native_path."""
-        model = tmp_path / "v4_ru.pt"
-        model.write_bytes(b"not a real package")
+        from types import SimpleNamespace
+
+        model = tmp_path / "модель.pt"
+        model.write_bytes(b"package")
+        streams = []
+
+        def importer(stream) -> SimpleNamespace:
+            streams.append(stream)
+            assert stream.read() == b"package"
+            if broken:
+                raise ValueError("broken package")
+            return SimpleNamespace(load_pickle=lambda *_: SimpleNamespace(to=lambda _: None))
+
+        torch = SimpleNamespace(
+            set_num_threads=lambda _: None,
+            device=str,
+            package=SimpleNamespace(PackageImporter=importer),
+        )
         engine = engine_class("silero")()
-        # torch is absent on CI; the path guard must fire before it is reached.
-        monkeypatch.setattr(type(engine), "_import", lambda *_a, **_k: object())
+        monkeypatch.setattr(type(engine), "_import", lambda _: torch)
         monkeypatch.setattr("ayris.audio.tts.silero_engine.native_path", lambda _p: None)
-        with pytest.raises(TtsError) as excinfo:
-            engine.load(
-                VoiceSpec(engine="silero", voice_id="baya", path=str(model)),
-                TtsOptions(),
-            )
-        assert "латин" in excinfo.value.user_message
+        voice = VoiceSpec(engine="silero", voice_id="baya", path=str(model))
+        if broken:
+            with pytest.raises(TtsError, match="broken package"):
+                engine.load(voice, TtsOptions())
+        else:
+            engine.load(voice, TtsOptions())
+            assert engine.voice is not None and engine.voice.voice_id == "baya"
+            assert engine.voice.path == str(model)
+            assert not streams[0].closed
+            engine.unload()
+        assert streams[0].closed
 
 
 class TestCoquiEngine:

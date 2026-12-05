@@ -303,9 +303,15 @@ def _audio_spec(settings: Settings) -> WorkerSpec:
             "gain": audio.gain,
             "vad_threshold": audio.vad_threshold,
             "vad_aggressiveness": audio.vad_aggressiveness,
+            "endpoint_profile": audio.endpoint_profile,
             "silence_ms": audio.silence_ms,
             "max_utterance_sec": audio.max_utterance_sec,
             "denoise": audio.denoise,
+            "aec": audio.aec,
+            "driver_aec": audio.driver_aec,
+            "aec_filter_ms": audio.aec_filter_ms,
+            "aec_alignment_ms": audio.aec_alignment_ms,
+            "aec_holdback_ms": audio.aec_holdback_ms,
             "noise_floor_db": audio.noise_floor_db,
             "wake_enabled": wake.enabled,
             "wake_engine": wake.engine,
@@ -328,6 +334,22 @@ def _audio_spec(settings: Settings) -> WorkerSpec:
             # Engine extras (e.g. model_path for the Vosk KWS fallback) ride along
             # verbatim; the audio worker feeds them into ModelSpec.options.
             "wake_options": dict(wake.options),
+            "music_model": settings.voice.stt.offline_model,
+            "output_device": settings.voice.tts.output_device,
+            "tts_volume": settings.voice.tts.volume,
+            "tts_engine": settings.voice.tts.engine,
+            "tts_voice": settings.voice.tts.voice,
+            "tts_speed": settings.voice.tts.speed,
+            "tts_pitch": settings.voice.tts.pitch,
+            "tts_threads": settings.performance.tts_threads,
+            "stt_threads": settings.performance.stt_threads,
+            "gpu": settings.performance.gpu,
+            "stt_identity": {
+                "mode": settings.voice.stt.mode,
+                "engine": settings.voice.stt.offline_engine,
+                "model": settings.voice.stt.offline_model,
+                "online": settings.voice.stt.online_provider,
+            },
         },
         # A dropped input buffer is audible and unrecoverable, so this is the one
         # worker allowed above normal priority by default.

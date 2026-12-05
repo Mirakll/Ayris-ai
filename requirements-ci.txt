@@ -37,6 +37,10 @@ pydantic-settings==2.8.1
 tomlkit==0.13.2
 keyring==25.6.0
 numpy==1.26.4
+scipy==1.15.3
+requests==2.32.3
+av==18.1.0
+yandex-music==3.2.2
 sounddevice==0.5.1
 webrtcvad-wheels==2.0.14
 httpx==0.28.1

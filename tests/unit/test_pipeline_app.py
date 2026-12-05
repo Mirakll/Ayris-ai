@@ -23,14 +23,18 @@ from ayris.audio.stt.base import STT_SAMPLE_RATE, TranscriptResult
 from ayris.core.app import Component, LifecycleStage
 from ayris.core.config import RestartScope, Settings, diff_settings
 from ayris.core.database import Database, reset_database
+from ayris.core.errors import TtsError
 from ayris.core.events import (
+    BargeInDetected,
+    CommandCompleted,
     ConfigChanged,
     EventBus,
     IntentMatched,
     SpeechEnded,
     WakeWordDetected,
+    WorkerReady,
 )
-from ayris.core.models import Command
+from ayris.core.models import Command, ExecutionResult
 from ayris.core.pipeline_app import install_pipeline
 from ayris.core.repositories import Repositories
 from ayris.core.state import StateMachine
@@ -64,6 +68,7 @@ class _FakeApp:
 @dataclass
 class _Paths:
     logs_dir: Path
+    root: Path
 
 
 @pytest.fixture
@@ -89,13 +94,24 @@ def repos(database: Database) -> Repositories:
 @pytest.fixture
 def app(bus: EventBus, repos: Repositories, tmp_path: Path) -> _FakeApp:
     profile = repos.profiles.create("Тест", activate=True)
+    # Подмена внешнего диспетчера подтверждает фактическое завершение команды.
+    # Одного IntentMatched больше недостаточно для успешного результата.
+    bus.subscribe(
+        IntentMatched,
+        lambda event: bus.publish(
+            CommandCompleted(
+                request_id=event.request_id, scope=event.scope, result=ExecutionResult.OK
+            )
+        ),
+        weak=False,
+    )
     return _FakeApp(
         bus=bus,
         state=StateMachine(bus),
         settings=Settings.model_validate({}),
         repositories=repos,
         profile=profile,
-        paths=_Paths(logs_dir=tmp_path / "logs"),
+        paths=_Paths(logs_dir=tmp_path / "logs", root=tmp_path),
     )
 
 
@@ -157,8 +173,7 @@ def test_pipeline_matches_a_typed_command_from_the_library(app: _FakeApp) -> Non
     stop = app.components[-1].stop
     try:
         result = pipeline.run_text(phrase)
-        # With no in-pipeline runner the match is handed to the dispatcher, so the
-        # pass reports success and the command goes out on the bus for it to run.
+        # Успех наступает после CommandCompleted от внешнего исполнителя.
         assert result.ok
         assert len(matched) == 1
         assert matched[0].command_id == command_id
@@ -214,13 +229,37 @@ class _FakeManager:
 
     Stands in for :class:`~ayris.workers.manager.WorkerManager` so the whole voice
     input path — wake word → phrase → recognition → match — runs without a worker
-    process, a model or a microphone. Only :meth:`call_sync` is needed: it is the
-    one method the two adapters in :mod:`ayris.core.worker_speech` reach for.
+    process, a model or a microphone. Async calls acknowledge the capture gate;
+    the speech adapters fetch segments and transcribe with :meth:`call_sync`.
     """
 
     segment: object = None
     transcript: object = None
     calls: list[tuple[str, str]] = field(default_factory=list)
+    audio_calls: list[dict[str, Any]] = field(default_factory=list)
+    audio_replies: list[object] = field(default_factory=list)
+    audio_ready: bool = True
+
+    def is_ready(self, worker: str) -> bool:
+        return worker == "audio" and self.audio_ready
+
+    def worker_generation(self, worker: str) -> int | None:
+        return None
+
+    def call(self, worker: str, method: str, params: Any = None, **_kwargs: Any) -> Future[Any]:
+        future: Future[Any] = Future()
+        if worker == "audio" and method == "voice_context":
+            payload = dict(params)
+            self.audio_calls.append(payload)
+            reply = self.audio_replies.pop(0) if self.audio_replies else payload
+            if isinstance(reply, BaseException):
+                raise reply
+            if isinstance(reply, Future):
+                return reply
+            future.set_result(reply)
+        else:
+            future.set_result({"configured": False})
+        return future
 
     def call_sync(
         self,
@@ -327,6 +366,202 @@ def test_a_text_only_pipeline_ignores_wake_words(app: _FakeApp) -> None:
             stop()
 
 
+def test_audio_worker_ready_replays_the_live_context(app: _FakeApp, request) -> None:
+    manager = _FakeManager()
+    pipeline = install_pipeline(app, manager)  # type: ignore[arg-type]
+    request.addfinalizer(app.components[-1].stop)
+    pipeline.music_state_changed({"playing": True, "track_id": "track"})
+    previous = manager.audio_calls[-1]
+    app.bus.publish(WorkerReady(worker="audio"))
+    assert manager.audio_calls[-1]["music"] is True
+    assert manager.audio_calls[-1]["enabled"] is True
+    assert manager.audio_calls[-1]["generation"] > previous["generation"]
+
+
+def test_initial_audio_context_waits_for_the_worker(app: _FakeApp, request) -> None:
+    manager = _FakeManager(audio_ready=False)
+    pipeline = install_pipeline(app, manager)  # type: ignore[arg-type]
+    request.addfinalizer(app.components[-1].stop)
+
+    with pytest.raises(TtsError):
+        pipeline.output_state_changed(True)
+    pipeline.output_state_changed(False)
+    pipeline.music_state_changed({"playing": True, "track_id": "track"})
+    assert manager.audio_calls == []
+
+    manager.audio_ready = True
+    app.bus.publish(WorkerReady(worker="audio"))
+    (context,) = manager.audio_calls
+    assert context["enabled"] is True and context["music"] is True
+    assert context["tts"] is False
+
+
+@pytest.mark.parametrize("failure", ["dispatch", "future", "wrong_ack"])
+def test_output_waits_for_the_current_capture_gate(app: _FakeApp, request, failure: str) -> None:
+    manager = _FakeManager()
+    pipeline = install_pipeline(app, manager)  # type: ignore[arg-type]
+    request.addfinalizer(app.components[-1].stop)
+    # A previous successful acknowledgement must never authorize new output.
+    pipeline.output_state_changed(True)
+    pipeline.output_state_changed(False)
+    if failure == "dispatch":
+        manager.audio_replies.append(RuntimeError("dispatch failed"))
+    elif failure == "future":
+        failed: Future[Any] = Future()
+        failed.set_exception(RuntimeError("worker failed"))
+        manager.audio_replies.append(failed)
+    else:
+        manager.audio_replies.append({"tts": False, "generation": -1})
+    with pytest.raises(TtsError):
+        pipeline.output_state_changed(True)
+    pipeline.output_state_changed(False)
+    pipeline.output_state_changed(True)
+    assert manager.audio_calls[-1]["tts"] is True
+    pipeline.output_state_changed(False)
+
+
+def test_failed_capture_update_is_retried_and_stale_failure_is_ignored(app, request) -> None:
+    manager = _FakeManager()
+    pipeline = install_pipeline(app, manager)
+    request.addfinalizer(app.components[-1].stop)
+    failed: Future[Any] = Future()
+    manager.audio_replies.append(failed)
+    pipeline.sync_audio_context()
+    failed.set_exception(RuntimeError("worker restarted"))
+    count = len(manager.audio_calls)
+    pipeline.music_state_changed({"playing": False})
+    assert len(manager.audio_calls) == count + 1
+
+    old: Future[Any] = Future()
+    manager.audio_replies.append(old)
+    pipeline.sync_audio_context()
+    pipeline.sync_audio_context()
+    count = len(manager.audio_calls)
+    old.set_exception(RuntimeError("outdated update"))
+    pipeline.music_state_changed({"playing": False})
+    assert len(manager.audio_calls) == count
+
+
+def test_render_epoch_requires_its_own_ack_and_is_replayed_after_restart(app, request):
+    manager = _FakeManager()
+    pipeline = install_pipeline(app, manager)
+    request.addfinalizer(app.components[-1].stop)
+    pipeline.output_state_changed(True)
+    pipeline.render_epoch_changed(42)
+    previous = manager.audio_calls[-1]
+    assert previous["tts"] is True and previous["render_epoch"] == 42
+    app.bus.publish(WorkerReady(worker="audio"))
+    assert manager.audio_calls[-1]["render_epoch"] == 42
+    assert manager.audio_calls[-1]["generation"] > previous["generation"]
+    # Правильные bool и generation не заменяют ACK нужной эпохи.
+    manager.audio_replies.append(
+        {
+            **manager.audio_calls[-1],
+            "generation": manager.audio_calls[-1]["generation"] + 1,
+        }
+    )
+    with pytest.raises(TtsError):
+        pipeline.render_epoch_changed(43)
+    pipeline.render_epoch_changed(43)
+    assert manager.audio_calls[-1]["render_epoch"] == 43
+    pipeline.output_state_changed(False)
+
+
+class _PendingAudioReply(Future[Any]):
+    """Фиксирует попытку ждать незавершённый ACK на вызывающем потоке."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited_before_reply = False
+
+    def result(self, timeout: float | None = None) -> Any:
+        if not self.done():
+            self.waited_before_reply = True
+            raise AssertionError("handoff блокирует вызывающий поток")
+        return super().result(timeout)
+
+
+@pytest.mark.parametrize("newer_context", [False, True])
+@pytest.mark.parametrize(
+    "reply_kind", ["accepted", "rejected", "owner", "generation", "context", "tts", "error"]
+)
+def test_barge_handoff_ack_is_async_and_belongs_to_its_session(
+    app, request, reply_kind, newer_context
+) -> None:
+    manager = _FakeManager()
+    pipeline = install_pipeline(app, manager)
+    request.addfinalizer(app.components[-1].stop)
+    pipeline.activate(source="ptt")
+    old = pipeline.scope
+    pipeline.output_state_changed(True)
+    pending = _PendingAudioReply()
+    manager.audio_replies.append(pending)
+    app.bus.publish(
+        BargeInDetected(
+            phrase="айрис",
+            confidence=0.95,
+            engine="verified",
+            scope=old,
+            input_generation=manager.audio_calls[-1]["generation"],
+            sample_position=1600,
+        )
+    )
+    new = pipeline.scope
+    payload = manager.audio_calls[-1]
+    assert new != old and new.active
+    assert pipeline._session.barge_handoff_pending
+    assert pending.waited_before_reply is False
+    assert not pending.done()
+    if newer_context:
+        pipeline.output_state_changed(False)
+        assert manager.audio_calls[-1] != payload
+    reply = {**payload, "barge_in_handoff": True}
+    if reply_kind == "rejected":
+        reply["barge_in_handoff"] = False
+    elif reply_kind == "owner":
+        reply["session_id"] = old.session_id
+    elif reply_kind == "generation":
+        reply["request_generation"] = new.generation + 1
+    elif reply_kind == "context":
+        reply["generation"] = -1
+    elif reply_kind == "tts":
+        reply["tts"] = False
+    if reply_kind == "error":
+        pending.set_exception(RuntimeError("worker restarted"))
+    else:
+        pending.set_result(reply)
+    if reply_kind == "accepted":
+        assert pipeline.scope == new
+        assert pipeline._session.barge_handoff_pending is False
+    else:
+        assert not pipeline.scope.active
+        assert pipeline.traces()[-1].outcome is ExecutionResult.CANCELLED
+
+
+def test_late_barge_handoff_ack_cannot_cancel_next_session(app, request) -> None:
+    manager = _FakeManager()
+    pipeline = install_pipeline(app, manager)
+    request.addfinalizer(app.components[-1].stop)
+    pipeline.activate(source="ptt")
+    pipeline.output_state_changed(True)
+    pending = _PendingAudioReply()
+    manager.audio_replies.append(pending)
+    app.bus.publish(
+        BargeInDetected(
+            phrase="айрис",
+            confidence=0.95,
+            scope=pipeline.scope,
+            input_generation=manager.audio_calls[-1]["generation"],
+            sample_position=1600,
+        )
+    )
+    assert pipeline._session.barge_handoff_pending
+    pipeline.activate(source="ptt")
+    current = pipeline.scope
+    pending.set_exception(RuntimeError("old handoff failed"))
+    assert pipeline.scope == current and current.active
+
+
 # --------------------------------------------------------------------------- #
 # the chat/understanding consumer (the LLM worker proxy)
 # --------------------------------------------------------------------------- #
@@ -343,6 +578,12 @@ class _LlmManager:
 
     status: object = None
     status_calls: int = 0
+
+    def is_ready(self, worker: str) -> bool:
+        return worker == "llm"
+
+    def worker_generation(self, worker: str) -> int | None:
+        return None
 
     def call(
         self,

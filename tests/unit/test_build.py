@@ -11,6 +11,8 @@ without ever spawning a compiler.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -46,12 +48,14 @@ class FakeRunner:
         build_rc: int = 0,
         smoke_rc: int = 0,
         smoke_out: str | None = None,
+        aec_ok: bool = True,
         make_exe: bool = True,
     ) -> None:
         self.dist_dir = dist_dir
         self.build_rc = build_rc
         self.smoke_rc = smoke_rc
         self.smoke_out = smoke_out
+        self.aec_ok = aec_ok
         self.make_exe = make_exe
         self.calls: list[list[str]] = []
 
@@ -70,6 +74,33 @@ class FakeRunner:
         if argv and argv[-1] == "--version":
             out = self.smoke_out if self.smoke_out is not None else f"Ayris {version_info.VERSION}"
             return subprocess.CompletedProcess(argv, self.smoke_rc, stdout=out, stderr="")
+        if "--aec-self-test" in argv:
+            backends = []
+            for backend, relative in (
+                ("speexdsp-1.2.1", "speexdsp/libspeexdsp-1.dll"),
+                ("webrtc-aec3-2.1-abi1", "webrtc/libayris-aec3.dll"),
+            ):
+                native = self.dist_dir / "resources/native" / relative
+                backends.append(
+                    {
+                        "backend": backend,
+                        "ok": self.aec_ok,
+                        "library": str(native.resolve()),
+                        "library_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
+                        "erle_db": 20,
+                        "near_end_correlation": 0.99,
+                    }
+                )
+            Path(argv[-1]).write_text(
+                json.dumps(
+                    {
+                        "ok": self.aec_ok,
+                        "backends": backends,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         # mt.exe manifest embed, or anything else.
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -213,9 +244,36 @@ def test_run_build_happy_path_produces_report_and_passes_smoke(options: BuildOpt
     assert result.report.file_count >= 2
     assert result.smoke_ok
     assert result.diff is None  # первая сборка — сравнивать не с чем
-    # ровно один вызов Nuitka и один smoke test
+    # Сборка плюс version и отдельный DSP smoke (здесь runner имитирован).
     assert sum("nuitka" in call for call in runner.calls) == 1
     assert any(call and call[-1] == "--version" for call in runner.calls)
+    assert any("--aec-self-test" in call for call in runner.calls)
+    runtime = options.dist_dir / "resources/native/speexdsp"
+    assert {path.name for path in runtime.iterdir()} == {
+        "libspeexdsp-1.dll",
+        "LICENSE",
+        "manifest.json",
+    }
+    assert any("libspeexdsp-1.dll" in entry.path for entry in result.report.files)
+
+
+@pytest.mark.unit
+def test_build_fails_smoke_when_native_processing_fails(options: BuildOptions) -> None:
+    result = run_build(options, FakeRunner(options.dist_dir, aec_ok=False))
+    assert not result.smoke_ok
+
+
+@pytest.mark.unit
+def test_build_refuses_corrupt_native_runtime(options: BuildOptions, tmp_path: Path) -> None:
+    import shutil
+    from dataclasses import replace
+
+    source = tmp_path / "project"
+    runtime = source / "resources/native/speexdsp"
+    shutil.copytree(options.project_root / "resources/native/speexdsp", runtime)
+    (runtime / "libspeexdsp-1.dll").write_bytes(b"corrupt")
+    with pytest.raises(RuntimeError, match="SHA256"):
+        run_build(replace(options, project_root=source), FakeRunner(options.dist_dir))
 
 
 @pytest.mark.unit

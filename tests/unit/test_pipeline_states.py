@@ -56,6 +56,7 @@ from ayris.core.pipeline_states import (
     PipelineTimeouts,
 )
 from ayris.core.pipeline_trace import PipelineTrace, Stage, StageTiming
+from ayris.core.request_scope import RequestScope, current_lifetime, current_scope
 from ayris.core.state import AssistantState
 
 if TYPE_CHECKING:
@@ -160,7 +161,7 @@ class TestPipelineState:
     def test_no_error_state(self) -> None:
         """Ошибочной стадии нет — из неё пришлось бы отдельно выбираться."""
         assert "ERROR" not in PipelineState.__members__
-        assert len(PipelineState) == 7
+        assert len(PipelineState) == 8
 
     def test_only_idle_is_inactive(self) -> None:
         active = [state for state in PipelineState if state.is_active]
@@ -177,7 +178,7 @@ class TestPipelineState:
         assert set(ASSISTANT_STATES) == set(PipelineState)
         assert ASSISTANT_STATES[PipelineState.RECORDING] is AssistantState.LISTENING
         assert ASSISTANT_STATES[PipelineState.EXECUTING] is AssistantState.THINKING
-        assert ASSISTANT_STATES[PipelineState.RESPONDING] is AssistantState.SPEAKING
+        assert ASSISTANT_STATES[PipelineState.RESPONDING] is AssistantState.IDLE
 
     def test_responding_is_not_busy(self) -> None:
         """Иначе barge-in был бы невозможен: озвучку и надо перебивать."""
@@ -418,6 +419,34 @@ class TestDeadlines:
         assert scheduler.pending == ()
         assert state_machine.state is PipelineState.LISTENING
 
+    def test_rearm_invalidates_same_state_same_session_deadline(self, bus: EventBus) -> None:
+        fired: list[PipelineState] = []
+        deadlines = Deadlines()
+        state_machine = PipelineStateMachine(bus, scheduler=deadlines, on_timeout=fired.append)
+        state_machine.enter(PipelineState.LISTENING, scope=RequestScope("a", 1))
+        stale = deadlines.armed[-1]
+        state_machine.arm(5)
+        current = deadlines.armed[-1]
+        stale.fire()
+        assert fired == []
+        current.fire()
+        assert fired == [PipelineState.LISTENING]
+
+    def test_request_lifetime_survives_disabled_timing(self) -> None:
+        trace = PipelineTrace(session_id="a", request_generation=7, timing_enabled=False)
+        cancelled: list[bool] = []
+        with trace.bound():
+            assert current_scope() == RequestScope("a", 7)
+            assert current_lifetime() is trace.lifetime
+            trace.lifetime.on_cancel(lambda: cancelled.append(True))
+            trace.mark("not_recorded")
+            assert trace.lifetime.cancel() is True
+            assert trace.lifetime.cancel() is False
+        trace.finish()
+        assert current_lifetime() is None
+        assert cancelled == [True]
+        assert trace.marks == []
+
     def test_close_drops_the_deadline(self, bus: EventBus) -> None:
         state_machine, scheduler = machine(bus, timeouts=PipelineTimeouts(listening=0.05))
         state_machine.enter(PipelineState.LISTENING, session_id="s")
@@ -448,7 +477,7 @@ class TestTimeouts:
     def test_defaults_are_all_positive(self) -> None:
         timeouts = PipelineTimeouts()
         for state in PipelineState:
-            if state is PipelineState.IDLE:
+            if state in {PipelineState.IDLE, PipelineState.CONFIRMING}:
                 continue
             assert timeouts.for_state(state) > 0.0, state
 
@@ -459,13 +488,33 @@ class TestTimeouts:
         settings = Settings.model_validate({"voice": {"wake": {"listen_window_sec": 8.0}}})
         assert PipelineTimeouts.from_settings(settings).listening == 8.0
 
-    def test_recording_leaves_room_for_the_silence_tail(self) -> None:
+    @pytest.mark.parametrize(
+        ("audio_input", "max_pcm_sec", "expected_timeout"),
+        [
+            ({}, 30.0, 31.2),
+            ({"endpoint_profile": "command"}, 15.0, 15.7),
+            ({"endpoint_profile": "normal"}, 30.0, 31.2),
+            ({"endpoint_profile": "dictation"}, 120.0, 121.8),
+            (
+                {
+                    "endpoint_profile": "custom",
+                    "silence_ms": 950,
+                    "max_utterance_sec": 42.0,
+                },
+                42.0,
+                42.95,
+            ),
+        ],
+        ids=["default", "command", "normal", "dictation", "custom"],
+    )
+    def test_recording_leaves_room_for_the_silence_tail(
+        self, audio_input: dict[str, object], max_pcm_sec: float, expected_timeout: float
+    ) -> None:
         """Сегментатор сам закрывает фразу; пайплайн не должен выстрелить раньше."""
-        settings = Settings()
+        settings = Settings.model_validate({"voice": {"audio_input": audio_input}})
         timeouts = PipelineTimeouts.from_settings(settings)
-        audio = settings.voice.audio_input
-        assert timeouts.recording == audio.max_utterance_sec + audio.silence_ms / 1000.0
-        assert timeouts.recording > audio.max_utterance_sec
+        assert timeouts.recording == pytest.approx(expected_timeout)
+        assert timeouts.recording > max_pcm_sec
 
     def test_stt_deadline_is_a_multiple_of_one_cloud_attempt(self) -> None:
         """Роутер в ``auto`` пробует облако, потом офлайн — одного таймаута мало."""
@@ -695,10 +744,18 @@ class TestTrace:
         assert entry.params["match_source"] == "exact"
         assert entry.params["stages_ms"] == {"stt": 240, "action": 15}
 
-    def test_history_row_of_an_empty_pass_omits_what_it_has_not_got(self) -> None:
+    def test_history_row_of_an_empty_pass_keeps_explicit_speech_state(self) -> None:
         trace = PipelineTrace(session_id="sid", clock=Clock(step=0.0))
         params = trace.to_history().params
-        assert params == {"session_id": "sid"}
+        assert params == {
+            "session_id": "sid",
+            "dialogue_outcome": "ok",
+            "response_interrupted": False,
+            "response_interruption_reason": "",
+            "spoken_fragments": [],
+            "playback_tail_unknown": False,
+            "speech_failed": False,
+        }
 
     def test_history_row_keeps_the_error(self) -> None:
         trace = PipelineTrace(session_id="sid", clock=Clock(step=0.0))

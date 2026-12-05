@@ -66,6 +66,7 @@ class SettingsTab(QWidget):
     """Shared page chrome and config binding used by tasks 48-59."""
 
     search_entries_changed = Signal()
+    save_failed = Signal(object, str)
 
     def __init__(
         self,
@@ -198,6 +199,9 @@ class SettingsTab(QWidget):
             self.load_from_config()
             self._pending.clear()
             self.dirty_label.hide()
+            self.save_failed.emit(
+                tuple(pending), "Не удалось сохранить. Восстановлены прежние значения."
+            )
             return
         self._pending.clear()
         self.dirty_label.hide()

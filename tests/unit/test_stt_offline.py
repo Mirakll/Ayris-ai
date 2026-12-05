@@ -95,6 +95,7 @@ from ayris.audio.stt.gigaam_engine import (
 from ayris.audio.stt.vosk_engine import VoskSttEngine
 from ayris.core.config import Settings
 from ayris.core.errors import SttError
+from ayris.core.request_scope import RequestScope
 from ayris.workers.base import worker_methods
 from ayris.workers.protocol import SharedAudioBlock
 from ayris.workers.registry import WorkerKind, event_translator, worker_type
@@ -265,7 +266,9 @@ class FakeContext:
     def check_cancelled(self) -> None:
         return None
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
+    def emit(
+        self, kind: str, payload: JsonObject | None = None, *, scope: RequestScope | None = None
+    ) -> None:
         self.events.append((kind, dict(payload or {})))
 
     def logger(self, suffix: str = "") -> Any:

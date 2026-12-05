@@ -101,8 +101,14 @@ def build_tts_router(app: AyrisApp, player: TtsPlayer) -> tuple[TtsRouter, Calla
         player — that stays with whoever built it.
     """
     cfg = app.settings.voice.tts
+    player.set_device(cfg.output_device)
+    player.set_raw_output(app.settings.voice.audio_input.aec == "webrtc")
     built_engine = cfg.engine
-    built_slots = _slot_key(cfg)
+    built_slots = (
+        *_slot_key(cfg),
+        app.settings.performance.tts_threads,
+        app.settings.performance.gpu,
+    )
     params = VoiceParams(
         speed=cfg.speed,
         pitch=cfg.pitch,
@@ -111,7 +117,9 @@ def build_tts_router(app: AyrisApp, player: TtsPlayer) -> tuple[TtsRouter, Calla
     )
     mode = mode_from_config(built_engine, cloud_fallback=cfg.cloud_fallback)
 
-    cloud, local = _providers(cfg)
+    cloud, local = _providers(
+        cfg, threads=app.settings.performance.tts_threads, gpu=app.settings.performance.gpu
+    )
 
     # The phrase cache turns the handful of confirmations the assistant repeats all
     # day («Готово», «Не расслышала») into a file read on their second use. It is
@@ -148,6 +156,8 @@ def build_tts_router(app: AyrisApp, player: TtsPlayer) -> tuple[TtsRouter, Calla
         # fallback toggles, the mode is recomputed from the engine actually built.
         nonlocal built_engine, built_slots
         live = app.settings.voice.tts
+        player.set_device(live.output_device)
+        player.set_raw_output(app.settings.voice.audio_input.aec == "webrtc")
         router.set_params(
             VoiceParams(
                 speed=live.speed,
@@ -159,11 +169,19 @@ def build_tts_router(app: AyrisApp, player: TtsPlayer) -> tuple[TtsRouter, Calla
         # The cache budget is a live knob: a user who drags it to 0 means "stop
         # caching now", and shrinking it trims the directory on the spot.
         cache.set_limit(live.cache_size_mb * _MB)
-        new_slots = _slot_key(live)
+        new_slots = (
+            *_slot_key(live),
+            app.settings.performance.tts_threads,
+            app.settings.performance.gpu,
+        )
         if new_slots != built_slots:
             built_slots = new_slots
             built_engine = live.engine
-            new_cloud, new_local = _providers(live)
+            new_cloud, new_local = _providers(
+                live,
+                threads=app.settings.performance.tts_threads,
+                gpu=app.settings.performance.gpu,
+            )
             router.set_providers(
                 cloud=new_cloud,
                 local=new_local,
@@ -175,7 +193,9 @@ def build_tts_router(app: AyrisApp, player: TtsPlayer) -> tuple[TtsRouter, Calla
             router.warm()
             router.preload()
             _log.info(
-                "маршрутизатор TTS пересобран вживую: движок %s, голос %s", live.engine, live.voice
+                "маршрутизатор TTS пересобран вживую: движок %s, голос %s",
+                live.engine,
+                live.voice,
             )
         else:
             router.set_mode(mode_from_config(built_engine, cloud_fallback=live.cloud_fallback))
@@ -229,7 +249,9 @@ def _slot_key(cfg: TtsConfig) -> tuple[str, str, float, str, str, str]:
     )
 
 
-def _providers(cfg: TtsConfig) -> tuple[EngineProvider | None, EngineProvider | None]:
+def _providers(
+    cfg: TtsConfig, *, threads: int = 2, gpu: str = "auto"
+) -> tuple[EngineProvider | None, EngineProvider | None]:
     """The ``(cloud, local)`` providers for the configured engine.
 
     A cloud engine is the primary voice with the bundled local one behind it; a
@@ -239,16 +261,30 @@ def _providers(cfg: TtsConfig) -> tuple[EngineProvider | None, EngineProvider | 
     """
     if is_cloud_engine(cfg.engine):
         cloud: EngineProvider | None = _cloud_provider(
-            cfg.engine, cfg.voice, cfg.credential_ref, endpoint=cfg.endpoint, model=cfg.model
+            cfg.engine,
+            cfg.voice,
+            cfg.credential_ref,
+            endpoint=cfg.endpoint,
+            model=cfg.model,
         )
         local = _local_provider(
-            _DEFAULT_LOCAL_ENGINE, _DEFAULT_LOCAL_VOICE, noise_scale=cfg.expressiveness
+            _DEFAULT_LOCAL_ENGINE,
+            _DEFAULT_LOCAL_VOICE,
+            noise_scale=cfg.expressiveness,
+            threads=threads,
+            gpu=gpu,
         )
         return cloud, local
-    local = _local_provider(cfg.engine, cfg.voice, noise_scale=cfg.expressiveness)
+    local = _local_provider(
+        cfg.engine, cfg.voice, noise_scale=cfg.expressiveness, threads=threads, gpu=gpu
+    )
     cloud = (
         _cloud_provider(
-            cfg.credential_ref, "", cfg.credential_ref, endpoint=cfg.endpoint, model=cfg.model
+            cfg.credential_ref,
+            "",
+            cfg.credential_ref,
+            endpoint=cfg.endpoint,
+            model=cfg.model,
         )
         if is_cloud_engine(cfg.credential_ref)
         else None
@@ -257,7 +293,12 @@ def _providers(cfg: TtsConfig) -> tuple[EngineProvider | None, EngineProvider | 
 
 
 def _local_provider(
-    engine_name: str, voice_id: str, *, noise_scale: float | None = None
+    engine_name: str,
+    voice_id: str,
+    *,
+    noise_scale: float | None = None,
+    threads: int = 2,
+    gpu: str = "auto",
 ) -> EngineProvider:
     """A provider that constructs and loads a local engine on first use.
 
@@ -269,7 +310,7 @@ def _local_provider(
     def provide() -> TtsEngine:
         engine = create_engine(engine_name)
         voice = _resolve_local_voice(engine_name, voice_id)
-        engine.load(voice, TtsOptions(noise_scale=noise_scale))
+        engine.load(voice, TtsOptions(noise_scale=noise_scale, threads=threads, gpu=gpu))
         return engine
 
     return provide
@@ -310,7 +351,9 @@ def _cloud_provider(
     return provide
 
 
-def _resolve_local_voice(engine_name: str, voice_id: str) -> VoiceSpec:
+def _resolve_local_voice(
+    engine_name: str, voice_id: str, *, directory: Path | None = None
+) -> VoiceSpec:
     """Resolve a configured local voice name to a spec, mirroring the worker.
 
     An enumerable voice is used as enumerated — that carries the real path,
@@ -318,7 +361,8 @@ def _resolve_local_voice(engine_name: str, voice_id: str) -> VoiceSpec:
     resolves by its own conventions, so a hand-written ``config.toml`` naming just
     ``ru_RU-irina-medium`` keeps working.
     """
-    directory = get_paths().tts_models_dir
+    if directory is None:
+        directory = get_paths().tts_models_dir
     candidate = Path(voice_id)
     for spec in engine_class(engine_name).voices(directory):
         if voice_id in {spec.voice_id, spec.path, spec.display_name}:

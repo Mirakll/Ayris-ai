@@ -35,6 +35,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
 from ayris.core.events import EventBus, PipelineStateChanged
+from ayris.core.request_scope import RequestScope
 from ayris.core.state import AssistantState
 from ayris.utils.logger import get_logger
 
@@ -50,6 +51,9 @@ __all__ = [
     "STATE_LABELS",
     "STT_TIMEOUT_FACTOR",
     "STT_TIMEOUT_FLOOR_SEC",
+    "AudioInputState",
+    "AudioOutputState",
+    "DeadlineToken",
     "ManualScheduler",
     "PipelineState",
     "PipelineStateMachine",
@@ -60,6 +64,19 @@ __all__ = [
 ]
 
 _log = get_logger(__name__)
+
+
+class AudioInputState(StrEnum):
+    DISABLED = "disabled"
+    BLOCKED = "blocked"
+    WAITING = "waiting"
+    READY = "ready"
+
+
+class AudioOutputState(StrEnum):
+    IDLE = "idle"
+    PREPARING = "preparing"
+    PLAYING = "playing"
 
 
 class PipelineState(StrEnum):
@@ -84,6 +101,7 @@ class PipelineState(StrEnum):
     TRANSCRIBING = "transcribing"
     UNDERSTANDING = "understanding"
     EXECUTING = "executing"
+    CONFIRMING = "confirming"
     RESPONDING = "responding"
 
     @property
@@ -104,6 +122,7 @@ STATE_LABELS: Final[Mapping[PipelineState, str]] = {
     PipelineState.TRANSCRIBING: "распознаю",
     PipelineState.UNDERSTANDING: "разбираю",
     PipelineState.EXECUTING: "выполняю",
+    PipelineState.CONFIRMING: "жду подтверждения",
     PipelineState.RESPONDING: "отвечаю",
 }
 
@@ -127,19 +146,33 @@ ALLOWED_TRANSITIONS: Final[Mapping[PipelineState, frozenset[PipelineState]]] = {
         {PipelineState.IDLE, PipelineState.LISTENING, PipelineState.TRANSCRIBING}
     ),
     PipelineState.TRANSCRIBING: frozenset(
-        {PipelineState.IDLE, PipelineState.UNDERSTANDING, PipelineState.RESPONDING}
+        {
+            PipelineState.IDLE,
+            PipelineState.LISTENING,
+            PipelineState.UNDERSTANDING,
+            PipelineState.RESPONDING,
+        }
     ),
     PipelineState.UNDERSTANDING: frozenset(
-        {PipelineState.IDLE, PipelineState.EXECUTING, PipelineState.RESPONDING}
+        {
+            PipelineState.IDLE,
+            PipelineState.EXECUTING,
+            PipelineState.CONFIRMING,
+            PipelineState.RESPONDING,
+        }
     ),
-    PipelineState.EXECUTING: frozenset({PipelineState.IDLE, PipelineState.RESPONDING}),
+    PipelineState.EXECUTING: frozenset(
+        {PipelineState.IDLE, PipelineState.CONFIRMING, PipelineState.RESPONDING}
+    ),
+    PipelineState.CONFIRMING: frozenset(
+        {PipelineState.IDLE, PipelineState.UNDERSTANDING, PipelineState.EXECUTING}
+    ),
     PipelineState.RESPONDING: frozenset({PipelineState.IDLE, PipelineState.LISTENING}),
 }
 
-#: What the overlay shows for each stage. Four looks for seven stages: the user
-#: has no use for the difference between «распознаю» and «разбираю» while the
-#: sphere is pulsing, and giving each stage its own animation would make the
-#: overlay flicker three times per request.
+#: Совместимое состояние UI без активного аудиовыхода. Координатор отдельно
+#: показывает THINKING при подготовке речи и SPEAKING при воспроизведении:
+#: сама стадия RESPONDING не доказывает, что в динамиках есть звук.
 ASSISTANT_STATES: Final[Mapping[PipelineState, AssistantState]] = {
     PipelineState.IDLE: AssistantState.IDLE,
     PipelineState.LISTENING: AssistantState.LISTENING,
@@ -147,7 +180,8 @@ ASSISTANT_STATES: Final[Mapping[PipelineState, AssistantState]] = {
     PipelineState.TRANSCRIBING: AssistantState.THINKING,
     PipelineState.UNDERSTANDING: AssistantState.THINKING,
     PipelineState.EXECUTING: AssistantState.THINKING,
-    PipelineState.RESPONDING: AssistantState.SPEAKING,
+    PipelineState.CONFIRMING: AssistantState.THINKING,
+    PipelineState.RESPONDING: AssistantState.IDLE,
 }
 
 #: States in which a second activation is not a fresh request. ``RESPONDING`` is
@@ -159,6 +193,7 @@ BUSY_STATES: Final[frozenset[PipelineState]] = frozenset(
         PipelineState.TRANSCRIBING,
         PipelineState.UNDERSTANDING,
         PipelineState.EXECUTING,
+        PipelineState.CONFIRMING,
     }
 )
 
@@ -212,10 +247,7 @@ class PipelineTimeouts:
             # The segmenter stops the phrase itself at max_utterance_sec; this is
             # the same number plus the silence it waits for, so the pipeline
             # never fires first and orphans a segment that was about to arrive.
-            recording=(
-                settings.voice.audio_input.max_utterance_sec
-                + settings.voice.audio_input.silence_ms / 1000.0
-            ),
+            recording=settings.voice.audio_input.endpoint_rules.recording_timeout_sec,
             transcribing=stt,
             understanding=settings.ai.request_timeout_sec,
         )
@@ -334,8 +366,11 @@ class PipelineStateMachine:
     __slots__ = (
         "_bus",
         "_lock",
+        "_on_deadline",
         "_on_timeout",
+        "_revision",
         "_scheduler",
+        "_scope",
         "_session_id",
         "_state",
         "_timer",
@@ -348,11 +383,15 @@ class PipelineStateMachine:
         *,
         timeouts: PipelineTimeouts | None = None,
         on_timeout: Callable[[PipelineState], None] | None = None,
+        on_deadline: Callable[[DeadlineToken], None] | None = None,
         scheduler: Scheduler | None = None,
     ) -> None:
         self._bus = bus
         self.timeouts: PipelineTimeouts = timeouts if timeouts is not None else PipelineTimeouts()
         self._on_timeout = on_timeout
+        self._on_deadline = on_deadline
+        self._scope = RequestScope()
+        self._revision = 0
         self._scheduler: Scheduler = scheduler if scheduler is not None else ThreadScheduler()
         self._lock = threading.RLock()
         self._state = PipelineState.IDLE
@@ -391,6 +430,8 @@ class PipelineStateMachine:
         session_id: str = "",
         detail: str = "",
         force: bool = False,
+        scope: RequestScope | None = None,
+        arm: bool = True,
     ) -> bool:
         """Move to ``target``, arm its deadline and publish the change.
 
@@ -407,9 +448,12 @@ class PipelineStateMachine:
         """
         with self._lock:
             previous = self._state
-            if target is previous:
+            next_scope = scope or RequestScope(
+                session_id or self._session_id, self._scope.generation
+            )
+            if target is previous and next_scope == self._scope and not force:
                 return False
-            if not force and target not in ALLOWED_TRANSITIONS[previous]:
+            if not force and target is not previous and target not in ALLOWED_TRANSITIONS[previous]:
                 _log.debug("переход %s → %s отклонён", previous.value, target.value)
                 return False
             if target is PipelineState.IDLE:
@@ -417,12 +461,14 @@ class PipelineStateMachine:
             elif session_id:
                 self._session_id = session_id
             self._state = target
+            self._scope = RequestScope() if target is PipelineState.IDLE else next_scope
             current_session = self._session_id
             self._disarm_locked()
             deadline = self.timeouts.for_state(target)
-            if deadline > 0.0:
+            token = DeadlineToken(target, self._scope, self._revision)
+            if arm and deadline > 0.0:
                 self._timer = self._scheduler.call_later(
-                    deadline, lambda: self._fire_timeout(target, current_session)
+                    deadline, lambda: self._fire_timeout(token)
                 )
 
         _log.debug("пайплайн: %s → %s", previous.value, target.value)
@@ -432,13 +478,18 @@ class PipelineStateMachine:
                 previous=previous,
                 session_id=current_session,
                 detail=detail,
+                scope=next_scope,
             )
         )
         return True
 
     def to_idle(self, *, detail: str = "") -> bool:
         """Return to ``IDLE`` from any stage and drop the pending deadline."""
-        return self.enter(PipelineState.IDLE, detail=detail, force=True)
+        with self._lock:
+            if self._state is PipelineState.IDLE:
+                self._disarm_locked()
+                return False
+            return self.enter(PipelineState.IDLE, detail=detail, force=True)
 
     def disarm(self) -> None:
         """Cancel the pending deadline without changing the stage.
@@ -448,6 +499,21 @@ class PipelineStateMachine:
         """
         with self._lock:
             self._disarm_locked()
+
+    def arm(self, timeout: float | None = None) -> None:
+        """Начать отсчёт текущей стадии после фактической готовности входа."""
+        with self._lock:
+            self._disarm_locked()
+            token = DeadlineToken(self._state, self._scope, self._revision)
+            deadline = self.timeouts.for_state(self._state) if timeout is None else timeout
+            if deadline > 0.0:
+                self._timer = self._scheduler.call_later(
+                    deadline, lambda: self._fire_timeout(token)
+                )
+
+    def is_current(self, token: DeadlineToken) -> bool:
+        with self._lock:
+            return token == DeadlineToken(self._state, self._scope, self._revision)
 
     def apply_timeouts(self, timeouts: PipelineTimeouts) -> None:
         """Adopt new deadlines. Takes effect from the next stage, not this one."""
@@ -459,19 +525,33 @@ class PipelineStateMachine:
         self.disarm()
 
     def _disarm_locked(self) -> None:
+        self._revision += 1
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
 
-    def _fire_timeout(self, state: PipelineState, session_id: str) -> None:
+    def _fire_timeout(self, token: DeadlineToken) -> None:
         with self._lock:
-            if self._state is not state or self._session_id != session_id:
+            if not self.is_current(token):
                 return
             self._timer = None
             callback = self._on_timeout
-        _log.warning("таймаут стадии %s (сессия %s)", state.value, session_id or "—")
-        if callback is not None:
-            callback(state)
+        _log.warning(
+            "таймаут стадии %s (сессия %s)", token.state.value, token.scope.session_id or "—"
+        )
+        if self._on_deadline is not None:
+            self._on_deadline(token)
+        elif callback is not None:
+            callback(token.state)
 
     def __repr__(self) -> str:
         return f"PipelineStateMachine({self.state.value}, session={self.session_id or '—'})"
+
+
+@dataclass(frozen=True, slots=True)
+class DeadlineToken:
+    """Снимок конкретного входа в стадию; повторный вход инвалидирует таймер."""
+
+    state: PipelineState
+    scope: RequestScope
+    revision: int

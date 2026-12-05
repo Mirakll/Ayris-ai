@@ -42,7 +42,8 @@ from types import MethodType
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from ayris.core.config import ConfigChanged as SettingsDiff
-from ayris.core.models import JsonObject, utc_now
+from ayris.core.models import ExecutionResult, JsonObject, utc_now
+from ayris.core.request_scope import RequestScope, current_scope
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -72,11 +73,15 @@ __all__ = [
     "AgentStepStarted",
     "AgentTurnFinished",
     "AssistantReplied",
+    "AudioInputReady",
     "AudioLevelChanged",
+    "BargeInDetected",
     "CancelRequested",
+    "CommandCompleted",
     "CommandReloaded",
     "CommandsChanged",
     "ConfigChanged",
+    "ConfirmationWaiting",
     "DebugFinished",
     "DebugPaused",
     "DebugStepFinished",
@@ -104,6 +109,7 @@ __all__ = [
     "ModelDownloadProgress",
     "ModelDownloadStarted",
     "ModelRemoved",
+    "MusicCommandDetected",
     "NotificationRequested",
     "OnlineStatusChanged",
     "OpenCommandRequested",
@@ -113,6 +119,7 @@ __all__ = [
     "ProfileSwitchRequested",
     "PttPressed",
     "PttReleased",
+    "RequestStopCompleted",
     "SpeechEnded",
     "SpeechStarted",
     "TimerFired",
@@ -124,6 +131,7 @@ __all__ = [
     "WakeUp",
     "WakeWordDetected",
     "WorkerCrashed",
+    "WorkerReady",
     "WorkerRestarted",
 ]
 
@@ -159,6 +167,7 @@ class Event:
     """
 
     at: datetime = field(default_factory=utc_now)
+    scope: RequestScope = field(default_factory=current_scope)
 
     @property
     def name(self) -> str:
@@ -178,6 +187,41 @@ class WakeWordDetected(Event):
     phrase: str
     confidence: float = 0.0
     engine: str = ""
+    monotonic_ns: int = 0
+    sample_position: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BargeInDetected(Event):
+    """Проверенное обращение на пригодном AEC-сигнале во время ответа.
+
+    Scope принадлежит прерываемому ответу. Координаты вместе с поколением
+    входа адресуют сохранённую аудиоворкером новую реплику.
+    """
+
+    phrase: str
+    confidence: float = 0.0
+    engine: str = ""
+    input_generation: int = -1
+    monotonic_ns: int = 0
+    sample_position: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class MusicCommandDetected(Event):
+    """A verified playback shortcut; it never activates a conversation."""
+
+    phrase: str
+    confidence: float = 0.0
+    generation: int = 0
+    monotonic_ns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class AudioInputReady(Event):
+    """Capture has accepted a fresh frame after applying this input context."""
+
+    generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +242,10 @@ class SpeechStarted(Event):
     """VAD detected the start of an utterance."""
 
     source: str = "vad"
+    monotonic_ns: int = 0
+    sample_position: int = 0
+    endpoint_profile: str = ""
+    recording_timeout_sec: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +254,18 @@ class SpeechEnded(Event):
 
     duration_ms: int = 0
     reason: str = "silence"
+    segment_id: int = 0
+    monotonic_ns: int = 0
+    sample_position: int = 0
+    endpoint_silence_ms: int | None = None
+    start_position: int | None = None
+    end_position: int | None = None
+    endpoint_profile: str = ""
+    max_utterance_ms: int = 0
+    #: Во время проверки имени уже накопилось продолжение; STT ждёт его целиком.
+    handoff_pending: bool = False
+    #: Часть проверенного обращения; даже короткий фрагмент сохраняет слова.
+    handoff_replay: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +299,16 @@ class IntentMatched(Event):
     source: str = "exact"
     slots: JsonObject = field(default_factory=dict)
     request_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CommandCompleted(Event):
+    """Диспетчер закончил команду, включая отказы запуска и звуки макроса."""
+
+    request_id: str = ""
+    result: ExecutionResult = ExecutionResult.ERROR
+    detail: str = ""
+    error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,6 +543,10 @@ class TtsFinished(Event):
     reason: str = "completed"
     text: str = ""
     request_id: str = ""
+    #: Полностью доигранные фрагменты, подтверждённые выводом, не фактом write.
+    spoken_fragments: tuple[str, ...] = ()
+    #: Часть ответа могла остаться в буфере/оборваться; слова не угадываются.
+    playback_tail_unknown: bool = False
 
     @property
     def interrupted(self) -> bool:
@@ -570,6 +644,32 @@ class CancelRequested(Event):
     """
 
     reason: str = ""
+    # Завершённый ход уступает место следующему: остановить его поздние эффекты
+    # и озвучку, сохранив вопрос, на который пользователь сейчас отвечает.
+    completed_turn: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RequestStopCompleted(Event):
+    """RPC завершился после запроса остановки; outcome сообщает фактический исход.
+
+    completed означает, что обработчик успел завершиться, а не откат действия.
+    worker_lost означает потерю процесса: исход побочного эффекта неизвестен.
+    """
+
+    worker: str = ""
+    rpc_id: int = 0
+    outcome: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmationWaiting(Event):
+    """Ожидание решения пользователя в пределах конкретной попытки действия."""
+
+    active: bool = True
+    request_id: str = ""
+    timeout_sec: float = 30.0
+    confirmation_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -816,6 +916,13 @@ class WorkerCrashed(Event):
     exit_code: int | None = None
     error: str = ""
     restarts: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerReady(Event):
+    """A worker can accept calls, including after its first startup."""
+
+    worker: str
 
 
 @dataclass(frozen=True, slots=True)

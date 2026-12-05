@@ -42,10 +42,12 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import wave
 from array import array
 from pathlib import Path
 from time import perf_counter, sleep
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
 
 import pytest
@@ -1102,6 +1104,50 @@ class TestStats:
             detector.stop()
         assert stats.dropped > 0
 
+    def test_ten_ms_capture_survives_name_continuation_and_verification(self) -> None:
+        """Пока имя проверяется, очередь сохраняет каждый следующий PCM-блок."""
+        entered, release = threading.Event(), threading.Event()
+        processed: list[bytes] = []
+
+        class RecordingEngine(ScriptedEngine):
+            @property
+            def frame_samples(self) -> int:
+                return 1280
+
+            def process(self, frame: bytes) -> WakeDetection | None:
+                processed.append(frame)
+                return super().process(frame)
+
+        def verify(_detection: WakeDetection) -> None:
+            entered.set()
+            assert release.wait(3)
+
+        detector = WakeWordDetector(
+            WakeWordSettings(phrases=(WakePhrase(AYRIS),)),
+            WakeWordCallbacks(on_detected=verify),
+            engine=RecordingEngine({0: {AYRIS: 0.99}}),
+        )
+        # 80 мс кандидата; затем 600 мс продолжения имени, 180 мс
+        # распознавания и 20 мс запаса. Events исключают гонку с потоком.
+        blocks = [array("h", [index] * 160).tobytes() for index in range(88)]
+        detector.start()
+        try:
+            for block in blocks[:8]:
+                detector.push(block)
+            assert entered.wait(3)
+            for block in blocks[8:]:
+                detector.push(block)
+            assert detector.stats.dropped == 0
+            release.set()
+            deadline = perf_counter() + 3
+            while detector.stats.frames < 11 and perf_counter() < deadline:
+                sleep(0.01)
+            assert detector.stats.frames == 11
+            assert b"".join(processed) == b"".join(blocks)
+        finally:
+            release.set()
+            detector.stop()
+
     def test_engine_name_reported(self) -> None:
         engine = ScriptedEngine()
         detector = _detector(engine, phrases=(WakePhrase(AYRIS),))
@@ -1310,6 +1356,77 @@ class TestWorkerWiring:
         settings = _wake_settings_from_params({"wake_engine": "vosk"})
         assert settings.engine == "vosk"
 
+    def test_selected_vosk_finds_installed_stt_model(self, tmp_path, monkeypatch) -> None:
+        root = tmp_path / "models"
+        installed = root / "vosk-model-small-ru"
+        (installed / "am").mkdir(parents=True)
+        monkeypatch.setattr(
+            "ayris.workers.audio_worker.get_paths",
+            lambda: SimpleNamespace(stt_models_dir=root, wake_models_dir=root),
+        )
+        settings = _wake_settings_from_params({"wake_engine": "vosk"})
+        assert settings.options["model_path"] == str(installed)
+
+    @pytest.mark.parametrize("directory", ["vosk", "kws", "stt", "am"])
+    def test_selected_vosk_preserves_wake_directory_precedence(
+        self, directory, tmp_path, monkeypatch
+    ) -> None:
+        wake = tmp_path / "wake"
+        (wake / directory).mkdir(parents=True)
+        stt = tmp_path / "stt"
+        (stt / "installed" / "am").mkdir(parents=True)
+        monkeypatch.setattr(
+            "ayris.workers.audio_worker.get_paths",
+            lambda: SimpleNamespace(stt_models_dir=stt, wake_models_dir=wake),
+        )
+
+        def unexpected(_params) -> None:
+            raise AssertionError("An existing wake model must take precedence over STT")
+
+        monkeypatch.setattr("ayris.workers.audio_worker._music_model_path", unexpected)
+        settings = _wake_settings_from_params({"wake_engine": "vosk"})
+        assert settings.models_dir == wake
+        assert settings.options == {}
+
+    def test_selected_vosk_without_a_model_keeps_clear_load_error(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(
+            "ayris.workers.audio_worker.get_paths",
+            lambda: SimpleNamespace(
+                stt_models_dir=tmp_path / "stt", wake_models_dir=tmp_path / "wake"
+            ),
+        )
+        settings = _wake_settings_from_params({"wake_engine": "vosk"})
+        assert settings.options == {}
+        with pytest.raises(WakeWordError, match="no model directory"):
+            VoskKwsEngine()._model_dir(settings.spec())
+
+    def test_selected_vosk_keeps_explicit_model_even_when_missing(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        root = tmp_path / "models"
+        (root / "installed" / "am").mkdir(parents=True)
+        monkeypatch.setattr(
+            "ayris.workers.audio_worker.get_paths",
+            lambda: SimpleNamespace(stt_models_dir=root, wake_models_dir=root),
+        )
+        explicit = str(tmp_path / "missing")
+        options = {"model_path": explicit}
+        settings = _wake_settings_from_params({"wake_engine": "vosk", "wake_options": options})
+        assert settings.options["model_path"] == explicit
+        assert options == {"model_path": explicit}
+
+    @pytest.mark.parametrize("engine", ["openwakeword", "porcupine", "unknown"])
+    def test_other_wake_engines_do_not_search_vosk(self, engine, monkeypatch) -> None:
+        def unexpected(_params) -> None:
+            raise AssertionError("Unselected Vosk must not resolve a model")
+
+        monkeypatch.setattr("ayris.workers.audio_worker._music_model_path", unexpected)
+        settings = _wake_settings_from_params({"wake_engine": engine})
+        assert settings.engine == engine
+        assert settings.options == {}
+
     def test_no_credential_without_reference(self) -> None:
         assert _wake_access_key("porcupine", "") == ""
 
@@ -1433,7 +1550,7 @@ class TestCatalogLayout:
         models_dir = self._installed(tmp_path)
         phrase = WakePhrase(self.PHRASE_FILES[catalog_id])
 
-        resolved = OpenWakeWordEngine()._resolve(phrase, models_dir)
+        resolved = OpenWakeWordEngine.resolve_model(phrase, models_dir)
 
         assert Path(resolved).is_file()
         assert Path(resolved).stem == phrase.text.replace(" ", "_")
@@ -1464,6 +1581,49 @@ class TestCatalogLayout:
             OpenWakeWordEngine()._resolve_all(phrases, models_dir)
 
         assert str(models_dir) in excinfo.value.user_message
+
+    def test_shared_model_loads_once_and_reports_the_effective_alias(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        model_path = tmp_path / "айрис.onnx"
+        model_path.touch()
+        loaded: list[list[str]] = []
+
+        class Model:
+            def __init__(self, wakeword_models: list[str], **_kwargs: object) -> None:
+                loaded.append(wakeword_models)
+
+            def predict(self, _samples: object) -> dict[str, float]:
+                return {"айрис": 0.4}
+
+        monkeypatch.setattr(
+            OpenWakeWordEngine,
+            "_import",
+            staticmethod(lambda name: np if name == "numpy" else SimpleNamespace(Model=Model)),
+        )
+        phrases = (
+            WakePhrase("айрис", sensitivity=0.65, engine_model=str(model_path)),
+            WakePhrase("аирис", sensitivity=0.60, engine_model=str(model_path)),
+        )
+        engine = OpenWakeWordEngine()
+        engine.load(ModelSpec(phrases=phrases, models_dir=tmp_path))
+        try:
+            detection = engine.process(bytes(engine.frame_bytes))
+            assert loaded == [[str(model_path)]]
+            assert detection is not None
+            assert detection.all_scores() == {"аирис": 0.4}
+            effective = next(phrase for phrase in phrases if phrase.text == detection.phrase)
+            assert effective.threshold == pytest.approx(0.41)
+            assert "не является распознанным словом" in caplog.text
+        finally:
+            engine.unload()
 
 
 @pytest.mark.models

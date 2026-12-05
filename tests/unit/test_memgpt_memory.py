@@ -64,11 +64,13 @@ def _make_pipeline(
     spoken: list[str] = []
 
     class DummyHandle:
+        done = True
+
         def wait(self, timeout: float | None = None) -> bool:
             return True
 
-        def stop(self) -> None:
-            pass
+        def cancel(self) -> bool:
+            return False
 
     class DummyTts:
         def say(self, text: str, **_: Any) -> Any:

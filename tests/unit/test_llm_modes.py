@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -31,16 +32,19 @@ from ayris.actions.registry import (
 )
 from ayris.actions.result import ActionResult
 from ayris.core.config import Settings
-from ayris.core.events import EventBus
+from ayris.core.database import Database
+from ayris.core.events import AgentStepFinished, AgentTurnFinished, EventBus
 from ayris.core.models import ExecutionResult
 from ayris.core.pipeline import (
     NOT_MATCHED_MESSAGE,
     ActionOutcome,
     ActionRequest,
+    HistorySink,
     Pipeline,
     inline_runner,
 )
 from ayris.core.pipeline_states import ManualScheduler
+from ayris.core.repositories import Repositories
 from ayris.nlu.llm.base import (
     FinishReason,
     LlmClient,
@@ -50,7 +54,14 @@ from ayris.nlu.llm.base import (
     LlmToolCall,
 )
 from ayris.nlu.llm.memory import DialogMemory, InMemoryStore, MemoryState, is_reset
-from ayris.nlu.llm.tools import CommandCard, RegistryGateway, SlotSpec
+from ayris.nlu.llm.tools import (
+    ActionReply,
+    CommandCard,
+    RegistryGateway,
+    SlotSpec,
+    is_bluetooth_control_request,
+    parse_bluetooth_request,
+)
 from ayris.nlu.matcher import Matcher, Trigger, TriggerKind
 
 pytestmark = pytest.mark.unit
@@ -175,9 +186,14 @@ def _tool_reply(*calls: LlmToolCall) -> LlmResponse:
 
 
 class Handle:
-    """Заглушка ручки озвучки: барджа-ина в этих тестах нет."""
+    """Заглушка вывода с отменой в точке ожидания озвучки."""
+
+    def __init__(self, on_wait: Callable[[], None] | None = None) -> None:
+        self.on_wait = on_wait
 
     def wait(self, timeout: float | None = None) -> bool:
+        if self.on_wait is not None:
+            self.on_wait()
         return True
 
     def cancel(self) -> bool:
@@ -189,10 +205,11 @@ class FakeTts:
 
     def __init__(self) -> None:
         self.said: list[str] = []
+        self.on_wait: Callable[[], None] | None = None
 
     def say(self, text: str) -> Handle:
         self.said.append(text)
-        return Handle()
+        return Handle(self.on_wait)
 
     @property
     def last(self) -> str:
@@ -278,12 +295,14 @@ def _build(
     catalog: Callable[[], Sequence[CommandCard]] | None = None,
     gateway: RegistryGateway | None = None,
     memory: DialogMemory | None = None,
+    bus: EventBus | None = None,
+    history: HistorySink | None = None,
 ) -> tuple[Pipeline, FakeTts, FakeActions]:
     """Собрать пайплайн задачи 18 с моками и включённым LLM-швом задачи 63."""
     tts = FakeTts()
     actions = FakeActions()
     pipeline = Pipeline(
-        EventBus(),
+        bus if bus is not None else EventBus(),
         matcher=_library(),
         tts=tts,
         actions=actions,
@@ -294,6 +313,7 @@ def _build(
         catalog=catalog,
         gateway=gateway,
         memory=memory,
+        history=history,
     )
     return pipeline, tts, actions
 
@@ -446,6 +466,143 @@ def test_builtin_action_tool_runs_through_registry(
     assert actions.calls == 0
 
 
+@pytest.mark.parametrize("route", ["open", "instant", "tool", "agent"])
+@pytest.mark.parametrize("succeeded", [True, False], ids=["completed", "failed"])
+def test_speech_interruption_preserves_gateway_result_in_history_and_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, succeeded: bool
+) -> None:
+    """Отменяется настоящий проход с реестром и SQLite, но без внешнего эффекта."""
+    names = {
+        "open": "OpenURL",
+        "instant": "InstantAnswer",
+        "tool": "EchoPing",
+        "agent": "SetBluetooth",
+    }
+    phrases = {
+        "open": "открой сайт example.invalid",
+        "instant": "сколько времени",
+        "tool": "пингани сервер",
+        "agent": "сделай изменения",
+    }
+    expected = ExecutionResult.OK if succeeded else ExecutionResult.ERROR
+    name = names[route]
+
+    class RecordedAction(Action):
+        meta: ClassVar[ActionMeta] = ActionMeta(
+            name=name, category=ActionCategory.SYSTEM, title_ru="Тестовое действие"
+        )
+
+        class Params(ActionParams):
+            mode: str = ""
+            url: str = ""
+            query: str = ""
+
+        def run(self, params: RecordedAction.Params) -> ActionResult[None]:
+            _RAN.append(name)
+            return (
+                ActionResult.done("Действие выполнено.")
+                if succeeded
+                else ActionResult.failed("Действие не выполнено.")
+            )
+
+    monkeypatch.setattr(
+        "ayris.nlu.llm.tools.resolve_web_url", lambda _target: "https://example.invalid"
+    )
+    database = Database.open(tmp_path / "history.db")
+    repos = Repositories(database)
+    registry = ActionRegistry(audit=repos.audit, audit_enabled=lambda: True)
+    registry.add(RecordedAction)
+    llm = ToolLlm(
+        _tool_reply(LlmToolCall(name=name, arguments={})),
+        _text("Действие выполнено." if succeeded else "Действие не выполнено."),
+    )
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=route == "agent", provider="gemini"),
+        llm=llm,
+        gateway=RegistryGateway(registry),
+        history=repos.history,
+    )
+    tts.on_wait = lambda: pipeline.cancel(reason="barge_in")
+    try:
+        result = pipeline.run_text(phrases[route])
+        assert [name] == _RAN
+        assert result.outcome is ExecutionResult.CANCELLED
+        row = repos.history.recent(1)[0]
+        assert row.result is expected
+        assert row.params["action_outcome"] == expected.value
+        assert row.params["response_interrupted"] is True
+        assert row.params["dialogue_outcome"] == "cancelled"
+        assert row.params["spoken_fragments"] == []
+        audit = repos.audit.recent(1)[0]
+        assert audit.result is expected
+        assert audit.request_id == result.session_id
+        assert audit.command_name == name
+    finally:
+        pipeline.close()
+        registry.shutdown()
+        database.close()
+
+
+@pytest.mark.parametrize("agent", [False, True], ids=["tools", "agent"])
+def test_interrupted_answer_keeps_a_failed_step_after_successful_action(
+    make_gateway: Callable[..., RegistryGateway], agent: bool
+) -> None:
+    class Failure(EchoPing):
+        meta: ClassVar[ActionMeta] = ActionMeta(
+            name="Failure", category=ActionCategory.SYSTEM, title_ru="Неудачный шаг"
+        )
+
+        def run(self, params: EchoPing.Params) -> ActionResult[None]:
+            _RAN.append("Failure")
+            return ActionResult.failed("Не удалось выполнить второй шаг.")
+
+    calls = _tool_reply(
+        LlmToolCall(call_id="one", name="EchoPing", arguments={}),
+        LlmToolCall(call_id="two", name="Failure", arguments={}),
+    )
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=agent, provider="gemini"),
+        llm=ToolLlm(calls, _text("Проверка завершена.")),
+        gateway=make_gateway(EchoPing, Failure),
+    )
+    tts.on_wait = lambda: pipeline.cancel(reason="barge_in")
+    try:
+        result = pipeline.run_text("проверь оба шага")
+        assert _RAN == ["EchoPing", "Failure"]
+        assert result.outcome is ExecutionResult.CANCELLED
+        assert result.trace is not None
+        assert result.trace.payload["action_outcome"] == "error"
+        assert result.trace.payload["action_steps"] == [
+            {"action": "EchoPing", "result": "ok"},
+            {"action": "Failure", "result": "error"},
+        ]
+    finally:
+        pipeline.close()
+
+
+def test_agent_limit_keeps_successful_action_when_the_answer_is_interrupted(
+    make_gateway: Callable[..., RegistryGateway],
+) -> None:
+    """Лимит агента прерывает диалог, но не отменяет исполненное действие."""
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini", agent_max_steps=1),
+        llm=ToolLlm(_tool_reply(LlmToolCall(name="EchoPing", arguments={}))),
+        gateway=make_gateway(EchoPing),
+    )
+    tts.on_wait = lambda: pipeline.cancel(reason="barge_in")
+    try:
+        result = pipeline.run_text("пингани сервер")
+        assert _RAN == ["EchoPing"]
+        assert result.outcome is ExecutionResult.CANCELLED
+        assert result.trace is not None
+        assert result.trace.payload["action_outcome"] == "ok"
+        assert result.trace.payload["action_steps"] == [{"action": "EchoPing", "result": "ok"}]
+        assert result.trace.payload["dialogue_outcome"] == "cancelled"
+        assert result.trace.payload["response_interrupted"] is True
+    finally:
+        pipeline.close()
+
+
 def test_dangerous_action_tool_is_refused_without_confirmation(
     make_gateway: Callable[..., RegistryGateway],
 ) -> None:
@@ -460,6 +617,159 @@ def test_dangerous_action_tool_is_refused_without_confirmation(
     result = pipeline.run_text("сотри диск")
     assert _RAN == []
     assert result.spoken == "Не стираю без спроса."
+    assert result.outcome is ExecutionResult.ERROR
+
+
+@pytest.mark.parametrize("agent", [False, True])
+def test_a_claim_without_execution_is_an_error_in_chat_and_agent(
+    make_gateway: Callable[..., RegistryGateway], agent: bool
+) -> None:
+    bus = EventBus()
+    finished: list[AgentTurnFinished] = []
+    bus.subscribe(AgentTurnFinished, finished.append, weak=False)
+    memory = DialogMemory()
+    llm = ToolLlm(_text("Открываю настройки Bluetooth."))
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=agent, provider="gemini"),
+        llm=llm,
+        gateway=make_gateway(EchoPing),
+        memory=memory,
+        bus=bus,
+    )
+    result = pipeline.run_text("е")
+    assert result.outcome is ExecutionResult.ERROR
+    assert result.spoken == "Не удалось выполнить действие."
+    assert tts.said == [result.spoken]
+    assert memory.messages()[-1].content == result.spoken
+    assert _RAN == []
+    assert [event.answer for event in finished] == ([result.spoken] if agent else [])
+
+
+def test_agent_observing_a_window_does_not_confirm_an_action(
+    make_gateway: Callable[..., RegistryGateway],
+) -> None:
+    class InspectWindow(EchoPing):
+        meta: ClassVar[ActionMeta] = ActionMeta(
+            name="UiInspect", category=ActionCategory.SYSTEM, title_ru="Прочитать окно"
+        )
+
+    llm = ToolLlm(
+        _tool_reply(LlmToolCall(name="UiInspect", arguments={})),
+        _text("Готово, настройки открыты."),
+    )
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini"),
+        llm=llm,
+        gateway=make_gateway(InspectWindow),
+    )
+    result = pipeline.run_text("сделай настройки доступными")
+    assert llm.calls == 2
+    assert result.outcome is ExecutionResult.ERROR
+    assert tts.said == ["Не удалось выполнить действие."]
+
+
+def test_agent_uses_the_same_short_action_result_in_voice_history_and_events(
+    make_gateway: Callable[..., RegistryGateway],
+) -> None:
+    class OpenSettings(Action):
+        meta: ClassVar[ActionMeta] = ActionMeta(
+            name="RunApp", category=ActionCategory.SYSTEM, title_ru="Открыть настройки"
+        )
+
+        def run(self, params: ActionParams) -> ActionResult[str]:
+            _RAN.append("RunApp")
+            return ActionResult.done("Настройки открыты.", value="file:///%D0%BF")
+
+    bus = EventBus()
+    steps: list[AgentStepFinished] = []
+    turns: list[AgentTurnFinished] = []
+    bus.subscribe(AgentStepFinished, steps.append, weak=False)
+    bus.subscribe(AgentTurnFinished, turns.append, weak=False)
+    memory = DialogMemory()
+    llm = ToolLlm(
+        _tool_reply(LlmToolCall(name="RunApp", arguments={})),
+        _text("Готово. Открыла настройки. Теперь вы можете найти там нужный раздел."),
+    )
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini"),
+        llm=llm,
+        gateway=make_gateway(OpenSettings),
+        memory=memory,
+        bus=bus,
+    )
+    result = pipeline.run_text("сделай настройки доступными")
+    assert result.outcome is ExecutionResult.OK
+    assert _RAN == ["RunApp"]
+    assert result.spoken == "Настройки открыты."
+    assert tts.said == [result.spoken]
+    assert memory.messages()[-1].content == result.spoken
+    assert [event.answer for event in turns] == [result.spoken]
+    assert [event.result_preview for event in steps] == [result.spoken]
+    assert "%D0%BF" in llm.last_prompt[-1].content
+
+
+def test_agent_does_not_replace_a_refusal_with_a_model_success(
+    make_gateway: Callable[..., RegistryGateway],
+) -> None:
+    gateway = make_gateway(
+        WipeDisk,
+        confirm=lambda _request: ConfirmationVerdict.no(
+            "нет подтверждения", user_message="Не стираю без спроса."
+        ),
+    )
+    llm = ToolLlm(
+        _tool_reply(LlmToolCall(name="WipeDisk", arguments={})),
+        _text("Удалила всё."),
+    )
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini"),
+        llm=llm,
+        gateway=gateway,
+    )
+    result = pipeline.run_text("удали данные")
+    assert _RAN == []
+    assert result.outcome is ExecutionResult.ERROR
+    assert result.spoken == "Не стираю без спроса."
+    assert tts.said == [result.spoken]
+
+
+@pytest.mark.parametrize(
+    "utterance,expected",
+    [
+        ("Включи Bluetooth!", ("SetBluetooth", {"mode": "on"})),
+        ("можешь выключить блютуз", ("SetBluetooth", {"mode": "off"})),
+        ("пожалуйста, переключи блютус", ("SetBluetooth", {"mode": "toggle"})),
+        ("включён ли блютуз?", ("GetBluetoothState", {})),
+        ("состояние bluetooth", ("GetBluetoothState", {})),
+        (
+            "открой настройки блютуса",
+            ("RunApp", {"app": "проводник", "arguments": "ms-settings:bluetooth"}),
+        ),
+    ],
+)
+def test_explicit_bluetooth_requests(utterance: str, expected: object) -> None:
+    assert parse_bluetooth_request(utterance) == expected
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "не включай блютуз",
+        "не выключи Bluetooth",
+        "включи песню Bluetooth",
+        "включи Bluetooth любовь",
+        "расскажи про Bluetooth",
+        "е",
+        "включи Bluetooth и найди наушники",
+    ],
+)
+def test_bluetooth_does_not_guess_actions_from_other_requests(utterance: str) -> None:
+    assert parse_bluetooth_request(utterance) is None
+
+
+def test_compound_bluetooth_request_skips_music_search() -> None:
+    assert is_bluetooth_control_request("включи Bluetooth и найди наушники")
+    assert not is_bluetooth_control_request("включи песню Bluetooth")
 
 
 def test_instant_answer_intercepts_before_model(
@@ -476,6 +786,83 @@ def test_instant_answer_intercepts_before_model(
     result = pipeline.run_text("сколько времени")
     assert _RAN == ["TimeReading"]
     assert result.spoken == "Сейчас 14:30."
+    assert llm.calls == 0
+
+
+def test_weather_failure_is_reported_without_asking_model_to_invent_a_forecast(
+    make_gateway: Callable[..., RegistryGateway],
+) -> None:
+    class WeatherFailure(TimeReading):
+        def run(self, params: TimeReading.Params) -> ActionResult[None]:
+            _RAN.append("weather")
+            return ActionResult.failed("Сервис погоды недоступен.")
+
+    gateway = make_gateway(WeatherFailure, instant_action="TimeReading")
+    llm = ToolLlm(_text("На улице плюс 15 градусов."))
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini"),
+        llm=llm,
+        gateway=gateway,
+    )
+    result = pipeline.run_text("какая погода в Питере сегодня вечером")
+    assert result.outcome is ExecutionResult.ERROR
+    assert result.spoken == "Сервис погоды недоступен."
+    assert _RAN == ["weather"]
+    assert tts.said == [result.spoken]
+    assert llm.calls == 0
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "открой калькулятор и посчитай два плюс два",
+        "открой стим и запусти Portal",
+        "открой браузер и напиши привет",
+    ],
+)
+def test_compound_command_reaches_agent_whole(
+    make_gateway: Callable[..., RegistryGateway],
+    monkeypatch: pytest.MonkeyPatch,
+    utterance: str,
+) -> None:
+    gateway = make_gateway(EchoPing)
+    monkeypatch.setattr(
+        gateway, "open_target", lambda *_a, **_kw: pytest.fail("Составная команда обрезана")
+    )
+    llm = ToolLlm(_text("Уточни действие."))
+    pipeline, _tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini"),
+        llm=llm,
+        gateway=gateway,
+    )
+    pipeline.run_text(utterance)
+    assert llm.calls == 1
+    assert any(message.content == utterance for message in llm.last_prompt)
+
+
+def test_timed_out_launch_is_not_retried_by_the_agent(
+    make_gateway: Callable[..., RegistryGateway],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = make_gateway(EchoPing)
+    calls: list[str] = []
+
+    def open_target(utterance: str, **kwargs: object) -> ActionReply:
+        calls.append(utterance)
+        return ActionReply(ok=False, spoken="Приложение не ответило.", timed_out=True)
+
+    monkeypatch.setattr(gateway, "open_target", open_target)
+    llm = ToolLlm(_text("Готово."))
+    pipeline, tts, _actions = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini"),
+        llm=llm,
+        gateway=gateway,
+    )
+    result = pipeline.run_text("открой стим")
+    assert result.outcome is ExecutionResult.ERROR
+    assert result.spoken == "Приложение не ответило."
+    assert calls == ["открой стим"]
+    assert tts.said == [result.spoken]
     assert llm.calls == 0
 
 

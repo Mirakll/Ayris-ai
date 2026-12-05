@@ -6,12 +6,12 @@ not cover: it accepts SSML-ish stress marks, which matters for the Russian
 homographs an assistant runs into constantly («за́мок» / «замо́к»), and it needs no
 espeak-ng, so it works when ``piper-phonemize`` will not install.
 
-**The model is one file.** ``v4_ru.pt``, holding all five speakers - so switching
+**The model is one file.** ``v4_ru.pt`` or ``v5_ru.pt``, holding the speakers - so switching
 voices is a speaker-name change with no reload, which :meth:`SileroTtsEngine.load`
 takes advantage of: it only rebuilds the TorchScript object when the *file*
 changed.
 
-**Where the model comes from.** ``models/tts/v4_ru.pt`` in the profile, loaded
+**Where the model comes from.** ``models/tts/v4_ru.pt`` or ``v5_ru.pt`` in the profile, loaded
 with :func:`torch.package`. This engine never downloads: the model manager in
 section 14 owns fetching files, and a synthesis engine that reached for the
 network mid-sentence would turn a missing file into a thirty-second stall instead
@@ -21,9 +21,8 @@ of a sentence telling the user what to download.
 to ``int16`` here because that is what the rest of Ayris carries. Speed and pitch
 have no model parameters, so both are done on the samples: resampling by
 ``1/speed`` and replaying at the original rate stretches time, and resampling
-without changing the playback rate shifts pitch. Both use
-:class:`~ayris.audio.capture.Resampler`, already in the project and already
-tested, rather than a second interpolation routine.
+without changing the playback rate shifts pitch. Whole sentences are processed
+in native array operations so synthesis can run alongside the playback thread.
 
 ``torch`` is imported inside :meth:`load` and nowhere else. It is 200 MB of wheel
 that a Piper user has no reason to have, and it is not on the CI runner.
@@ -32,22 +31,23 @@ that a Piper user has no reason to have, and it is not on the CI runner.
 from __future__ import annotations
 
 import logging
-import sys
-from array import array
+from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar, Final
+from typing import Any, BinaryIO, ClassVar, Final
 
 from ayris.audio.capture import Resampler
-from ayris.audio.tts.base import SAMPLE_WIDTH, AudioChunk, TtsEngine, TtsOptions, VoiceSpec
+from ayris.audio.tts.base import AudioChunk, TtsEngine, TtsOptions, VoiceSpec
 from ayris.core.errors import TtsError
-from ayris.core.paths import get_paths, native_path, native_path_problem
+from ayris.core.paths import get_paths, native_path
 
 __all__ = [
     "DEFAULT_MODEL_FILE",
+    "MODEL_FILES",
     "SILERO_RATES",
     "SILERO_SAMPLE_RATE",
     "SILERO_VOICES",
     "SileroTtsEngine",
+    "model_path",
 ]
 
 _log = logging.getLogger(__name__)
@@ -61,6 +61,16 @@ SILERO_RATES: Final = (8000, 24000, 48000)
 
 #: Model file the engine looks for in ``models/tts``.
 DEFAULT_MODEL_FILE: Final = "v4_ru.pt"
+MODEL_FILES: Final = (DEFAULT_MODEL_FILE, "v5_ru.pt")
+
+
+def model_path(directory: Path) -> Path:
+    """Prefer the installed v4; use the official v5 package when v4 is absent."""
+    return next(
+        (directory / name for name in MODEL_FILES if (directory / name).is_file()),
+        directory / DEFAULT_MODEL_FILE,
+    )
+
 
 #: Speakers in the Russian package, with the names the settings show. ``random``
 #: is deliberately left out: an assistant whose voice changes between sentences
@@ -84,7 +94,7 @@ _NEUTRAL_EPSILON: Final = 0.02
 
 
 class SileroTtsEngine(TtsEngine):
-    """Silero v4 Russian synthesis on the CPU."""
+    """Silero Russian synthesis on the CPU."""
 
     name: ClassVar[str] = "silero"
     package: ClassVar[str] = "torch"
@@ -95,11 +105,12 @@ class SileroTtsEngine(TtsEngine):
     memory_factor: ClassVar[float] = 4.0
     native_sample_rate: ClassVar[int] = SILERO_SAMPLE_RATE
 
-    __slots__ = ("_model", "_model_path", "_speaker", "_threads", "_torch")
+    __slots__ = ("_model", "_model_file", "_model_path", "_speaker", "_threads", "_torch")
 
     def __init__(self) -> None:
         super().__init__()
         self._model: Any | None = None
+        self._model_file: BinaryIO | None = None
         self._torch: Any | None = None
         self._model_path = ""
         self._speaker = ""
@@ -121,7 +132,7 @@ class SileroTtsEngine(TtsEngine):
         not to an empty combo box.
         """
         root = directory if directory is not None else get_paths().tts_models_dir
-        model = root / DEFAULT_MODEL_FILE
+        model = model_path(root)
         return tuple(
             VoiceSpec(
                 engine=cls.name,
@@ -175,21 +186,17 @@ class SileroTtsEngine(TtsEngine):
 
         torch = self._import()
         self.unload()
-        # torch.package hands the path to a C++ fopen that reads it back through
-        # the ANSI code page, so a Cyrillic profile folder (C:\Users\<имя>\…)
-        # never opens - resolve to an ASCII 8.3 spelling first, like Vosk and
-        # Piper do (see native_path).
-        opened = native_path(model_path)
-        if opened is None:
-            raise TtsError(
-                f"silero: cannot open a non-ASCII model path {model_path}",
-                user_message=native_path_problem(model_path, what="модель Silero"),
-            )
         try:
             torch.set_num_threads(threads)
-            model = torch.package.PackageImporter(opened).load_pickle("tts_models", "model")
+            source: str | BinaryIO | None = native_path(model_path)
+            if source is None:
+                # Python can open Unicode paths even when the native reader cannot.
+                # Keep the stream open for modules the package may import lazily.
+                self._model_file = source = model_path.open("rb")
+            model = torch.package.PackageImporter(source).load_pickle("tts_models", "model")
             model.to(torch.device("cpu"))
         except Exception as exc:  # torch raises many unrelated types
+            self.unload()
             raise TtsError(
                 f"silero: cannot load {model_path.name}: {exc}",
                 user_message=(
@@ -210,6 +217,10 @@ class SileroTtsEngine(TtsEngine):
     def unload(self) -> None:
         """Drop the model. Safe to call twice; never raises."""
         self._model = None
+        model_file, self._model_file = self._model_file, None
+        if model_file is not None:
+            with suppress(OSError):
+                model_file.close()
         self._torch = None
         self._model_path = ""
         self._speaker = ""
@@ -290,45 +301,45 @@ def _resample(pcm: bytes, rate: int, factor: float) -> bytes:
     """Resample by ``factor`` while claiming the same rate.
 
     ``factor`` above 1.0 produces fewer samples - shorter and higher when played
-    at ``rate``. Reuses :class:`~ayris.audio.capture.Resampler` so there is one
-    interpolation routine in the project rather than two.
+    at ``rate``. Silero supplies a whole sentence on each call.
     """
     source = max(1, int(round(rate * factor)))
     if source == rate:
         return pcm
-    return Resampler(source, rate).process(pcm)
+    if source % rate == 0:
+        return Resampler(source, rate).process(pcm)
+    import numpy as np
+
+    samples = np.frombuffer(pcm, dtype="<i2")
+    if samples.size < 2:
+        return b""
+    # Keep the streaming resampler's phase additions and last-sample boundary.
+    step = source / rate
+    phases = np.full(int(np.ceil((samples.size - 1) / step)) + 1, step)
+    phases[0] = 0
+    np.cumsum(phases, out=phases)
+    phases = phases[phases + 1 < samples.size]
+    left = phases.astype(np.intp)
+    first = samples[left].astype(np.float64)
+    values = first + (samples[left + 1] - first) * (phases - left)
+    return bytes(values.astype("<i2"))
 
 
 def _tensor_to_pcm(tensor: Any) -> bytes:
-    """Convert a float32 torch tensor in -1..1 to little-endian ``int16``.
+    """Convert a CPU waveform in native code, preserving int16 truncation."""
+    import numpy as np
 
-    Done with :mod:`array` rather than NumPy: ``tensor.tolist()`` is already a
-    Python list by the time it is here, and adding NumPy to this path would mean
-    a Silero user who never touches Piper still pays for it.
-    """
     try:
-        values = tensor.squeeze().tolist()
+        values = tensor.detach().numpy().squeeze()
+        if values.ndim > 1 or not np.isfinite(values).all():
+            raise ValueError("expected a finite mono waveform")
+        scaled = np.multiply(values, _INT16_SCALE, dtype=np.float64)
+        return bytes(np.clip(scaled, _INT16_MIN, _INT16_MAX).astype("<i2").reshape(-1))
     except Exception as exc:  # not a tensor: a bug, but not one worth a crash
         raise TtsError(
             f"silero: unexpected model output {type(tensor).__name__}: {exc}",
             user_message="Не удалось озвучить ответ: движок Silero вернул неожиданный формат.",
         ) from exc
-    if isinstance(values, float):
-        values = [values]
-
-    samples: array[int] = array("h", bytes(len(values) * SAMPLE_WIDTH))
-    for index, value in enumerate(values):
-        scaled = int(value * _INT16_SCALE)
-        samples[index] = min(max(scaled, _INT16_MIN), _INT16_MAX)
-    return _to_little_endian(samples)
-
-
-def _to_little_endian(samples: array[int]) -> bytes:
-    """``array('h')`` is native-endian; the wire format is not."""
-    if sys.byteorder != "little":
-        samples = array("h", samples)
-        samples.byteswap()
-    return samples.tobytes()
 
 
 def _resolve_model_path(voice: VoiceSpec) -> Path:
@@ -339,10 +350,10 @@ def _resolve_model_path(voice: VoiceSpec) -> Path:
     profile's default location.
     """
     if not voice.path:
-        return get_paths().tts_models_dir / DEFAULT_MODEL_FILE
+        return model_path(get_paths().tts_models_dir)
     candidate = Path(voice.path)
     if candidate.is_dir():
-        return candidate / DEFAULT_MODEL_FILE
+        return model_path(candidate)
     return candidate
 
 

@@ -41,6 +41,7 @@ per phrase" have different fixes and look identical from the outside.
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 from contextlib import suppress
@@ -92,11 +93,11 @@ MIN_DEBOUNCE_MS: Final = 200
 #: assume the assistant is broken.
 MAX_DEBOUNCE_MS: Final = 10000
 
-#: Blocks the queue holds before the detector starts dropping them.  About a
-#: second of audio at the usual block size: enough to ride out a scheduling
-#: hiccup, short enough that a machine which cannot keep up stays responsive
-#: instead of falling further behind with every block.
-DEFAULT_QUEUE_BLOCKS: Final = 64
+#: Blocks the queue holds before the detector starts dropping them.  Timed
+#: WASAPI capture delivers 10 ms blocks: 128 blocks cover the 600 ms name
+#: continuation plus verification and a scheduling hiccup.  The backlog stays
+#: bounded when inference cannot keep up.
+DEFAULT_QUEUE_BLOCKS: Final = 128
 
 #: How long :meth:`WakeWordDetector.stop` waits for the thread to notice.
 _JOIN_TIMEOUT_SEC: Final = 2.0
@@ -301,6 +302,7 @@ class WakeWordDetector:
         "_fired",
         "_fired_counts",
         "_frames",
+        "_generation",
         "_last_fire_at",
         "_last_fired",
         "_last_phrase",
@@ -314,6 +316,7 @@ class WakeWordDetector:
         "_queue",
         "_rejected_counts",
         "_resampler",
+        "_reset_pending",
         "_settings",
         "_splitter",
         "_started",
@@ -326,17 +329,23 @@ class WakeWordDetector:
         settings: WakeWordSettings,
         callbacks: WakeWordCallbacks | None = None,
         engine: WakeWordEngine | None = None,
+        *,
+        own_engine: bool = False,
     ) -> None:
         self._settings = settings
         self._callbacks = callbacks or WakeWordCallbacks()
         self._engine = engine
         # An injected engine belongs to the caller: stopping the detector must
         # not unload a model somebody else is still holding.
-        self._owned_engine = engine is None
+        self._owned_engine = engine is None or own_engine
         self._lock = threading.Lock()
         self._phrases: tuple[WakePhrase, ...] = settings.phrases
         self._pending: tuple[WakePhrase, ...] | None = None
-        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=settings.queue_blocks)
+        self._queue: queue.Queue[tuple[int, bytes] | None] = queue.Queue(
+            maxsize=settings.queue_blocks
+        )
+        self._generation = 0
+        self._reset_pending = False
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._started = False
@@ -381,6 +390,9 @@ class WakeWordDetector:
         """
         if self._started:
             return
+        if self._thread is not None and self._thread.is_alive():
+            _log.warning("previous wake word thread is still stopping")
+            return
         self._started = True
         self._error = ""
         if not self._settings.enabled:
@@ -400,8 +412,8 @@ class WakeWordDetector:
             return
         self._started = False
         self._stop.set()
+        self.reset()
         thread = self._thread
-        self._thread = None
         if thread is not None:
             # The sentinel is what actually wakes the thread; the event only
             # tells it not to start another iteration.
@@ -410,13 +422,21 @@ class WakeWordDetector:
             thread.join(timeout=_JOIN_TIMEOUT_SEC)
             if thread.is_alive():  # pragma: no cover - a wedged engine
                 _log.warning("wake word thread did not stop within %.1fs", _JOIN_TIMEOUT_SEC)
+                return  # The inference thread releases its model when it exits.
+        self._thread = None
         engine = self._engine
         if engine is not None and self._owned_engine:
             engine.unload()
             self._engine = None
         self._drain()
 
-    def reset(self) -> None:
+    @property
+    def generation(self) -> int:
+        """Stream identity for consumers that also invalidate pending detections."""
+        with self._lock:
+            return self._generation
+
+    def reset(self) -> int:
         """Forget the stream: buffers, the audio clock and the debounce window.
 
         Called when capture restarts.  The counters survive on purpose - they
@@ -424,16 +444,13 @@ class WakeWordDetector:
         doing it.
         """
         with self._lock:
+            self._generation += 1
+            self._reset_pending = True
             self._audio_sec = 0.0
             self._last_fire_at = -1.0
             self._last_fired.clear()
-        self._resampler.reset()
-        if self._splitter is not None:
-            self._splitter.reset()
-        engine = self._engine
-        if engine is not None:
-            engine.reset()
-        self._drain()
+            self._drain()
+            return self._generation
 
     def configure(self, settings: WakeWordSettings) -> None:
         """Apply new settings, restarting the engine only if it has to.
@@ -477,10 +494,10 @@ class WakeWordDetector:
         """
         if not self._started or self._thread is None or not pcm:
             return
-        try:
-            self._queue.put_nowait(bytes(pcm))
-        except queue.Full:
-            with self._lock:
+        with self._lock:
+            try:
+                self._queue.put_nowait((self._generation, bytes(pcm)))
+            except queue.Full:
                 self._dropped += 1
 
     def trigger_manual(self, source: str = _MANUAL_SOURCE) -> WakeDetection:
@@ -683,28 +700,44 @@ class WakeWordDetector:
             if block is None:
                 break
             try:
-                self._consume(block)
+                generation, pcm = block
+                self._consume(pcm, generation)
             except Exception:  # pragma: no cover - defensive
                 # A thread that dies takes the wake word with it silently, and
                 # the user sees an assistant that simply stopped answering.
                 _log.exception("wake word processing failed")
                 with self._lock:
                     self._errors += 1
+        if self._owned_engine and self._engine is not None:
+            self._engine.unload()
+            self._engine = None
 
-    def _consume(self, block: bytes) -> None:
+    def _consume(self, block: bytes, generation: int | None = None) -> None:
         """Resample one block, cut it into frames and score each one."""
         splitter = self._splitter
         engine = self._engine
         if splitter is None or engine is None:
             return
+        with self._lock:
+            if generation is None:
+                generation = self._generation
+            if generation != self._generation:
+                return
+            reset = self._reset_pending
+            self._reset_pending = False
+        if reset:
+            # Only the inference thread may touch vendor state and framing.
+            self._resampler.reset()
+            splitter.reset()
+            engine.reset()
         self._apply_pending(engine)
         pcm = self._resampler.process(block)
         if not pcm:
             return
         for frame in splitter.push(pcm):
-            self._score(engine, frame)
+            self._score(engine, frame, generation)
 
-    def _score(self, engine: WakeWordEngine, frame: bytes) -> None:
+    def _score(self, engine: WakeWordEngine, frame: bytes, generation: int) -> None:
         """Run one frame through the engine and act on what comes back."""
         started = perf_counter()
         try:
@@ -719,6 +752,8 @@ class WakeWordDetector:
 
         duration = engine.frame_samples / engine.sample_rate
         with self._lock:
+            if generation != self._generation:
+                return
             self._frames += 1
             self._audio_sec += duration
             self._engine_ms += elapsed_ms
@@ -729,7 +764,7 @@ class WakeWordDetector:
             self._candidates += 1
             accepted = self._decide(detection, position)
         if accepted is not None:
-            self._emit(accepted)
+            self._emit(replace(accepted, generation=generation))
 
     def _decide(self, detection: WakeDetection, position: float) -> WakeDetection | None:
         """Turn a raw candidate into an activation, or count why it is not.
@@ -761,6 +796,15 @@ class WakeWordDetector:
             self._last_score = detection.score
             return None
 
+        # Vosk final запаздывает на паузу и слова команды после имени.
+        # Независимый STT проверяет PCM у конца имени, а debounce остаётся
+        # на времени обработанного кадра. Старый/невалидный final не оживляем.
+        lag = detection.word_end_lag
+        if not math.isfinite(lag) or not 0 <= lag <= 1.2 or lag >= position:
+            self._below_threshold += 1
+            self._note_rejection(winner.text)
+            return None
+
         if self._is_debounced(winner.text, position):
             self._debounced += 1
             self._note_rejection(winner.text)
@@ -772,7 +816,7 @@ class WakeWordDetector:
         self._fired_counts[winner.text] = self._fired_counts.get(winner.text, 0) + 1
         self._last_phrase = winner.text
         self._last_score = best_score
-        return replace(detection, phrase=winner.text, score=best_score, timestamp=position)
+        return replace(detection, phrase=winner.text, score=best_score, timestamp=position - lag)
 
     def _is_debounced(self, phrase: str, position: float) -> bool:
         """Whether an activation this close to the last one should be ignored.

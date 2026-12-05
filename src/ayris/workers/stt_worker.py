@@ -66,6 +66,7 @@ from ayris.audio.stt.base import (
 from ayris.core.errors import AyrisError, SttError
 from ayris.core.models import JsonObject
 from ayris.core.paths import get_paths
+from ayris.core.pipeline_trace import timing_span
 from ayris.utils.logger import get_pipeline_logger
 from ayris.workers.base import Worker, method
 from ayris.workers.protocol import AudioChunk, WorkerError, open_audio
@@ -252,13 +253,15 @@ class SttWorker(Worker):
         buffer = self._read_audio(chunk)
 
         started = perf_counter()
-        engine = self._ensure_loaded(
-            str(params.get("engine", "")) or self._configured_engine(),
-            str(params.get("model", "")) or self._configured_model(),
-        )
+        with timing_span("model_load"):
+            engine = self._ensure_loaded(
+                str(params.get("engine", "")) or self._configured_engine(),
+                str(params.get("model", "")) or self._configured_model(),
+            )
         with self._lock:
             self.context.check_cancelled()
-            result = engine.transcribe(buffer)
+            with timing_span("stt_inference"):
+                result = engine.transcribe(buffer)
             self._last_used = monotonic()
         elapsed_ms = (perf_counter() - started) * 1000.0
 

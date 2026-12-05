@@ -64,6 +64,12 @@ class EchoWorker(Worker):
         return self.context.name
 
     @method()
+    def profile_root(self, _params: JsonObject) -> str:
+        from ayris.core.paths import get_paths
+
+        return str(get_paths().root)
+
+    @method()
     def inherited(self, _params: JsonObject) -> JsonObject:
         """Report what leaked in from the parent process."""
         return {

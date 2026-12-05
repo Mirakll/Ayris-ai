@@ -101,6 +101,10 @@ class _PendingChatManager:
                 {"text": "", "finish_reason": "cancelled", "model": "", "engine": "llamacpp"}
             )
 
+    def cancel_future(self, worker: str, future: Future[Any]) -> None:
+        assert future is self.future
+        self.cancel(worker)
+
 
 # --------------------------------------------------------------------------- #
 # complete(): the chat payload and the response it builds

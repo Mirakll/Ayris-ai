@@ -471,6 +471,16 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
         description="пометка важных версий команды (не вытесняются)",
         statements=_VERSION_IMPORTANT,
     ),
+    Migration(
+        version=9,
+        description="корреляция фактического результата действия с репликой",
+        statements=(
+            "ALTER TABLE audit ADD COLUMN request_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE audit ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE audit ADD COLUMN request_generation INTEGER NOT NULL DEFAULT 0",
+            "CREATE INDEX idx_audit_request ON audit (session_id, request_generation)",
+        ),
+    ),
 )
 
 #: Schema version this build expects.

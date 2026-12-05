@@ -13,12 +13,15 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
+import threading
 import types
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from ayris.core.events import EventBus
+from ayris.core.events import EventBus, RequestStopCompleted, TtsFinished
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime
 from ayris.workers import base, registry
 from ayris.workers import manager as manager_mod
 from ayris.workers.base import (
@@ -31,9 +34,21 @@ from ayris.workers.base import (
     windows_dll,
 )
 from ayris.workers.manager import WorkerManager, WorkerStatus
+from ayris.workers.protocol import (
+    Control,
+    ControlKind,
+    Heartbeat,
+    Ready,
+    Request,
+    Response,
+    WorkerCancelledError,
+    WorkerCrashError,
+    WorkerEvent,
+    WorkerStartError,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 pytestmark = pytest.mark.unit
 
@@ -311,6 +326,53 @@ def manager(bus: EventBus) -> Iterator[WorkerManager]:
         instance.shutdown()
 
 
+class TestMonitorResume:
+    def test_receives_queued_heartbeat_before_declaring_worker_hung(
+        self, manager: WorkerManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle = _insert(
+            manager,
+            status=WorkerStatus.READY,
+            process=_FakeProcess(alive=True),
+            heartbeat_interval=1.0,
+        )
+        handle.last_beat = 10.0
+        now = 10.0
+        ticks = iter((14.0, 14.1))
+
+        def wait(_timeout: float) -> bool:
+            nonlocal now
+            tick = next(ticks, None)
+            if tick is None:
+                return True
+            now = tick
+            if now == 14.1:
+                manager._on_message(handle, Heartbeat(seq=1, at=now, handled=1), 0)
+            return False
+
+        monkeypatch.setattr(manager._stop, "wait", wait)
+        monkeypatch.setattr(manager_mod.time, "monotonic", lambda: now)
+        manager._monitor_loop()
+        assert handle.status is WorkerStatus.READY
+        assert handle.last_beat == 14.1
+
+    def test_missing_heartbeat_still_marks_the_worker_hung(
+        self, manager: WorkerManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle = _insert(manager, status=WorkerStatus.READY, process=_FakeProcess(alive=True))
+        handle.last_beat = 10.0
+        hung: list[str] = []
+
+        def mark_hung(_manager, _handle, *, exit_code, reason, generation) -> None:
+            hung.append(reason)
+
+        monkeypatch.setattr(WorkerManager, "_worker_died", mark_hung)
+        manager._check_health(handle, now=17.0, resumed_at=16.0)
+        assert hung == []
+        manager._check_health(handle, now=18.0, resumed_at=16.0)
+        assert hung == ["нет отклика"]
+
+
 class TestPlatformHelpers:
     """``windows_dll``, ``apply_process_priority`` and ``parent_alive``."""
 
@@ -488,4 +550,261 @@ class TestContextAndWorkerRepr:
         assert "voice" in text
 
 
-# PLACEHOLDER_TESTS
+class TestRequestOwnership:
+    """Управляемые гонки: вызов/отмена/перезапуск, без реальных процессов."""
+
+    def test_cancel_before_send_does_not_send_old_request(
+        self, manager: WorkerManager, bus: EventBus
+    ) -> None:
+        channel = _ScriptedChannel()
+        handle = _insert(manager, status=WorkerStatus.READY, channel=channel)
+        registered = threading.Event()
+        release = threading.Event()
+        results: list[Future[Any]] = []
+        completed: list[RequestStopCompleted] = []
+        bus.subscribe(RequestStopCompleted, completed.append, weak=False)
+
+        class Lifetime(RequestLifetime):
+            def on_cancel(self, callback: Callable[[], object]) -> Callable[[], None]:
+                remove = super().on_cancel(callback)
+                registered.set()
+                assert release.wait(2)
+                return remove
+
+        lifetime = Lifetime(RequestScope("a", 1))
+
+        def submit() -> None:
+            with bind_lifetime(lifetime):
+                results.append(manager.call("w", "a", autostart=False))
+
+        thread = threading.Thread(target=submit)
+        thread.start()
+        try:
+            assert registered.wait(2)
+            lifetime.cancel()
+            with bind_lifetime(RequestLifetime(RequestScope("b", 2))):
+                current = manager.call("w", "b", autostart=False)
+        finally:
+            release.set()
+            thread.join(2)
+        assert not thread.is_alive()
+        assert len(channel.sent) == 1
+        assert isinstance(channel.sent[0], Request)
+        assert channel.sent[0].method == "b"
+        assert not current.done()
+        assert isinstance(results[0].exception(), WorkerCancelledError)
+        assert [event.scope.session_id for event in completed] == ["a"]
+        assert len(handle.pending) == 1
+
+    def test_cancel_follows_started_send_without_holding_handle_lock(
+        self, manager: WorkerManager
+    ) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        cancel_resolved = threading.Event()
+        cancel_returned = threading.Event()
+        delivered = threading.Event()
+        messages: list[object] = []
+
+        class Channel(_ScriptedChannel):
+            def send(self, message: object) -> None:
+                if isinstance(message, Request):
+                    entered.set()
+                    assert release.wait(2)
+                messages.append(message)
+                if isinstance(message, Control):
+                    delivered.set()
+
+        handle = _insert(manager, status=WorkerStatus.READY, channel=Channel())
+        sender = threading.Thread(target=lambda: manager.call("w", "a", autostart=False))
+        sender.start()
+        assert entered.wait(2)
+        with handle.lock:
+            call = next(iter(handle.pending.values()))
+            call.future.add_done_callback(lambda _: cancel_resolved.set())
+
+        def cancel() -> None:
+            manager.cancel("w", call.id)
+            cancel_returned.set()
+
+        canceller = threading.Thread(target=cancel)
+        canceller.start()
+        try:
+            assert cancel_resolved.wait(2)
+            assert cancel_returned.wait(2), "отмена не должна ждать завершения send"
+            assert messages == []
+        finally:
+            release.set()
+            sender.join(2)
+            canceller.join(2)
+        assert not sender.is_alive() and not canceller.is_alive()
+        assert delivered.wait(2)
+        assert isinstance(messages[0], Request)
+        assert isinstance(messages[1], Control)
+        assert messages[1].kind is ControlKind.CANCEL
+        assert messages[1].request_id == call.id
+
+    def test_scope_cleanup_does_not_block_caller_or_repeat_in_flight(
+        self, manager: WorkerManager
+    ) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        returned = threading.Event()
+        delivered = threading.Event()
+
+        class Channel(_ScriptedChannel):
+            def send(self, message: object) -> None:
+                if isinstance(message, Request) and message.method == "cleanup_scope":
+                    entered.set()
+                    assert release.wait(2)
+                super().send(message)
+                delivered.set()
+
+        channel = Channel()
+        handle = _insert(manager, status=WorkerStatus.READY, channel=channel)
+        handle.methods = ("cleanup_scope",)
+        scope = RequestScope("a", 1)
+
+        def cancel() -> None:
+            manager.cancel_scope(scope)
+            assert entered.wait(2)
+            manager.cancel_scope(scope)
+            returned.set()
+
+        caller = threading.Thread(target=cancel)
+        caller.start()
+        try:
+            assert entered.wait(2)
+            assert returned.wait(2), "очистка scope не должна ждать IPC"
+            assert channel.sent == []
+        finally:
+            release.set()
+            caller.join(2)
+        assert not caller.is_alive()
+        assert delivered.wait(2)
+        assert len(channel.sent) == 1
+        request = channel.sent[0]
+        assert isinstance(request, Request)
+        assert request.scope == scope
+        assert handle.pending[request.id].cancel_requested is False
+
+    def test_scope_cleanup_can_retry_after_unexpected_submission_error(
+        self, manager: WorkerManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle = _insert(manager, status=WorkerStatus.READY, channel=_ScriptedChannel())
+        scope = RequestScope("a", 1)
+        key = (handle.generation, scope)
+        handle.cleanup_pending.add(key)
+
+        def broken_call(*_args: object, **_kwargs: object) -> Future[Any]:
+            raise RuntimeError("submission failed")
+
+        monkeypatch.setattr(WorkerManager, "call", broken_call)
+        with pytest.raises(RuntimeError, match="submission failed"):
+            manager._send_cleanup_scope(handle, scope, handle.generation)
+        assert key not in handle.cleanup_pending
+
+    def test_cancel_keeps_pcm_until_matching_response_and_finishes_once(
+        self, manager: WorkerManager, bus: EventBus
+    ) -> None:
+        handle = _insert(manager, status=WorkerStatus.READY, channel=_ScriptedChannel())
+        completed: list[RequestStopCompleted] = []
+        bus.subscribe(RequestStopCompleted, completed.append, weak=False)
+        scope = RequestScope("a", 1)
+        with bind_lifetime(RequestLifetime(scope)):
+            future = manager.call("w", "pcm", audio=b"\0" * 32, autostart=False)
+        call = next(iter(handle.pending.values()))
+        manager.cancel("w", call.id)
+        manager.cancel("w", call.id)
+        assert isinstance(future.exception(), WorkerCancelledError)
+        assert call.audio is not None
+        assert completed == []
+        manager._on_response(handle, Response(id=call.id, ok=True, scope=RequestScope("b", 2)))
+        assert call.audio is not None
+        response = Response(id=call.id, ok=True, scope=scope)
+        manager._on_response(handle, response)
+        manager._on_response(handle, response)
+        assert call.audio is None
+        assert len(completed) == 1
+        assert completed[0].outcome == "completed"
+
+    @pytest.mark.parametrize("error", [OSError("pipe"), RuntimeError("send")])
+    def test_unknown_delivery_keeps_pcm_until_death_is_confirmed(
+        self, manager: WorkerManager, bus: EventBus, error: Exception
+    ) -> None:
+        process = _FakeProcess(alive=True, terminate_stops=False, kill_stops=False)
+        handle = _insert(
+            manager, status=WorkerStatus.READY, process=process, channel=_SendChannel(error)
+        )
+        completed: list[RequestStopCompleted] = []
+        bus.subscribe(RequestStopCompleted, completed.append, weak=False)
+        future = manager.call("w", "pcm", audio=b"\0" * 32, autostart=False)
+        call = next(iter(handle.pending.values()))
+        assert isinstance(future.exception(), WorkerCrashError)
+        assert call.audio is not None
+        assert completed == []
+        assert handle.status is WorkerStatus.FAILED
+        process._kill_stops = True
+        manager.stop("w", timeout=0)
+        assert call.audio is None
+        assert len(completed) == 1
+        assert completed[0].outcome == "worker_lost"
+        assert handle.status is WorkerStatus.STOPPED
+
+    def test_failed_worker_with_live_process_cannot_be_overwritten(
+        self, manager: WorkerManager
+    ) -> None:
+        process = _FakeProcess(alive=True)
+        replacement = _FakeProcess()
+        handle = _insert(manager, status=WorkerStatus.FAILED, process=process)
+        manager._mp = _FakeContext(replacement)
+        with pytest.raises(WorkerStartError):
+            manager._spawn(handle)
+        assert handle.process is process
+        assert not replacement.started
+
+    def test_restart_replaces_starting_generation_before_process_is_assigned(
+        self, manager: WorkerManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle = _insert(manager, status=WorkerStatus.STARTING)
+        handle.generation = 3
+        spawned: list[int] = []
+
+        def spawn(_manager, current, *, expected_generation) -> None:
+            spawned.append(expected_generation)
+            assert current is handle
+
+        monkeypatch.setattr(WorkerManager, "_spawn", spawn)
+        manager.restart("w")
+        assert spawned == [4]
+
+    def test_old_ready_waiter_does_not_wait_for_new_process(self, manager: WorkerManager) -> None:
+        handle = _insert(manager, status=WorkerStatus.STARTING, process=_FakeProcess(alive=True))
+        handle.generation = 2
+
+        class NoWait:
+            def wait(self, _timeout) -> None:
+                pytest.fail("старое ожидание не должно ждать новый процесс")
+
+        handle.ready = NoWait()
+        with pytest.raises(WorkerStartError):
+            manager._await_ready(handle, _FakeProcess(alive=True), 10, generation=1)
+
+    def test_old_messages_and_eof_cannot_change_new_generation(
+        self, manager: WorkerManager, bus: EventBus
+    ) -> None:
+        handle = _insert(manager, status=WorkerStatus.STARTING)
+        handle.generation = 2
+        handle.last_beat = 42
+        received: list[TtsFinished] = []
+        bus.subscribe(TtsFinished, received.append, weak=False)
+        manager.set_event_translator("w", lambda _kind, _payload: TtsFinished())
+        manager._on_message(handle, Ready(name="w", pid=1), 1)
+        manager._on_message(handle, Heartbeat(seq=1, at=1.0, handled=5), 1)
+        manager._on_message(handle, WorkerEvent(kind="finished"), 1)
+        manager._read_loop(handle, _ScriptedChannel(), 1)
+        manager._worker_died(handle, exit_code=1, reason="old", generation=1)
+        assert handle.status is WorkerStatus.STARTING
+        assert handle.last_beat == 42
+        assert not handle.ready.is_set()
+        assert received == []

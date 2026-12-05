@@ -878,6 +878,19 @@ class HistoryRepository(_Repository):
         row = self._db.query_one(f"SELECT {self._COLUMNS} FROM history WHERE id = ?", (entry_id,))
         return HistoryEntry.from_row(row) if row is not None else None
 
+    def update_response(self, entry_id: int, session_id: str, params: JsonObject) -> bool:
+        """Дополнить свою строку поздним TTS-итогом, сохранив итог действия."""
+        with self._db.transaction():
+            entry = self.get(entry_id)
+            if entry is None or entry.params.get("session_id") != session_id:
+                return False
+            updated = {**entry.params, **params, "session_id": session_id}
+            cursor = self._db.execute(
+                "UPDATE history SET params_json = ? WHERE id = ?",
+                (dump_json(updated), entry_id),
+            )
+            return cursor.rowcount > 0
+
     def recent(self, limit: int = 100, *, offset: int = 0) -> list[HistoryEntry]:
         """Newest entries first — what the history tab shows."""
         rows = self._db.query_all(
@@ -950,7 +963,8 @@ class AuditRepository(_Repository):
     """Security journal: what ran, with which rights."""
 
     _COLUMNS: Final = (
-        "id, ts, command_name, params_json, result, require_admin, elevated, confirmed"
+        "id, ts, command_name, params_json, result, require_admin, elevated, confirmed, "
+        "request_id, session_id, request_generation"
     )
 
     def add(self, entry: AuditEntry) -> AuditEntry:
@@ -960,8 +974,9 @@ class AuditRepository(_Repository):
         entry_id = self._db.insert(
             """
             INSERT INTO audit
-                (ts, command_name, params_json, result, require_admin, elevated, confirmed)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (ts, command_name, params_json, result, require_admin, elevated, confirmed,
+                 request_id, session_id, request_generation)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 to_db_timestamp(ts),
@@ -971,6 +986,9 @@ class AuditRepository(_Repository):
                 int(entry.require_admin),
                 int(entry.elevated),
                 int(entry.confirmed),
+                entry.request_id,
+                entry.session_id,
+                entry.request_generation,
             ),
         )
         return replace(entry, id=entry_id, ts=ts)

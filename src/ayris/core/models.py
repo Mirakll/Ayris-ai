@@ -434,6 +434,9 @@ class AuditEntry:
     #: Whether a dangerous action was explicitly confirmed before it ran. False on
     #: a row that was never dangerous — «не спрашивали», not «отказано».
     confirmed: bool = False
+    request_id: str = ""
+    session_id: str = ""
+    request_generation: int = 0
 
     @classmethod
     def from_row(cls, row: Row) -> Self:
@@ -446,6 +449,9 @@ class AuditEntry:
             require_admin=bool(row["require_admin"]),
             elevated=bool(row["elevated"]),
             confirmed=bool(row["confirmed"]),
+            request_id=row["request_id"],
+            session_id=row["session_id"],
+            request_generation=row["request_generation"],
         )
 
 

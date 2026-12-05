@@ -52,8 +52,9 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import Event, Lock, RLock
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from pydantic import ValidationError
@@ -77,8 +78,16 @@ from ayris.core.errors import (
     AyrisError,
     ParamProblem,
 )
-from ayris.core.events import ActionFailed, ActionFinished, ActionStarted
+from ayris.core.events import ActionFailed, ActionFinished, ActionStarted, ConfirmationWaiting
 from ayris.core.models import AuditEntry, ExecutionResult
+from ayris.core.pipeline_trace import current_trace, find_trace
+from ayris.core.request_scope import (
+    RequestLifetime,
+    RequestScope,
+    bind_lifetime,
+    current_lifetime,
+    current_scope,
+)
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -207,6 +216,8 @@ class ConfirmationRequest:
     title_ru: str
     params: Mapping[str, Any] = field(default_factory=dict)
     request_id: str = ""
+    scope: RequestScope = field(default_factory=current_scope)
+    cancel: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
     @property
     def question_ru(self) -> str:
@@ -297,6 +308,48 @@ def _validate_class(action_class: type[Action]) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def _init_action_thread() -> None:
+    """Attach worker thread to user's interactive desktop before any action or COM initializes."""
+    try:
+        from ayris.utils.winapi import ensure_input_desktop
+
+        ensure_input_desktop()
+    except Exception:
+        pass
+
+
+_ACTION_DEADLINE: ContextVar[tuple[float | None, Event, Callable[[], bool] | None] | None] = (
+    ContextVar("action_deadline", default=None)
+)
+
+
+class _ActionCancelledError(ActionError):
+    """Исполнитель подтвердил остановку до следующего побочного эффекта."""
+
+
+def _with_request_cancel(
+    cancel: Callable[[], bool] | None, request_id: str = ""
+) -> Callable[[], bool] | None:
+    trace = find_trace(request_id) if request_id else current_trace()
+    lifetime = current_lifetime() or (trace.lifetime if trace is not None else None)
+    if lifetime is None:
+        return cancel
+    return lambda: lifetime.cancelled or (cancel is not None and cancel())
+
+
+def check_action_active() -> None:
+    """Запретить поздний ввод, если реестр уже перестал ждать это действие."""
+    state = _ACTION_DEADLINE.get()
+    if state is not None:
+        deadline, expired, cancel = state
+        if cancel is not None and cancel():
+            raise _ActionCancelledError(
+                "action cancelled before changing the desktop", user_message="Действие отменено."
+            )
+        if expired.is_set() or (deadline is not None and time.monotonic() >= deadline):
+            raise ActionTimeout("action exceeded its timeout before changing the desktop")
+
+
 class _WorkerPool:
     """Thread pool for synchronous actions, with the stuck ones subtracted.
 
@@ -307,7 +360,11 @@ class _WorkerPool:
 
     def __init__(self, max_workers: int) -> None:
         self._max = max(1, max_workers)
-        self._pool = ThreadPoolExecutor(max_workers=self._max, thread_name_prefix="ayris-action")
+        self._pool = ThreadPoolExecutor(
+            max_workers=self._max,
+            thread_name_prefix="ayris-action",
+            initializer=_init_action_thread,
+        )
         self._lock = Lock()
         self._stuck = 0
 
@@ -324,7 +381,12 @@ class _WorkerPool:
             return self._max - self._stuck
 
     def run(
-        self, work: Callable[[], ActionResult[Any]], timeout_s: float | None
+        self,
+        work: Callable[[], ActionResult[Any]],
+        timeout_s: float | None,
+        *,
+        cancel: Callable[[], bool] | None = None,
+        on_submit: Callable[[Future[ActionResult[Any]]], None] | None = None,
     ) -> ActionResult[Any]:
         """Run ``work`` on a worker thread, waiting at most ``timeout_s``.
 
@@ -337,11 +399,51 @@ class _WorkerPool:
                 f"all {self._max} action workers are stuck in earlier calls",
                 user_message="Предыдущее действие не отвечает. Перезапустите Ayris.",
             )
-        future = self._pool.submit(work)
+        expired = Event()
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+
+        def guarded() -> ActionResult[Any]:
+            token = _ACTION_DEADLINE.set((deadline, expired, cancel))
+            try:
+                check_action_active()
+                return work()
+            finally:
+                _ACTION_DEADLINE.reset(token)
+
+        context = copy_context()
+        future = self._pool.submit(context.run, guarded)
+        if on_submit is not None:
+            on_submit(future)
         try:
+            if cancel is not None:
+                while True:
+                    if future.done():
+                        return future.result()
+                    if cancel():
+                        if future.done():
+                            return future.result()
+                        expired.set()
+                        if not future.cancel() and not future.done():
+                            self._mark_stuck(future)
+                        raise _ActionCancelledError(
+                            "action cancelled", user_message="Действие отменено."
+                        )
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        raise FutureTimeout()
+                    try:
+                        return future.result(
+                            timeout=min(0.05, remaining) if remaining is not None else 0.05
+                        )
+                    except FutureTimeout:
+                        if future.done():
+                            return future.result()
             return future.result(timeout=timeout_s)
         except FutureTimeout as exc:
-            if not future.cancel():
+            if future.done():
+                return future.result()
+            expired.set()
+            if not future.cancel() and not future.done():
                 self._mark_stuck(future)
             raise ActionTimeout("action exceeded its timeout") from exc
 
@@ -368,6 +470,77 @@ class _WorkerPool:
 # --------------------------------------------------------------------------- #
 # Registry
 # --------------------------------------------------------------------------- #
+
+
+class _ActionAttempt:
+    """Один фактический итог, в том числе после прекращения ожидания."""
+
+    def __init__(
+        self,
+        registry: ActionRegistry,
+        action: Action,
+        params: ActionParams,
+        started: float,
+        request_id: str,
+        confirmed: bool,
+    ) -> None:
+        self.registry = registry
+        self.action = action
+        self.params = params
+        self.started = started
+        self.request_id = request_id
+        self.confirmed = confirmed
+        trace = find_trace(request_id) if request_id else current_trace()
+        self.lifetime = current_lifetime() or (
+            trace.lifetime if trace else RequestLifetime(RequestScope(request_id))
+        )
+        self.lock = RLock()
+        self.future: Any = None
+        self.finished = False
+        self.value: ActionResult[Any] | None = None
+        self.error: ActionError | None = None
+
+    def attach(self, future: Any) -> None:
+        self.future = future
+        future.add_done_callback(self.finish)
+
+    def finish(self, future: Any) -> None:
+        with self.lock:
+            if self.finished or not future.done():
+                return
+            self.finished = True
+            with bind_lifetime(self.lifetime):
+                try:
+                    result = future.result()
+                except BaseException as exc:
+                    error = (
+                        _ActionCancelledError("action stopped", user_message="Действие отменено.")
+                        if future.cancelled()
+                        else exc
+                    )
+                    self.error = self.registry._fail(
+                        self.action,
+                        self.params,
+                        error,
+                        request_id=self.request_id,
+                        confirmed=self.confirmed,
+                    )
+                else:
+                    self.value = self.registry._settle(
+                        self.action,
+                        self.params,
+                        result,
+                        self.started,
+                        request_id=self.request_id,
+                        confirmed=self.confirmed,
+                    )
+
+    def result(self) -> ActionResult[Any]:
+        self.finish(self.future)
+        if self.error is not None:
+            raise self.error
+        assert self.value is not None
+        return self.value
 
 
 class ActionRegistry:
@@ -578,6 +751,7 @@ class ActionRegistry:
         *,
         request_id: str = "",
         command_id: int | None = None,
+        cancel: Callable[[], bool] | None = None,
     ) -> ActionResult[Any]:
         """Run one action and return its result.
 
@@ -595,19 +769,61 @@ class ActionRegistry:
             ActionTimeout: Ran past ``meta.timeout_ms``.
             ActionError: Anything the action itself raised, wrapped.
         """
-        action, validated, confirmed = self._prepare(name, params, request_id=request_id)
+        trace = find_trace(request_id) if request_id else current_trace()
+        if current_lifetime() is None and trace is not None:
+            with bind_lifetime(trace.lifetime):
+                return self.execute(
+                    name, params, request_id=request_id, command_id=command_id, cancel=cancel
+                )
+        cancel = _with_request_cancel(cancel, request_id)
+        if cancel is not None and cancel():
+            raise ActionError("action cancelled", user_message="Действие отменено.")
+        action, validated, confirmed = self._prepare(
+            name, params, request_id=request_id, cancel=cancel
+        )
+        if cancel is not None and cancel():
+            raise self._fail(
+                action,
+                validated,
+                _ActionCancelledError("action cancelled", user_message="Действие отменено."),
+                request_id=request_id,
+                confirmed=confirmed,
+            )
         meta = action.meta
         started = self._clock()
         self._announce(action, validated, request_id=request_id, command_id=command_id)
+        trace = find_trace(request_id) if request_id else current_trace()
+        attempt = trace.next_attempt("action") if trace is not None else 0
+        if trace is not None:
+            trace.mark("action_enqueued", attempt=attempt, lane="action")
+        completion = _ActionAttempt(self, action, validated, started, request_id, confirmed)
+
+        def invoke() -> ActionResult[Any]:
+            if trace is None:
+                return action.run(validated)
+            with (
+                trace.bound(),
+                bind_lifetime(completion.lifetime),
+                trace.span("action", attempt=attempt, lane="action"),
+            ):
+                trace.mark("action_dequeued", attempt=attempt, lane="action")
+                result = action.run(validated)
+                trace.mark("action_result", attempt=attempt, lane="action", ok=result.ok)
+                return result
+
         try:
-            result = self._pool.run(lambda: action.run(validated), meta.timeout_s)
+            self._pool.run(invoke, meta.timeout_s, cancel=cancel, on_submit=completion.attach)
         except BaseException as exc:
+            if completion.future is not None:
+                # Future пробуждает ожидание раньше done callback. Завершённая
+                # ошибка должна попасть в audit до возврата управления;
+                # ещё выполняющееся действие позже сохранит свой callback.
+                completion.finish(completion.future)
+                raise _as_action_error(action, exc) from exc
             raise self._fail(
                 action, validated, exc, request_id=request_id, confirmed=confirmed
             ) from exc
-        return self._settle(
-            action, validated, result, started, request_id=request_id, confirmed=confirmed
-        )
+        return completion.result()
 
     async def aexecute(
         self,
@@ -616,28 +832,114 @@ class ActionRegistry:
         *,
         request_id: str = "",
         command_id: int | None = None,
+        cancel: Callable[[], bool] | None = None,
     ) -> ActionResult[Any]:
         """Await one action. Same contract as :meth:`execute`."""
         import asyncio
 
-        action, validated, confirmed = self._prepare(name, params, request_id=request_id)
+        trace = find_trace(request_id) if request_id else current_trace()
+        if current_lifetime() is None and trace is not None:
+            with bind_lifetime(trace.lifetime):
+                return await self.aexecute(
+                    name, params, request_id=request_id, command_id=command_id, cancel=cancel
+                )
+        # Action.arun по умолчанию оборачивает run в to_thread. Отмена asyncio
+        # Task не останавливает этот поток: его фактический итог ведёт execute.
+        if type(self.get(name)).arun is Action.arun:
+            stopped = Event()
+            original_cancel = cancel
+
+            def is_cancelled() -> bool:
+                return stopped.is_set() or (original_cancel is not None and original_cancel())
+
+            pending = asyncio.create_task(
+                asyncio.to_thread(
+                    self.execute,
+                    name,
+                    params,
+                    request_id=request_id,
+                    command_id=command_id,
+                    cancel=is_cancelled,
+                )
+            )
+            try:
+                return await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                stopped.set()
+                pending.add_done_callback(
+                    lambda done: None if done.cancelled() else done.exception()
+                )
+                raise
+
+        cancel = _with_request_cancel(cancel, request_id)
+        if cancel is not None and cancel():
+            raise ActionError("action cancelled", user_message="Действие отменено.")
+        action, validated, confirmed = await asyncio.to_thread(
+            self._prepare, name, params, request_id=request_id, cancel=cancel
+        )
+        if cancel is not None and cancel():
+            raise self._fail(
+                action,
+                validated,
+                _ActionCancelledError("action cancelled", user_message="Действие отменено."),
+                request_id=request_id,
+                confirmed=confirmed,
+            )
         meta = action.meta
         started = self._clock()
         self._announce(action, validated, request_id=request_id, command_id=command_id)
+        expired = Event()
+        deadline = None if meta.timeout_s is None else time.monotonic() + meta.timeout_s
+        token = _ACTION_DEADLINE.set((deadline, expired, cancel))
+        trace = find_trace(request_id) if request_id else current_trace()
+        attempt = trace.next_attempt("action") if trace is not None else 0
+        if trace is not None:
+            trace.mark("action_enqueued", attempt=attempt, lane="action")
+        completion = _ActionAttempt(self, action, validated, started, request_id, confirmed)
+
+        async def invoke() -> ActionResult[Any]:
+            check_action_active()
+            if trace is None:
+                return await action.arun(validated)
+            with (
+                trace.bound(),
+                bind_lifetime(completion.lifetime),
+                trace.span("action", attempt=attempt, lane="action"),
+            ):
+                trace.mark("action_dequeued", attempt=attempt, lane="action")
+                result = await action.arun(validated)
+                trace.mark("action_result", attempt=attempt, lane="action", ok=result.ok)
+                return result
+
+        task = asyncio.create_task(invoke())
+        completion.attach(task)
+
         try:
-            result = await asyncio.wait_for(action.arun(validated), meta.timeout_s)
+            while not task.done():
+                check_action_active()
+                remaining = None if deadline is None else deadline - time.monotonic()
+                await asyncio.wait(
+                    {task}, timeout=0.05 if remaining is None else max(0, min(0.05, remaining))
+                )
+            task.result()
         except TimeoutError as exc:
             error = ActionTimeout("action exceeded its timeout")
-            raise self._fail(
-                action, validated, error, request_id=request_id, confirmed=confirmed
-            ) from exc
+            raise error from exc
         except BaseException as exc:
-            raise self._fail(
-                action, validated, exc, request_id=request_id, confirmed=confirmed
-            ) from exc
-        return self._settle(
-            action, validated, result, started, request_id=request_id, confirmed=confirmed
-        )
+            raise _as_action_error(action, exc) from exc
+        finally:
+            expired.set()
+            try:
+                if not task.done():
+                    task.cancel()
+                    # Cooperative cleanup completes before returning. A coroutine
+                    # suppressing cancellation must not defeat the action deadline.
+                    await asyncio.wait({task}, timeout=0.1)
+            finally:
+                if task.done():
+                    completion.finish(task)
+                _ACTION_DEADLINE.reset(token)
+        return completion.result()
 
     def undo(self, name: str, token: str, *, request_id: str = "") -> ActionResult[Any]:
         """Reverse an earlier call of ``name`` using the token it returned.
@@ -675,7 +977,12 @@ class ActionRegistry:
     # -- internals --------------------------------------------------------- #
 
     def _prepare(
-        self, name: str, params: Mapping[str, Any] | None, *, request_id: str
+        self,
+        name: str,
+        params: Mapping[str, Any] | None,
+        *,
+        request_id: str,
+        cancel: Callable[[], bool] | None = None,
     ) -> tuple[Action, ActionParams, bool]:
         """Resolve the action, validate parameters, check rights, ask permission.
 
@@ -698,7 +1005,7 @@ class ActionRegistry:
             ) from error
         confirmed = False
         if action.meta.is_dangerous or self._confirmation_required(action):
-            verdict = self._ask(action, validated, request_id=request_id)
+            verdict = self._ask(action, validated, request_id=request_id, cancel=cancel)
             if not verdict.confirmed:
                 raise self._refuse(
                     action,
@@ -739,7 +1046,7 @@ class ActionRegistry:
         log: str,
     ) -> ActionError:
         """Journal, publish and log a refusal made before the action ran."""
-        self._record(action, params, outcome)
+        self._record(action, params, outcome, request_id=request_id)
         self._publish(
             ActionFailed(
                 action=action.meta.name,
@@ -752,7 +1059,14 @@ class ActionRegistry:
         _log.warning(log, action.meta.name)
         return error
 
-    def _ask(self, action: Action, params: ActionParams, *, request_id: str) -> ConfirmationVerdict:
+    def _ask(
+        self,
+        action: Action,
+        params: ActionParams,
+        *,
+        request_id: str,
+        cancel: Callable[[], bool] | None = None,
+    ) -> ConfirmationVerdict:
         """Put the question to whoever is answering it, and never trust the answer.
 
         A confirmation mechanism that raises is a refusal, not a pass: an
@@ -764,17 +1078,45 @@ class ActionRegistry:
             title_ru=action.meta.title_ru,
             params=mask_params(params),
             request_id=request_id,
+            cancel=cancel,
         )
         confirm = self._confirm
         if confirm is None:
             return _confirmation_from_settings(request)
+        from uuid import uuid4
+
+        from ayris.core.config import get_settings
+        from ayris.security.confirmation import _bounded
+
+        timeout = get_settings().privacy.confirmation_timeout_sec
+        confirmation_id = uuid4().hex
+        self._publish(
+            ConfirmationWaiting(
+                request_id=request_id, timeout_sec=timeout, confirmation_id=confirmation_id
+            )
+        )
         try:
-            answer = confirm(request)
+            completed, answer = _bounded(lambda: confirm(request), timeout, cancel=cancel)
+            if cancel is not None and cancel():
+                return ConfirmationVerdict.no("cancelled", user_message="Действие отменено.")
+            if not completed:
+                return ConfirmationVerdict.no(
+                    "timeout", user_message="Время ожидания подтверждения истекло."
+                )
         except AyrisError as exc:
             _log.exception("confirmation for %s failed", action.meta.name)
             return ConfirmationVerdict.no(
                 f"confirmation raised: {exc.technical}",
                 user_message=exc.user_message,
+            )
+        finally:
+            self._publish(
+                ConfirmationWaiting(
+                    active=False,
+                    request_id=request_id,
+                    timeout_sec=timeout,
+                    confirmation_id=confirmation_id,
+                )
             )
         if isinstance(answer, ConfirmationVerdict):
             return answer
@@ -836,7 +1178,7 @@ class ActionRegistry:
     ) -> ActionResult[Any]:
         """Stamp the duration, publish, journal, log. One exit for every success."""
         stamped = result.with_duration(int((self._clock() - started) * 1000))
-        self._record(action, params, stamped.execution, confirmed=confirmed)
+        self._record(action, params, stamped.execution, request_id=request_id, confirmed=confirmed)
         self._publish(
             ActionFinished(
                 action=action.meta.name,
@@ -875,12 +1217,12 @@ class ActionRegistry:
                 if isinstance(error, ActionRequiresAdmin)
                 else (
                     ExecutionResult.CANCELLED
-                    if isinstance(error, ActionNotConfirmed)
+                    if isinstance(error, ActionNotConfirmed | _ActionCancelledError)
                     else ExecutionResult.ERROR
                 )
             )
         )
-        self._record(action, params, outcome, confirmed=confirmed)
+        self._record(action, params, outcome, request_id=request_id, confirmed=confirmed)
         self._publish(
             ActionFailed(
                 action=action.meta.name,
@@ -902,6 +1244,7 @@ class ActionRegistry:
         params: ActionParams | None,
         outcome: ExecutionResult,
         *,
+        request_id: str = "",
         confirmed: bool = False,
     ) -> None:
         """Write one row to the audit trail, secrets masked, failures swallowed."""
@@ -916,6 +1259,9 @@ class ActionRegistry:
             require_admin=action.meta.require_admin,
             elevated=self._elevated(),
             confirmed=confirmed,
+            request_id=request_id,
+            session_id=current_scope().session_id,
+            request_generation=current_scope().generation,
         )
         try:
             self._audit.add(entry)
@@ -930,7 +1276,9 @@ class ActionRegistry:
             _log.exception("could not read the audit setting; journalling anyway")
             return True
 
-    def _publish(self, event: ActionStarted | ActionFinished | ActionFailed) -> None:
+    def _publish(
+        self, event: ActionStarted | ActionFinished | ActionFailed | ConfirmationWaiting
+    ) -> None:
         if self._bus is None:
             return
         try:
@@ -952,7 +1300,7 @@ def _walk_modules(root: Any) -> Iterator[str]:
         yield info.name
 
 
-def _as_action_error(action: Action, exc: BaseException, *, undo: bool) -> ActionError:
+def _as_action_error(action: Action, exc: BaseException, *, undo: bool = False) -> ActionError:
     """Wrap an arbitrary failure in the typed error the callers expect."""
     if isinstance(exc, ActionError):
         return exc

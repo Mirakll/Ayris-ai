@@ -36,6 +36,7 @@ dependencies = [
     # --- Audio capture / VAD ---
     "sounddevice==0.5.1",
     "numpy==1.26.4",
+    "scipy==1.15.3",
     "webrtcvad-wheels==2.0.14",
     # Ships a prebuilt RNNoise for win_amd64, manylinux и macOS; ayris.audio.denoise
     # берёт из пакета только саму библиотеку через ctypes, его питонью обёртку — нет.
@@ -108,6 +109,8 @@ dependencies = [
     "winrt-Windows.Security.Credentials.UI==3.2.1; sys_platform == 'win32'",
     # --- Web ---
     "requests==2.32.3",
+    "av==18.1.0",
+    "yandex-music==3.2.2",
     # Windows не носит с собой базу таймзон IANA, поэтому `zoneinfo` там
     # падает на любом `ZoneInfo("Asia/Tokyo")` с ZoneInfoNotFoundError и пустым
     # TZPATH. Мгновенные ответы («сколько времени в Токио») получают имя зоны от
@@ -334,6 +337,7 @@ module = [
     "vosk.*",
     "webrtcvad.*",
     "winrt.*",
+    "yandex_music.*",
 ]
 ignore_missing_imports = true
 

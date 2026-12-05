@@ -25,6 +25,7 @@ it has fewer usable positions than it does on the other engines.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -72,12 +73,13 @@ class VoskKwsEngine(WakeWordEngine):
     package: ClassVar[str] = "vosk"
     module: ClassVar[str] = "vosk"
 
-    __slots__ = ("_model", "_recognizer", "_texts")
+    __slots__ = ("_model", "_recognizer", "_samples_seen", "_texts")
 
     def __init__(self) -> None:
         super().__init__()
         self._model: Any = None
         self._recognizer: Any = None
+        self._samples_seen = 0
         self._texts: frozenset[str] = frozenset()
 
     @property
@@ -128,6 +130,7 @@ class VoskKwsEngine(WakeWordEngine):
 
         self._texts = frozenset(phrase.text for phrase in phrases)
         self._recognizer = self._build_recognizer(module, sorted(self._texts))
+        self._samples_seen = 0
         self._spec = spec
         _log.info("vosk kws loaded from %s with %d phrase(s)", directory, len(self._texts))
 
@@ -153,6 +156,7 @@ class VoskKwsEngine(WakeWordEngine):
                 user_message="Ошибка распознавания слова активации.",
             ) from exc
 
+        self._samples_seen += len(frame) // 2
         parsed = self._parse(payload)
         text = normalise_phrase(str(parsed.get("text") or parsed.get("partial") or ""))
         if not text:
@@ -164,6 +168,7 @@ class VoskKwsEngine(WakeWordEngine):
         score = self._confidence(parsed) if final else _PARTIAL_CONFIDENCE
         if score < MIN_THRESHOLD:
             return None
+        lag = self._word_end_lag(parsed, phrase) if final else 0.0
         if final:
             # The decoder would otherwise start the next phrase carrying the
             # tail of this one, and a second frame of the same utterance would
@@ -174,11 +179,13 @@ class VoskKwsEngine(WakeWordEngine):
             score=score,
             engine=self.name,
             scores={phrase: score},
+            word_end_lag=lag,
         )
 
     def unload(self) -> None:
         """Drop the recogniser and the model.  Safe to call twice."""
         self._recognizer = None
+        self._samples_seen = 0
         self._model = None
         self._texts = frozenset()
         self._spec = None
@@ -190,6 +197,8 @@ class VoskKwsEngine(WakeWordEngine):
             return
         reset = getattr(recognizer, "Reset", None)
         if callable(reset):
+            # Kaldi Reset сохраняет абсолютные координаты слов. Счётчик
+            # сбрасывается только вместе с новым decoder, не поколением wake.
             reset()
 
     # ------------------------------------------------------------------ helpers
@@ -245,6 +254,27 @@ class VoskKwsEngine(WakeWordEngine):
         except (TypeError, ValueError):
             return {}
         return parsed if isinstance(parsed, dict) else {}
+
+    def _word_end_lag(self, parsed: Mapping[str, Any], phrase: str) -> float:
+        """Задержка финального результата относительно конца самого имени.
+
+        Пауза Vosk и слова команды после имени не сдвигают окно проверки.
+        Partial без границ продолжает использовать время обработанного кадра.
+        """
+        words = parsed.get("result")
+        if not isinstance(words, list):
+            return 0.0
+        tokens = phrase.split()
+        for index in range(len(words) - len(tokens), -1, -1):
+            span = words[index : index + len(tokens)]
+            if not all(isinstance(word, dict) for word in span):
+                continue
+            if [normalise_phrase(str(word.get("word", ""))) for word in span] != tokens:
+                continue
+            end = span[-1].get("end")
+            if isinstance(end, int | float) and not isinstance(end, bool) and math.isfinite(end):
+                return self._samples_seen / self.sample_rate - float(end)
+        return 0.0
 
     @staticmethod
     def _confidence(parsed: Mapping[str, Any]) -> float:

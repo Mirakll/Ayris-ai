@@ -498,7 +498,7 @@ class TestSegmenterControl:
             on_speech_started=lambda start: events.append(f"start:{start.frame_index}"),
             on_speech_ended=lambda segment: events.append(f"end:{segment.reason.value}"),
         )
-        segmenter = Segmenter(callbacks=callbacks)
+        segmenter = Segmenter(SegmenterSettings(silence_ms=700), callbacks=callbacks)
         segmenter.push(wav("two_utterances.wav"))
         segmenter.flush()
         assert events == ["start:0", "end:silence", "start:83", "end:silence"]
@@ -997,7 +997,11 @@ class TestLiveMicrophone:
     @pytest.mark.hardware
     def test_calibration_against_a_real_room(self):
         """Stay quiet for two seconds while this one runs."""
+        import os
         import time
+
+        if os.environ.get("AYRIS_TEST_MICROPHONE") == "0":
+            pytest.skip("AYRIS_TEST_MICROPHONE=0 — запись с микрофона явно отключена")
 
         from ayris.audio.capture import AudioCapture, CaptureSettings
 
@@ -1016,3 +1020,13 @@ class TestLiveMicrophone:
         report = calibrate_pcm(silence)
         assert report.recommended.noise_floor_db < 0.0
         assert 0.0 <= report.recommended.vad_threshold <= 1.0
+
+
+def test_microphone_opt_out_skips_before_creating_capture(monkeypatch):
+    """Полный тихий прогон не должен даже создавать физический capture."""
+    from ayris.audio import capture
+
+    monkeypatch.setenv("AYRIS_TEST_MICROPHONE", "0")
+    monkeypatch.setattr(capture, "AudioCapture", lambda *_: pytest.fail("микрофон создан"))
+    with pytest.raises(pytest.skip.Exception, match="AYRIS_TEST_MICROPHONE=0"):
+        TestLiveMicrophone().test_calibration_against_a_real_room()

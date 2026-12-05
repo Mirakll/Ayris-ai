@@ -43,7 +43,9 @@ in the sandbox with no sound card and no Windows.
 
 from __future__ import annotations
 
+import re
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -51,7 +53,8 @@ from enum import StrEnum
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from ayris.audio.stt.base import AudioBuffer
+from ayris.audio.capture import apply_gain, pcm_level
+from ayris.audio.stt.base import SILENCE_DBFS, AudioBuffer
 from ayris.core.errors import ActionError, AyrisError, LlmError, SttError, TtsError
 from ayris.core.events import (
     ActionFailed,
@@ -61,24 +64,41 @@ from ayris.core.events import (
     AgentStepStarted,
     AgentTurnFinished,
     AssistantReplied,
+    AudioInputReady,
+    BargeInDetected,
     CancelRequested,
+    CommandCompleted,
+    ConfirmationWaiting,
+    Event,
     EventBus,
     IntentMatched,
+    MicToggled,
+    MusicCommandDetected,
     SpeechEnded,
     SpeechStarted,
     TranscriptReady,
+    TtsFinished,
+    TtsStarted,
     WakeWordDetected,
+    WorkerCrashed,
 )
 from ayris.core.models import ExecutionResult, HistoryEntry, JsonObject
 from ayris.core.pipeline_states import (
     ASSISTANT_STATES,
     BUSY_STATES,
+    AudioInputState,
+    AudioOutputState,
+    DeadlineToken,
     PipelineState,
     PipelineStateMachine,
     PipelineTimeouts,
     Scheduler,
+    ThreadScheduler,
+    Timer,
 )
-from ayris.core.pipeline_trace import PipelineTrace, Stage, TraceRecord
+from ayris.core.pipeline_trace import PipelineTrace, Stage, TraceRecord, find_trace
+from ayris.core.power_events import SystemResumed, SystemSuspending
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime
 from ayris.core.state import AssistantState, StateMachine
 from ayris.nlu.context import DialogContext, ObjectKind
 from ayris.nlu.followup import (
@@ -91,7 +111,14 @@ from ayris.nlu.followup import (
     resolve_followup,
 )
 from ayris.nlu.gibberish import looks_like_gibberish
-from ayris.nlu.llm.agent import AgentStep, run_agent
+from ayris.nlu.llm.agent import (
+    AgentOutcome,
+    AgentStep,
+    command_answer,
+    run_agent,
+    unresolved_failures,
+    unverified_action_claim,
+)
 from ayris.nlu.llm.base import LlmClient, LlmMessage, LlmResponse, LlmTool, NullLlmClient
 from ayris.nlu.llm.factory import is_cloud_provider
 from ayris.nlu.llm.json_nlu import NluDecision, interpret, resolve_command
@@ -112,7 +139,8 @@ from ayris.nlu.llm.tools import (
     render_catalog,
 )
 from ayris.nlu.matcher import Matcher, MatchResult
-from ayris.nlu.normalize import normalize
+from ayris.nlu.normalize import TEXT_ADDRESS_FORMS, normalize
+from ayris.nlu.quick_replies import QuickReplies
 from ayris.nlu.slot_types import SlotContext
 from ayris.nlu.slots import SlotSet
 from ayris.utils.logger import get_logger, get_pipeline_logger
@@ -206,6 +234,11 @@ SOURCE_WAKE: Final = "wake"
 #: continue without the wake word being said again. Gated on
 #: ``voice.wake.continue_listening``; its listening window times out silently.
 SOURCE_FOLLOWUP: Final = "followup"
+SOURCE_BARGE_IN: Final = "barge-in"
+
+_BARGE_STT_MAX_GAIN: Final = 4.0
+_BARGE_STT_TARGET_RMS: Final = 0.04
+_BARGE_STT_MAX_PEAK: Final = 0.8
 
 #: How many finished traces DevTools can look back over. A trace is a few hundred
 #: bytes and the tab shows a table, not a log.
@@ -418,6 +451,23 @@ class _Cancelled(_Stop):
         super().__init__(ExecutionResult.CANCELLED)
 
 
+@dataclass(slots=True, eq=False)
+class _SpeechReservation:
+    """Подготовка одной озвучки; её finish не освобождает чужой выход."""
+
+    scope: RequestScope
+    started: bool = False
+
+
+@dataclass(slots=True)
+class _AudioPart:
+    """Исходный endpoint и его PCM; None пока идёт получение из воркера."""
+
+    endpoint: SpeechEnded
+    onset: SpeechStarted | None = None
+    audio: AudioBuffer | None = None
+
+
 @dataclass(slots=True)
 class _Session:
     """One pass in flight. Mutable, owned by the thread running it."""
@@ -427,7 +477,10 @@ class _Session:
     mode: NluMode
     text: str = ""
     audio: AudioBuffer | None = None
+    #: Имя из принятого акустического события, а не из STT или метки source.
+    confirmed_address: str = ""
     cancelled: bool = False
+    finished: bool = False
     reason: str = ""
     speech: SpeechHandleLike | None = None
     from_text: bool = False
@@ -440,12 +493,27 @@ class _Session:
     #: Ограничено :data:`_MAX_FALSE_ONSET_REARMS`, чтобы постоянный шум не крутил
     #: сессию без конца, а истёк по таймауту окна.
     false_onset_rearms: int = 0
+    spoken_answer: bool = False
+    barge_handoff_pending: bool = False
+    media_command: bool = False
+    pending_parts: list[_AudioPart] = field(default_factory=list)
+    seen_segment_ids: set[int] = field(default_factory=set)
+    handoff_pending: bool = False
+    input_cancel_reason: str = ""
+    recording_budget_set: bool = False
+    audio_segment_id: int = 0
+    joined_command_parts: bool = False
+    command_done: threading.Event = field(default_factory=threading.Event)
+    command_result: CommandCompleted | None = None
+    confirmations: set[str] = field(default_factory=set)
+    resume_stage: PipelineState = PipelineState.EXECUTING
 
     def mark_cancelled(self, reason: str) -> SpeechHandleLike | None:
         """Flag the session and hand back the speech to stop, if any."""
         self.cancelled = True
         if not self.reason:
             self.reason = reason
+        self.trace.lifetime.cancel()
         return self.speech
 
 
@@ -464,13 +532,17 @@ class _Plan:
     cancelled: bool = False
     #: What to say, when the whole answer is a sentence.
     speak: str = ""
+    #: Sound reference to play (e.g. from quick replies).
+    sound: str = ""
+    #: Whether to voice the sentence out loud via TTS (True) or only print to chat (False).
+    speak_aloud: bool = True
     #: Outcome to close the session with, for everything but ``resolved``.
     outcome: ExecutionResult = ExecutionResult.OK
 
     @property
     def speak_only(self) -> bool:
-        """Whether the answer is a sentence and there is nothing to run."""
-        return not self.resolved and not self.cancelled and bool(self.speak)
+        """Whether the answer is a sentence or sound and there is nothing to run."""
+        return not self.resolved and not self.cancelled and bool(self.speak or self.sound)
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,6 +576,52 @@ class PipelineResult:
 # ----------------------------------------------------------------------
 # the pipeline
 # ----------------------------------------------------------------------
+
+
+_AGENT_TOOL_NAMES: Final = frozenset(
+    {
+        "RunApp",
+        "CloseApp",
+        "FocusWindow",
+        "ListWindows",
+        "WindowState",
+        "UiInspect",
+        "UiClick",
+        "OcrScreen",
+        "ScreenshotWindow",
+        "MouseClick",
+        "MouseMove",
+        "TypeText",
+        "KeyPress",
+        "SetVolume",
+        "SetBluetooth",
+        "GetBluetoothState",
+        "ListBluetooth",
+        "OpenURL",
+        "SearchWeb",
+        "InstantAnswer",
+        "YMSearch",
+        "YMWave",
+        "YMPlaylist",
+        "YMPlay",
+        "YMPause",
+        "YMToggle",
+        "YMNext",
+        "YMPrev",
+        "YMLike",
+        "NowPlaying",
+        "CreateFolder",
+        "ListDir",
+        "FindFiles",
+        "ReadTextFile",
+        "WriteTextFile",
+        "OpenTextFile",
+        "CopyFile",
+        "MoveFile",
+        "DeleteFile",
+        "FileInfo",
+    }
+)
 
 
 class Pipeline:
@@ -546,39 +664,71 @@ class Pipeline:
 
     __slots__ = (
         "_actions",
+        "_audio_clock",
+        "_audio_control",
+        "_barge_handoff",
         "_bus",
         "_catalog",
         "_clock",
         "_context",
         "_continue_listening",
-        "_echo_guard",
         "_fallback_chat",
+        "_follow_up_pending",
+        "_follow_up_timer",
         "_gateway",
         "_gibberish_turn",
         "_history",
+        "_input_ready_generation",
+        "_input_snapshot",
+        "_input_sync_held",
+        "_is_tts_playing",
+        "_last_tts_finished_at",
+        "_latest_trace",
         "_llm",
         "_llm_understanding",
         "_lock",
         "_matcher",
+        "_measurement_traces",
         "_memory",
         "_mode",
+        "_music_active",
+        "_music_busy",
+        "_music_generation",
+        "_music_key",
+        "_music_playing",
+        "_output_active",
         "_phrase_source",
         "_pipeline_log",
         "_prewarm",
         "_prompt_override_dir",
         "_prompt_resources_dir",
+        "_quick_replies",
         "_record_transcript",
+        "_request_generation",
         "_runner",
+        "_scheduler",
         "_session",
         "_settings",
         "_speak_gate",
+        "_speech_active",
+        "_speech_start_event",
+        "_speech_tainted",
         "_state",
         "_states",
         "_store_history",
         "_stt",
         "_subscriptions",
+        "_suspended",
+        "_terminal_lifetime",
         "_traces",
         "_tts",
+        "_tts_finished",
+        "_tts_render_epoch",
+        "_tts_requests",
+        "_tts_reservations",
+        "_tts_subscriptions",
+        "_visual_error",
+        "_wait_for_commands",
     )
 
     def __init__(
@@ -591,6 +741,7 @@ class Pipeline:
         stt: SttSource | None = None,
         tts: SpeechOutput | None = None,
         actions: ActionRunner | None = None,
+        wait_for_commands: bool = False,
         llm: LlmClient | None = None,
         phrase_source: PhraseSource | None = None,
         history: HistorySink | None = None,
@@ -605,30 +756,65 @@ class Pipeline:
         prompt_resources_dir: Path | None = None,
         prompt_override_dir: Path | None = None,
         prewarm: Callable[[NluMode], None] | None = None,
+        quick_replies: QuickReplies | None = None,
+        audio_control: Callable[[JsonObject], None] | None = None,
+        audio_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._bus = bus
         self._state = state
+        self._visual_error = ""
         self._matcher = matcher
         self._context = context
         self._stt = stt
         self._tts = tts
         self._actions = actions
+        self._wait_for_commands = wait_for_commands
         self._llm: LlmClient = llm if llm is not None else NullLlmClient()
         self._phrase_source = phrase_source
         self._history = history
         self._settings = settings
+        self._quick_replies = quick_replies
+        self._audio_control = audio_control
+        self._audio_clock = audio_clock
+        self._barge_handoff: BargeInDetected | None = None
+        self._input_sync_held = False
+        self._music_active = False
+        self._music_playing = False
+        self._music_busy = False
+        self._music_generation = 0
+        self._music_key: tuple[object, ...] = ()
+        self._input_snapshot: tuple[object, ...] = ()
+        self._input_ready_generation = -1
+        self._speech_active = False
+        self._speech_start_event: SpeechStarted | None = None
+        self._speech_tainted = False
         self._runner: Runner = runner if runner is not None else thread_runner
         self._clock: Callable[[], float] = clock if clock is not None else perf_counter
         self._lock = threading.RLock()
         self._speak_gate = threading.Lock()
         self._session: _Session | None = None
+        self._request_generation = 0
+        self._latest_trace: PipelineTrace | None = None
+        self._terminal_lifetime: RequestLifetime | None = None
+        self._suspended = False
+        self._follow_up_pending = ""
+        self._follow_up_timer: Timer | None = None
+        self._scheduler = scheduler if scheduler is not None else ThreadScheduler()
         self._traces: list[TraceRecord] = []
+        # Keep async macro/TTS marks alive for the same bounded diagnostic window.
+        self._measurement_traces: list[PipelineTrace] = []
         self._subscriptions: list[Callable[[], None]] = []
         self._mode = NluMode.HYBRID
         self._store_history = True
         self._record_transcript = True
         self._pipeline_log = False
-        self._echo_guard = False
+        self._is_tts_playing: bool = False
+        self._tts_requests: dict[str, RequestScope] = {}
+        self._tts_finished: dict[tuple[RequestScope, str], None] = {}
+        self._tts_reservations: list[_SpeechReservation] = []
+        self._output_active = False
+        self._tts_render_epoch = 0
+        self._last_tts_finished_at: float = float("-inf")
         self._llm_understanding = False
         self._fallback_chat = False
         # Keep the microphone open after an answer so the user can carry on the
@@ -648,9 +834,21 @@ class Pipeline:
         self._states = PipelineStateMachine(
             bus,
             timeouts=self._initial_timeouts(settings, timeouts),
-            on_timeout=self._on_timeout,
-            scheduler=scheduler,
+            on_deadline=self._on_deadline,
+            scheduler=self._scheduler,
         )
+        # Output continues to exist when voice input is disabled. In particular,
+        # a preview finishing while detached must still release the input gate.
+        self._tts_subscriptions = [
+            bus.subscribe(TtsStarted, self._on_tts_started, weak=False),
+            bus.subscribe(TtsFinished, self._on_tts_finished, weak=False),
+            bus.subscribe(CommandCompleted, self._on_command_completed, weak=False),
+            bus.subscribe(ConfirmationWaiting, self._on_confirmation, weak=False),
+            bus.subscribe(CancelRequested, self._on_cancel_requested, weak=False),
+            bus.subscribe(SystemSuspending, self._on_suspend, weak=False),
+            bus.subscribe(SystemResumed, self._on_resume, weak=False),
+            bus.subscribe(WorkerCrashed, self._on_worker_crashed, weak=False),
+        ]
 
     @staticmethod
     def _initial_timeouts(
@@ -673,11 +871,6 @@ class Pipeline:
         # выбирал ветку, а не угадывал по одному NluMode.HYBRID.
         self._llm_understanding = settings.ai.llm_understanding
         self._fallback_chat = settings.ai.fallback_to_llm
-        # Whether the microphone is trusted while Ayris is speaking. On means an
-        # activation during the answer is treated as the assistant's own voice
-        # coming back through the speakers and is dropped; a hotkey or a typed
-        # command ignores it, since neither can be an echo.
-        self._echo_guard = not settings.voice.tts.interrupt_on_speech
         self._continue_listening = settings.voice.wake.continue_listening
         if self._memory is not None:
             self._memory.configure(
@@ -701,22 +894,34 @@ class Pipeline:
         if self._subscriptions:
             return
         self._subscriptions = [
+            self._bus.subscribe(AudioInputReady, self._on_audio_input_ready, weak=False),
             self._bus.subscribe(WakeWordDetected, self._on_wake_word, weak=False),
+            self._bus.subscribe(BargeInDetected, self._on_barge_in, weak=False),
             self._bus.subscribe(SpeechStarted, self._on_speech_started, weak=False),
             self._bus.subscribe(SpeechEnded, self._on_speech_ended, weak=False),
-            self._bus.subscribe(CancelRequested, self._on_cancel_requested, weak=False),
+            self._bus.subscribe(MicToggled, self._on_mic_toggled, weak=False),
+            self._bus.subscribe(MusicCommandDetected, self._on_music_command, weak=False),
         ]
+        with self._lock:
+            self._sync_input_locked()
 
     def detach(self) -> None:
         """Stop listening. Idempotent."""
         for unsubscribe in self._subscriptions:
             unsubscribe()
         self._subscriptions = []
+        with self._lock:
+            self._cancel_follow_up_locked()
+            self._music_generation += 1
+            self._sync_input_locked()
 
     def close(self) -> None:
         """Cancel whatever is in flight, unsubscribe, drop the deadline."""
         self.cancel(reason=CANCEL_REASON_SHUTDOWN)
         self.detach()
+        for unsubscribe in self._tts_subscriptions:
+            unsubscribe()
+        self._tts_subscriptions = []
         self._states.close()
 
     def apply_settings(self, settings: Settings) -> None:
@@ -729,6 +934,9 @@ class Pipeline:
         self._settings = settings
         self._read_settings(settings)
         self._states.apply_timeouts(PipelineTimeouts.from_settings(settings))
+        if not self._continue_listening:
+            with self._lock:
+                self._cancel_follow_up_locked()
 
     def set_matcher(self, matcher: Matcher | None) -> None:
         """Swap the command library, e.g. on a profile switch."""
@@ -775,37 +983,126 @@ class Pipeline:
         """Whether a microphone activation would be refused right now."""
         return self._states.state in BUSY_STATES
 
+    @property
+    def scope(self) -> RequestScope:
+        with self._lock:
+            return self._session.trace.lifetime.scope if self._session else RequestScope()
+
+    @property
+    def latest_scope(self) -> RequestScope:
+        """Владелец последней реплики, включая её завершающий вывод."""
+        with self._lock:
+            return self._latest_trace.lifetime.scope if self._latest_trace else RequestScope()
+
+    @property
+    def visual_state(self) -> AssistantState:
+        """Совместимое состояние UI, вычисленное из входа, работы и выхода."""
+        with self._lock:
+            if self._suspended:
+                return AssistantState.IDLE
+            if self.audio_output_state is AudioOutputState.PLAYING:
+                return AssistantState.SPEAKING
+            if self.audio_output_state is AudioOutputState.PREPARING:
+                return AssistantState.THINKING
+            if self._visual_error:
+                return AssistantState.ERROR
+            target = ASSISTANT_STATES[self.state]
+            if (
+                target is AssistantState.LISTENING
+                and self.audio_input_state is not AudioInputState.READY
+            ):
+                return AssistantState.IDLE
+            return target
+
+    @property
+    def audio_input_state(self) -> AudioInputState:
+        with self._lock:
+            if not self._subscriptions or self._suspended:
+                return AudioInputState.DISABLED
+            if self._is_tts_playing:
+                return AudioInputState.BLOCKED
+            if self._audio_control is not None:
+                ready = self._input_ready_generation == self._music_generation
+            else:
+                ready = not self._acoustic_blocked()
+            return AudioInputState.READY if ready else AudioInputState.WAITING
+
+    @property
+    def audio_output_state(self) -> AudioOutputState:
+        with self._lock:
+            if self._output_active or self._tts_requests:
+                return AudioOutputState.PLAYING
+            if any(not reservation.started for reservation in self._tts_reservations):
+                return AudioOutputState.PREPARING
+            return AudioOutputState.IDLE
+
     def traces(self, limit: int = 0) -> tuple[TraceRecord, ...]:
         """Finished sessions, oldest first. What the DevTools tab renders."""
         with self._lock:
             records = tuple(self._traces)
         return records[-limit:] if limit > 0 else records
 
-    def activate(self, *, source: str = "", phrase: str = "") -> str:
+    def measurements(self, limit: int = 0) -> tuple[JsonObject, ...]:
+        """Числовые трассы, включая завершившиеся после pipeline макросы и TTS."""
+        with self._lock:
+            traces = tuple(self._measurement_traces)
+        if limit > 0:
+            traces = traces[-limit:]
+        return tuple(trace.measurement() for trace in traces)
+
+    def activate(
+        self, *, source: str = "", phrase: str = "", wake_event: WakeWordDetected | None = None
+    ) -> str:
         """Start listening for a command. Returns the session id, or ``""``.
 
         The whole one-session rule is here, in one place:
 
         * idle — start;
-        * speaking — cancel the answer and start (barge-in), unless the echo
-          guard is on and the activation came from the microphone;
+        * speaking — a hotkey can interrupt; microphone activations wait for
+          the output and its acoustic tail to finish;
         * anything else — refuse and log, because an activation in the middle of
           recognising the previous phrase is not a second request.
         """
         explicit = source in _EXPLICIT_SOURCES
         with self._lock:
             current = self._states.state
-            if current is PipelineState.RESPONDING:
-                if self._echo_guard and not explicit:
-                    _log.debug("активация во время озвучки отброшена: гейт эха")
+            if self._suspended:
+                return ""
+            if not explicit and self._acoustic_blocked():
+                return ""
+            if current is PipelineState.RESPONDING or self._is_tts_playing:
+                if not explicit:
+                    _log.debug("активация отклонена: echo guard (голос во время речи ассистента)")
                     return ""
                 self._cancel_locked(reason=CANCEL_REASON_BARGE_IN, publish=True)
             elif current in BUSY_STATES:
-                _log.info("активация отклонена: пайплайн занят (%s)", current.value)
-                return ""
+                if not explicit:
+                    _log.info("активация отклонена: пайплайн занят (%s)", current.value)
+                    return ""
+                self._cancel_locked(reason=CANCEL_REASON_BARGE_IN, publish=True)
             session = self._begin_locked(source=source or phrase or SOURCE_WAKE)
-            self._states.enter(PipelineState.LISTENING, session_id=session.session_id)
+            if wake_event is not None and not explicit and 0.0 < wake_event.confidence <= 1.0:
+                address = wake_event.phrase.strip().casefold()
+                if address in TEXT_ADDRESS_FORMS:
+                    session.confirmed_address = address
+            if wake_event is not None and wake_event.monotonic_ns:
+                session.trace.mark(
+                    "wake",
+                    at_ns=wake_event.monotonic_ns,
+                    lane="audio",
+                    sample_position=wake_event.sample_position,
+                )
+            self._set_stage_locked(session, PipelineState.LISTENING)
             self._sync_assistant_state(PipelineState.LISTENING)
+            if explicit:
+                self._speech_active = False
+                self._speech_tainted = False
+            elif self._speech_active and not self._speech_tainted:
+                # KWS runs off-thread and can confirm «Айрис» after VAD onset.
+                # Keep the existing PCM, including the start of the command.
+                self._set_stage_locked(session, PipelineState.RECORDING)
+                self._sync_assistant_state(PipelineState.RECORDING)
+            self._sync_input_locked()
         _log.info("сессия %s открыта (%s)", session.session_id, session.trace.source)
         # The phrase is coming; warm the recogniser now so its cold model load
         # overlaps the seconds the user spends speaking rather than the
@@ -813,7 +1110,14 @@ class Pipeline:
         self._warm_stt_async()
         return session.session_id
 
-    def submit_audio(self, audio: AudioBuffer | None) -> str:
+    def submit_audio(
+        self,
+        audio: AudioBuffer | None,
+        *,
+        session_id: str = "",
+        endpoint: SpeechEnded | None = None,
+        onset: SpeechStarted | None = None,
+    ) -> str:
         """Hand the pipeline the phrase it was listening for.
 
         Called by :meth:`_on_speech_ended` with whatever ``phrase_source``
@@ -821,23 +1125,75 @@ class Pipeline:
         dropped: a phrase nobody asked for is somebody talking in the room.
         """
         message = ""
+        empty = audio is None or audio.is_empty
         with self._lock:
             session = self._session
-            if session is None or self._states.state not in _RECORDING_STATES:
+            if (
+                session is None
+                or self._states.state not in _RECORDING_STATES
+                or (session_id and session.session_id != session_id)
+            ):
                 _log.debug("фрагмент без активной сессии — отброшен")
                 return ""
             if audio is None or audio.is_empty:
                 message = self._finish_locked(
-                    session, ExecutionResult.ERROR, speak=NOT_HEARD_MESSAGE, error="empty segment"
+                    session,
+                    ExecutionResult.ERROR,
+                    speak=NOT_HEARD_MESSAGE if session.trace.source == SOURCE_PTT else "",
+                    error="empty segment",
                 )
             else:
-                session.audio = audio
-                session.trace.record(Stage.RECORD, round(audio.duration_ms))
-                self._states.enter(PipelineState.TRANSCRIBING, session_id=session.session_id)
-                self._sync_assistant_state(PipelineState.TRANSCRIBING)
+                self._accept_audio_locked(session, audio, endpoint=endpoint, onset=onset)
         if message:
             self._speak_detached(message, request_id=session.session_id)
+        if empty:
             return ""
+        self._start_transcription(session)
+        return session.session_id
+
+    def _accept_audio_locked(
+        self,
+        session: _Session,
+        audio: AudioBuffer,
+        *,
+        endpoint: SpeechEnded | None,
+        onset: SpeechStarted | None,
+        joined_command_parts: bool = False,
+    ) -> None:
+        """Выбрать PCM и занять стадию атомарно, пока другой endpoint не пришёл."""
+        session.audio = audio
+        session.joined_command_parts = joined_command_parts
+        session.audio_segment_id = endpoint.segment_id if endpoint is not None else 0
+        if endpoint is not None and endpoint.monotonic_ns:
+            if onset is not None and onset.monotonic_ns:
+                session.trace.mark(
+                    "speech_started",
+                    at_ns=onset.monotonic_ns,
+                    lane="audio",
+                    segment_id=endpoint.segment_id,
+                    sample_position=onset.sample_position,
+                )
+            session.trace.mark(
+                "speech_ended",
+                at_ns=endpoint.monotonic_ns,
+                lane="audio",
+                segment_id=endpoint.segment_id,
+                sample_position=endpoint.sample_position,
+            )
+            if endpoint.endpoint_silence_ms is not None:
+                session.trace.mark(
+                    "endpoint_silence",
+                    at_ns=endpoint.monotonic_ns,
+                    lane="audio",
+                    segment_id=endpoint.segment_id,
+                    value_ms=endpoint.endpoint_silence_ms,
+                )
+        session.trace.mark("audio_submitted", segment_id=session.audio_segment_id)
+        session.trace.record(Stage.RECORD, round(audio.duration_ms))
+        self._set_stage_locked(session, PipelineState.TRANSCRIBING)
+        self._sync_assistant_state(PipelineState.TRANSCRIBING)
+
+    def _start_transcription(self, session: _Session) -> None:
         # The phrase is now being transcribed on the session thread. While the STT
         # worker is busy, warm the voice (and the model, in a mode that will ask
         # it) in parallel, so the first word of the answer does not also pay the
@@ -846,9 +1202,14 @@ class Pipeline:
         # never hold up or break the answer path.
         self._prewarm_async(session.mode)
         self._runner(lambda: self._run_detached(session))
-        return session.session_id
 
-    def run_text(self, text: str, *, execute: bool = True) -> PipelineResult:
+    def run_text(
+        self,
+        text: str,
+        *,
+        execute: bool = True,
+        start_allowed: Callable[[], bool] | None = None,
+    ) -> PipelineResult:
         """Run one phrase through the pipeline without audio.
 
         The DevTools text field and most of the tests come in here. The stages
@@ -868,7 +1229,13 @@ class Pipeline:
         phrase = text.strip()
         if not phrase:
             return PipelineResult(session_id="", outcome=ExecutionResult.ERROR, error="empty text")
+        phrase = _WAKE_PREFIX_RE.sub("", phrase).strip()
         with self._lock:
+            # A queued caller can expire before its executor starts this call.
+            # Check its lifetime under the same lock as session creation: an
+            # expired request must neither start output nor cancel its successor.
+            if start_allowed is not None and not start_allowed():
+                return PipelineResult(session_id="", outcome=ExecutionResult.CANCELLED)
             if self._states.state.is_active:
                 self._cancel_locked(reason=CANCEL_REASON_BARGE_IN, publish=True)
             session = self._begin_locked(source=SOURCE_TEXT)
@@ -876,7 +1243,7 @@ class Pipeline:
             session.dry_run = not execute
             session.text = phrase
             session.trace.stt_raw = phrase
-            self._states.enter(PipelineState.UNDERSTANDING, session_id=session.session_id)
+            self._set_stage_locked(session, PipelineState.UNDERSTANDING)
             self._sync_assistant_state(PipelineState.UNDERSTANDING)
         return self._run(session)
 
@@ -887,7 +1254,7 @@ class Pipeline:
         any stage: the stage that is running finds out at its next boundary.
         """
         with self._lock:
-            return self._cancel_locked(reason=reason or CANCEL_REASON, publish=False)
+            return self._cancel_locked(reason=reason or CANCEL_REASON, publish=True)
 
     def _prewarm_async(self, mode: NluMode) -> None:
         """Warm the answer path off-thread while the phrase is still transcribing.
@@ -946,11 +1313,423 @@ class Pipeline:
     # event handlers
     # ------------------------------------------------------------------
 
+    def music_state_changed(self, status: Mapping[str, Any]) -> None:
+        """Keep shortcuts armed only for this player's current playback context."""
+        with self._lock:
+            key = (status.get("track_id"), status.get("playing"), status.get("paused"))
+            if key != self._music_key:
+                self._music_key = key
+                self._music_generation += 1
+            self._music_active = bool(status.get("playing") or status.get("paused"))
+            self._music_playing = bool(status.get("playing"))
+            if self._music_active:
+                self._cancel_follow_up_locked()
+            if (
+                self._music_active
+                and self._session is not None
+                and self._session.trace.source == SOURCE_FOLLOWUP
+            ):
+                self._cancel_locked(reason="music started", publish=False)
+            self._sync_input_locked()
+
+    def _acoustic_blocked(self) -> bool:
+        return self._is_tts_playing or self._audio_clock() - self._last_tts_finished_at < 0.6
+
+    def _on_audio_input_ready(self, event: AudioInputReady) -> None:
+        with self._lock:
+            if (
+                event.generation != self._music_generation
+                or self._is_tts_playing
+                or self._suspended
+                or (event.scope.active and event.scope != self.scope)
+            ):
+                return
+            already_ready = self._input_ready_generation == event.generation
+            self._input_ready_generation = event.generation
+            # The capture process has already discarded output and its acoustic
+            # tail. Do not add a second cooldown after its first clean frame.
+            self._last_tts_finished_at = float("-inf")
+            if self._session is not None and self.state in _RECORDING_STATES:
+                if not already_ready and self.state is PipelineState.LISTENING:
+                    self._states.arm()
+                self._sync_assistant_state(self.state)
+            self._try_follow_up_locked()
+
+    def sync_audio_context(self) -> None:
+        """Replay current gates after the capture worker has restarted."""
+        with self._lock:
+            self._sync_input_locked(force=True)
+
+    def invalidate_audio_context(self) -> None:
+        """Retry an unsuccessful update at the next context change or Ready."""
+        with self._lock:
+            self._input_snapshot = ()
+
+    def _sync_input_locked(self, *, wait: bool = False, force: bool = False) -> None:
+        """Send transitions, never the frequent position notifications, to capture."""
+        if self._input_sync_held:
+            return
+        enabled = bool(self._subscriptions) and not self._suspended
+        music = enabled and self._music_active and self._session is None
+        manual = self._session is not None and self._session.trace.source == SOURCE_PTT
+        owner = (
+            self.scope
+            if self._session is not None
+            else (self.latest_scope if self._is_tts_playing else RequestScope())
+        )
+        snapshot = (
+            enabled,
+            music,
+            self._music_playing,
+            self._is_tts_playing,
+            owner,
+            self._music_key,
+            manual,
+            self._tts_render_epoch,
+        )
+        if snapshot == self._input_snapshot and not wait and not force:
+            return
+        self._input_snapshot = snapshot
+        self._music_generation += 1
+        if self._audio_control is not None:
+            try:
+                payload: JsonObject = {
+                    "enabled": enabled,
+                    "music": music,
+                    "music_playing": enabled and self._music_playing,
+                    "tts": self._is_tts_playing,
+                    "render_epoch": self._tts_render_epoch,
+                    "generation": self._music_generation,
+                    "manual": manual,
+                    "session_id": owner.session_id,
+                    "request_generation": owner.generation,
+                    "wait": wait,
+                }
+                handoff, self._barge_handoff = self._barge_handoff, None
+                if handoff is not None:
+                    payload["barge_in_generation"] = handoff.input_generation
+                    payload["barge_in_position"] = handoff.sample_position
+                self._audio_control(payload)
+            except Exception:
+                self._input_snapshot = ()
+                if self._session is not None and self._session.barge_handoff_pending:
+                    self.audio_handoff_completed(self.scope, accepted=False)
+                _log.exception("не удалось обновить гейт микрофона")
+
+    def output_state_changed(self, active: bool) -> None:
+        """Synchronous pre-output barrier shared by speech, preview and sounds."""
+        with self._lock:
+            if self._output_active == active:
+                return
+            self._output_active = active
+            if active:
+                self._taint_speech_locked()
+            self._update_output_locked()
+        if active:
+            self._wait_for_audio_gate()
+
+    def _wait_for_audio_gate(self) -> None:
+        if self._audio_control is not None:
+            try:
+                self._audio_control({"wait": True})
+            except Exception as exc:
+                raise TtsError("Аудиопроцесс не подтвердил защиту от эха") from exc
+
+    def render_epoch_changed(self, epoch: int) -> None:
+        """Старый idle не подтверждает новую запись при потере PCM transport."""
+        with self._lock:
+            self._tts_render_epoch = max(self._tts_render_epoch, epoch)
+            self._sync_input_locked(force=True)
+        self._wait_for_audio_gate()
+
+    def _taint_speech_locked(self) -> None:
+        # После адресного handoff worker отвечает за доверие к очищенному PCM.
+        # Поздний общий callback вывода не должен стирать сохранённый onset.
+        if (
+            self._session is not None
+            and self._session.trace.source == SOURCE_BARGE_IN
+            and self.state in _RECORDING_STATES
+        ):
+            return
+        self._speech_tainted = True
+        self._speech_active = False
+
+    def _on_tts_started(self, event: TtsStarted) -> None:
+        with self._lock:
+            if (
+                not self._accept_output_scope(event.scope)
+                or (event.scope, event.request_id) in self._tts_finished
+            ):
+                return
+            self._tts_requests[event.request_id] = event.scope
+            for reservation in self._tts_reservations:
+                if reservation.scope == event.scope:
+                    reservation.started = True
+            self._is_tts_playing = True
+            self._taint_speech_locked()
+            self._sync_input_locked()
+            self._sync_assistant_state(self.state)
+
+    def _on_tts_finished(self, event: TtsFinished) -> None:
+        with self._lock:
+            key = (event.scope, event.request_id)
+            if key in self._tts_finished:
+                return
+            started = self._tts_requests.get(event.request_id) == event.scope
+            trace = self._trace_for_scope(event.scope)
+            # Ошибка синтеза бывает до Started. Принимаем её только для
+            # собственного request_id либо живой брони этого запроса.
+            reserved = event.scope.active and any(
+                item.scope == event.scope for item in self._tts_reservations
+            )
+            if not started and not (
+                trace is not None and (event.request_id == event.scope.session_id or reserved)
+            ):
+                return
+            self._tts_finished[key] = None
+            if len(self._tts_finished) > MAX_TRACES * 32:
+                del self._tts_finished[next(iter(self._tts_finished))]
+            if trace is not None:
+                trace.spoken_fragments += event.spoken_fragments
+                trace.playback_tail_unknown |= event.playback_tail_unknown
+                trace.speech_failed |= event.reason == "error"
+                if event.interrupted:
+                    trace.response_interrupted = True
+                    if not trace.response_interruption_reason:
+                        trace.response_interruption_reason = "отмена озвучки"
+                if event.reason != "completed" and self._follow_up_pending == trace.session_id:
+                    self._cancel_follow_up_locked()
+                self._refresh_history_locked(trace)
+            if started:
+                del self._tts_requests[event.request_id]
+                self._update_output_locked()
+
+    def _trace_for_scope(self, scope: RequestScope) -> PipelineTrace | None:
+        if not scope.active:
+            return None
+        return next(
+            (
+                trace
+                for trace in reversed(self._measurement_traces)
+                if trace.lifetime.scope == scope
+            ),
+            None,
+        )
+
+    def _refresh_history_locked(self, trace: PipelineTrace) -> None:
+        """Поздний вывод дополняет свою строку, не меняя исход действия."""
+        for index, record in enumerate(self._traces):
+            if record.session_id == trace.session_id:
+                self._traces[index] = trace.freeze()
+                break
+        update = getattr(self._history, "update_response", None)
+        if self._store_history and trace.history_id is not None and callable(update):
+            try:
+                update(trace.history_id, trace.session_id, trace.response_params())
+            except Exception:
+                _log.warning(
+                    "не удалось дополнить историю озвучки %s", trace.session_id, exc_info=True
+                )
+
+    def _accept_output_scope(self, scope: RequestScope) -> bool:
+        if not scope.active:
+            return True
+        lifetime = self._latest_trace.lifetime if self._latest_trace is not None else None
+        if lifetime is None or scope != lifetime.scope:
+            return False
+        return not lifetime.cancelled or (
+            self._terminal_lifetime is not None
+            and self._terminal_lifetime.scope == scope
+            and not self._terminal_lifetime.cancelled
+        )
+
+    def _on_command_completed(self, event: CommandCompleted) -> None:
+        with self._lock:
+            session = self._session
+            if (
+                session is None
+                or session.finished
+                or session.cancelled
+                or event.request_id != session.session_id
+                or event.scope != session.trace.lifetime.scope
+                or session.command_result is not None
+            ):
+                return
+            session.command_result = event
+            session.command_done.set()
+
+    def _on_confirmation(self, event: ConfirmationWaiting) -> None:
+        with self._lock:
+            session = self._session
+            if (
+                session is None
+                or session.finished
+                or session.cancelled
+                or event.request_id != session.session_id
+                or event.scope != session.trace.lifetime.scope
+            ):
+                return
+            key = event.confirmation_id or event.request_id
+            if event.active:
+                if key in session.confirmations:
+                    return
+                if not session.confirmations:
+                    session.resume_stage = self.state
+                    self._set_stage_locked(session, PipelineState.CONFIRMING)
+                    self._states.arm(event.timeout_sec)
+                    self._sync_assistant_state(PipelineState.CONFIRMING)
+                session.confirmations.add(key)
+            elif key in session.confirmations:
+                session.confirmations.remove(key)
+                if not session.confirmations:
+                    self._set_stage_locked(session, session.resume_stage)
+                    self._sync_assistant_state(session.resume_stage)
+
+    def _publish_current(self, session: _Session, event: Event) -> None:
+        """Проверка владельца и публикация составляют одно решение координатора."""
+        with self._lock:
+            self._check(session)
+            self._bus.publish(replace(event, scope=session.trace.lifetime.scope))
+
+    def _update_output_locked(self) -> None:
+        active = bool(self._output_active or self._tts_requests or self._tts_reservations)
+        if self._is_tts_playing and not active:
+            self._last_tts_finished_at = self._audio_clock()
+        self._is_tts_playing = active
+        self._sync_input_locked()
+        self._sync_assistant_state(self.state)
+        self._try_follow_up_locked()
+
+    def _reserve_speech(self, scope: RequestScope) -> _SpeechReservation:
+        reservation = _SpeechReservation(scope)
+        with self._lock:
+            if not self._accept_output_scope(scope):
+                raise TtsError("Озвучка этой реплики уже отменена")
+            self._tts_reservations.append(reservation)
+            self._is_tts_playing = True
+            self._taint_speech_locked()
+            # The worker acknowledges discard before synthesis can play audio.
+            self._sync_input_locked()
+            self._sync_assistant_state(self.state)
+        try:
+            self._wait_for_audio_gate()
+        except BaseException:
+            self._release_speech(reservation)
+            raise
+        return reservation
+
+    def _release_speech(self, reservation: _SpeechReservation) -> None:
+        with self._lock:
+            if reservation not in self._tts_reservations:
+                return
+            self._tts_reservations.remove(reservation)
+            self._update_output_locked()
+
+    def _phrase_audio(self, event: SpeechEnded) -> AudioBuffer | None:
+        source = self._phrase_source
+        if source is None:
+            return None
+        correlated = getattr(source, "for_segment", None)
+        if event.segment_id and callable(correlated):
+            return correlated(event.segment_id)  # type: ignore[no-any-return]
+        return source()
+
     def _on_wake_word(self, event: WakeWordDetected) -> None:
         source = SOURCE_PTT if event.phrase == _PTT_PHRASE else event.phrase
-        self.activate(source=source, phrase=event.phrase)
+        self.activate(source=source, phrase=event.phrase, wake_event=event)
 
-    def _on_speech_started(self, _event: SpeechStarted) -> None:
+    def _on_barge_in(self, event: BargeInDetected) -> None:
+        """Обменять проверенную запись на нового владельца одним контекстом."""
+        with self._lock:
+            if (
+                self._suspended
+                or not self._subscriptions
+                or self._audio_control is None
+                or not event.scope.active
+                or event.scope != self.latest_scope
+                or event.input_generation != self._music_generation
+                or not self._is_tts_playing
+                or not event.phrase.strip()
+                or not 0.0 < event.confidence <= 1.0
+                or event.sample_position < 0
+                or (
+                    self._session is not None
+                    and self._session.trace.source == SOURCE_BARGE_IN
+                    and self.state in _RECORDING_STATES
+                )
+            ):
+                return
+            self._input_sync_held = True
+            try:
+                self._cancel_locked(reason=CANCEL_REASON_BARGE_IN, publish=True)
+                session = self._begin_locked(source=SOURCE_BARGE_IN)
+                address = event.phrase.strip().casefold()
+                if address in TEXT_ADDRESS_FORMS:
+                    session.confirmed_address = address
+                session.barge_handoff_pending = True
+                self._speech_active = False
+                self._speech_start_event = None
+                self._speech_tainted = False
+                self._set_stage_locked(session, PipelineState.LISTENING)
+                # Ожидание ACK ограничено, даже если запись утрачена или worker умер.
+                self._states.arm()
+                self._barge_handoff = event
+                if event.monotonic_ns:
+                    session.trace.mark(
+                        "wake",
+                        at_ns=event.monotonic_ns,
+                        lane="audio",
+                        sample_position=event.sample_position,
+                    )
+            finally:
+                self._input_sync_held = False
+            self._sync_input_locked(force=True)
+            self._sync_assistant_state(self.state)
+        self._warm_stt_async()
+
+    def audio_handoff_completed(self, scope: RequestScope, *, accepted: bool) -> None:
+        """Результат адресного обмена PCM; поздний ACK не трогает следующую реплику."""
+        with self._lock:
+            session = self._session
+            if session is None or self.scope != scope or not session.barge_handoff_pending:
+                return
+            session.barge_handoff_pending = False
+            if not accepted:
+                self._cancel_locked(reason="запись перебивания недоступна", publish=True)
+                return
+        self._submit_pending_parts(session)
+
+    @staticmethod
+    def _barge_audio(session: _Session | None, event: Event) -> bool:
+        return (
+            session is not None
+            and session.trace.source == SOURCE_BARGE_IN
+            and event.scope.active
+            and event.scope == session.trace.lifetime.scope
+        )
+
+    def _on_mic_toggled(self, event: MicToggled) -> None:
+        if event.enabled:
+            return
+        with self._lock:
+            self._cancel_follow_up_locked()
+            self._cancel_incomplete_audio_locked("микрофон выключен во время реплики")
+
+    def _cancel_incomplete_audio_locked(self, reason: str) -> None:
+        """Целый PCM в STT сохраняется, прерванное продолжение больше не принимается."""
+        session = self._session
+        if session is None:
+            return
+        if self._states.state in _RECORDING_STATES:
+            self._cancel_locked(reason=reason, publish=True)
+        elif self._states.state is PipelineState.TRANSCRIBING:
+            session.input_cancel_reason = reason
+            session.pending_parts.clear()
+            session.handoff_pending = False
+            self._speech_active = False
+            self._speech_start_event = None
+
+    def _on_speech_started(self, event: SpeechStarted) -> None:
         """Speech began — stop waiting for an onset, start bounding the phrase.
 
         The listening deadline measures how long Ayris waits for the user to
@@ -962,39 +1741,106 @@ class Pipeline:
         onset first, so a test that publishes only ``SpeechEnded`` still works.
         """
         with self._lock:
+            if (
+                self._suspended
+                or (event.scope.active and event.scope != self.scope)
+                or (
+                    self._session is not None
+                    and self._session.trace.source == SOURCE_BARGE_IN
+                    and not event.scope.active
+                )
+            ):
+                return
+            self._speech_start_event = event
             session = self._session
-            if session is None:
+            if session is not None and session.input_cancel_reason:
+                return
+            explicit = (
+                session is not None and session.trace.source == SOURCE_PTT
+            ) or self._barge_audio(session, event)
+            self._speech_active = True
+            self._speech_tainted = self._acoustic_blocked() and not explicit
+            if session is None or self._speech_tainted:
                 return
             if self._states.state is PipelineState.LISTENING:
-                self._states.enter(PipelineState.RECORDING, session_id=session.session_id)
+                self._set_stage_locked(session, PipelineState.RECORDING)
                 self._sync_assistant_state(PipelineState.RECORDING)
+            elif self._states.state is PipelineState.RECORDING:
+                self._arm_recording_locked(session, event)
 
     def _on_speech_ended(self, event: SpeechEnded) -> None:
-        """A phrase finished. Fetch its audio and start recognising.
-
-        A rejected segment — too little speech to be a phrase — is almost always
-        a false onset: the tail of the wake word, a cough or a chair, firing in
-        the first moment after activation before the user has begun their
-        command. Ending the session there would print «Не расслышала» and close
-        the door before they spoke a word. So a rejection re-opens the listening
-        window instead of failing, up to :data:`_MAX_FALSE_ONSET_REARMS` times,
-        after which it is left to time out — which stays silent for a wake word
-        and only speaks for PTT. ``_on_speech_started`` has usually moved the
-        session to RECORDING by now (the onset was confirmed), so the re-arm
-        comes from either RECORDING or LISTENING; a text pass has no window and
-        fails as before.
-        """
+        """Собрать все части wake handoff до STT; незавершённое не выполнять."""
         message = ""
-        rearm = False
+        rejected = event.reason == _REJECTED_REASON
+        part: _AudioPart | None = None
         with self._lock:
             session = self._session
+            if (
+                self._suspended
+                or (event.scope.active and event.scope != self.scope)
+                or (
+                    session is not None
+                    and session.trace.source == SOURCE_BARGE_IN
+                    and not event.scope.active
+                )
+            ):
+                return
+            if session is not None and event.segment_id in session.seen_segment_ids:
+                return
+            explicit = (
+                session is not None and session.trace.source == SOURCE_PTT
+            ) or self._barge_audio(session, event)
+            tainted = self._speech_tainted or (self._acoustic_blocked() and not explicit)
+            onset = self._speech_start_event
+            newer_onset = (
+                onset is not None
+                and event.monotonic_ns > 0
+                and onset.monotonic_ns > event.monotonic_ns
+            )
+            if not newer_onset:
+                self._speech_active = False
+            self._speech_tainted = False
             if session is None:
+                # Music has its own streaming detector. Room speech never
+                # creates a dialogue session or consumes the general STT.
+                return
+            if session.input_cancel_reason:
+                return
+            rejected = rejected and not (
+                event.handoff_replay or session.pending_parts or session.handoff_pending
+            )
+            if event.reason not in ("silence", _REJECTED_REASON):
+                self._cancel_incomplete_audio_locked(f"незавершённая реплика: {event.reason}")
+                return
+            if tainted:
+                if self._states.state is PipelineState.RECORDING:
+                    self._set_stage_locked(session, PipelineState.LISTENING)
+                    self._sync_assistant_state(PipelineState.LISTENING)
+                return
+            state = self._states.state
+            if state not in (*_RECORDING_STATES, PipelineState.TRANSCRIBING):
+                return
+            if newer_onset:
+                # Проверка wake может переиздать прошлый endpoint после нового onset.
+                # Не приписывать старому сегменту начало следующей фразы.
+                onset = None
+            if event.segment_id:
+                session.seen_segment_ids.add(event.segment_id)
+            session.handoff_pending = event.handoff_pending
+            if len(session.seen_segment_ids) > _MAX_AUDIO_PARTS:
+                self._cancel_incomplete_audio_locked("слишком много частей реплики")
                 return
             if self._states.state is PipelineState.LISTENING:
-                self._states.enter(PipelineState.RECORDING, session_id=session.session_id)
+                self._set_stage_locked(session, PipelineState.RECORDING)
                 self._sync_assistant_state(PipelineState.RECORDING)
-            if event.reason == _REJECTED_REASON:
-                if not session.from_text and session.false_onset_rearms < _MAX_FALSE_ONSET_REARMS:
+            if rejected:
+                if state is PipelineState.TRANSCRIBING:
+                    return
+                if session.handoff_pending:
+                    return
+                if session.pending_parts:
+                    pass  # Последний щелчок не теряет уже собранную целую фразу.
+                elif not session.from_text and session.false_onset_rearms < _MAX_FALSE_ONSET_REARMS:
                     session.false_onset_rearms += 1
                     _log.debug(
                         "ложный онсет (%s), окно прослушивания переоткрыто (%d/%d)",
@@ -1006,21 +1852,188 @@ class Pipeline:
                     # gets a fresh chance to start the command. The loop cannot
                     # run away: the counter caps it, and past the cap the window
                     # just times out.
-                    self._states.enter(PipelineState.LISTENING, session_id=session.session_id)
+                    self._set_stage_locked(session, PipelineState.LISTENING)
                     self._sync_assistant_state(PipelineState.LISTENING)
-                    rearm = True
                 else:
                     message = self._finish_locked(
-                        session, ExecutionResult.ERROR, speak=NOT_HEARD_MESSAGE, error=event.reason
+                        session,
+                        ExecutionResult.ERROR,
+                        speak=NOT_HEARD_MESSAGE if explicit else "",
+                        error=event.reason,
                     )
-        if rearm:
-            # Keep waiting: no audio pulled, no submit — just the open window.
-            return
+            else:
+                if len(session.pending_parts) >= _MAX_AUDIO_PARTS:
+                    self._cancel_incomplete_audio_locked("слишком много частей реплики")
+                    return
+                part = _AudioPart(event, onset)
+                # Резервируем место до RPC. Отмена и окончание STT могут прийти,
+                # пока исходный PCM ещё доставляется из другого процесса.
+                session.pending_parts.append(part)
         if message:
             self._speak_detached(message, request_id=session.session_id)
-            return
-        source = self._phrase_source
-        self.submit_audio(source() if source is not None else None)
+        if part is not None:
+            try:
+                with bind_lifetime(session.trace.lifetime):
+                    audio = self._phrase_audio(event)
+            except Exception:
+                _log.exception("не удалось получить PCM сегмента %d", event.segment_id)
+                audio = None
+            with self._lock:
+                if self._session is not session or session.finished or session.input_cancel_reason:
+                    return
+                if audio is None or audio.is_empty:
+                    self._cancel_incomplete_audio_locked("неполный PCM реплики")
+                    return
+                part.audio = audio
+        self._submit_pending_parts(session)
+
+    def _submit_pending_parts(self, session: _Session) -> None:
+        """Передать ограниченную, полностью полученную цепочку ровно один раз."""
+        with self._lock:
+            if (
+                self._session is not session
+                or self._states.state not in _RECORDING_STATES
+                or self._speech_active
+                or session.handoff_pending
+                or session.barge_handoff_pending
+                or not session.pending_parts
+                or any(part.audio is None for part in session.pending_parts)
+            ):
+                return
+            parts, session.pending_parts = session.pending_parts, []
+            limit_ms = (
+                self._settings.voice.audio_input.endpoint_rules.max_utterance_ms
+                if self._settings is not None
+                else 30_000
+            )
+            try:
+                audio = _combine_audio_parts(
+                    parts,
+                    limit_ms=limit_ms,
+                    max_gap_sec=self._states.timeouts.listening,
+                )
+            except ValueError as exc:
+                self._cancel_locked(reason=str(exc), publish=True)
+                return
+            for part in parts[:-1]:
+                endpoint = part.endpoint
+                if endpoint.monotonic_ns:
+                    session.trace.mark(
+                        "speech_ended",
+                        at_ns=endpoint.monotonic_ns,
+                        lane="audio",
+                        segment_id=endpoint.segment_id,
+                        sample_position=endpoint.sample_position,
+                    )
+                session.trace.mark("audio_submitted", segment_id=endpoint.segment_id)
+            self._accept_audio_locked(
+                session,
+                audio,
+                endpoint=parts[-1].endpoint,
+                onset=parts[0].onset,
+                joined_command_parts=(
+                    len(parts) > 1 and parts[0].endpoint.endpoint_profile != "dictation"
+                ),
+            )
+        self._start_transcription(session)
+
+    def _on_music_command(self, event: MusicCommandDetected) -> None:
+        """Execute one verified shortcut, without STT, TTS or follow-up listening."""
+        with self._lock:
+            reason = ""
+            if not self._music_active:
+                reason = "inactive"
+            elif self._session is not None:
+                reason = "dialogue"
+            elif self._music_busy:
+                reason = "busy"
+            elif self._acoustic_blocked():
+                reason = "own_audio"
+            elif not 0.8 <= event.confidence <= 1.0:
+                reason = "confidence"
+            elif event.generation != self._music_generation:
+                reason = "stale"
+            if reason:
+                _log.info(
+                    "music_command: rejected phrase=%r score=%.4f generation=%d reason=%s",
+                    event.phrase,
+                    event.confidence,
+                    event.generation,
+                    reason,
+                )
+                return
+            self._music_busy = True
+            if self._latest_trace is not None:
+                self._latest_trace.lifetime.cancel()
+            self._request_generation += 1
+            trace = PipelineTrace(
+                session_id=uuid.uuid4().hex[:12],
+                source="music_shortcut",
+                request_generation=self._request_generation,
+            )
+            self._latest_trace = trace
+            trace.mark("music_command_detected", at_ns=event.monotonic_ns, lane="audio")
+            trace.mark("action_enqueued", attempt=1)
+            self._measurement_traces.append(trace)
+            del self._measurement_traces[:-MAX_TRACES]
+            _log.info(
+                "music_command: accepted phrase=%r score=%.4f generation=%d",
+                event.phrase,
+                event.confidence,
+                event.generation,
+            )
+
+        def run() -> None:
+            try:
+                with self._lock:
+                    if (
+                        self._session is not None
+                        or not self._music_active
+                        or trace.lifetime.cancelled
+                        or self._acoustic_blocked()
+                        or event.generation != self._music_generation
+                    ):
+                        _log.info(
+                            "music_command: cancelled before execution phrase=%r", event.phrase
+                        )
+                        trace.outcome = ExecutionResult.CANCELLED
+                        return
+                from ayris.actions.media.ym_player import handle_music_command
+
+                trace.mark("action_dequeued", attempt=1)
+                with trace.bound(), trace.span("action", attempt=1):
+                    matched, reply, _, extra_chat = handle_music_command(
+                        event.phrase, allow_search=False
+                    )
+                trace.mark("action_result", attempt=1, ok=matched)
+                if not matched:
+                    trace.outcome = ExecutionResult.ERROR
+                _log.info("music_command: completed phrase=%r matched=%s", event.phrase, matched)
+                if matched:
+                    if reply:
+                        self._announce(
+                            reply, failed=False, spoken=False, request_id=trace.session_id
+                        )
+                    if extra_chat:
+                        self._announce(
+                            extra_chat, failed=False, spoken=False, request_id=trace.session_id
+                        )
+            except Exception as exc:
+                trace.outcome = ExecutionResult.ERROR
+                _log.warning("музыкальная команда не выполнена: %s", type(exc).__name__)
+            finally:
+                trace.finish()
+                with self._lock:
+                    self._music_busy = False
+
+        try:
+            self._runner(run)
+        except Exception:
+            trace.outcome = ExecutionResult.ERROR
+            trace.finish()
+            with self._lock:
+                self._music_busy = False
+            raise
 
     def _on_cancel_requested(self, event: CancelRequested) -> None:
         """Somebody said «отмена» — or the pipeline itself did.
@@ -1031,9 +2044,41 @@ class Pipeline:
         """
         if event.reason in _OWN_CANCEL_REASONS:
             return
-        self.cancel(reason=event.reason or CANCEL_REASON)
+        with self._lock:
+            if event.scope.active and event.scope != self.latest_scope:
+                return
+            self._cancel_locked(reason=event.reason or CANCEL_REASON, publish=False)
 
-    def _on_timeout(self, state: PipelineState) -> None:
+    def _on_suspend(self, _event: SystemSuspending) -> None:
+        with self._lock:
+            self._suspended = True
+            self._cancel_locked(reason="сон системы", publish=True)
+            self._sync_input_locked(force=True)
+
+    def _on_resume(self, _event: SystemResumed) -> None:
+        with self._lock:
+            self._suspended = False
+            self._cancel_follow_up_locked()
+            self._sync_input_locked(force=True)
+
+    def _on_worker_crashed(self, event: WorkerCrashed) -> None:
+        with self._lock:
+            if event.worker == "audio":
+                self._input_ready_generation = -1
+            expected = {
+                PipelineState.LISTENING: "audio",
+                PipelineState.RECORDING: "audio",
+                PipelineState.TRANSCRIBING: "stt",
+                PipelineState.UNDERSTANDING: "llm",
+                PipelineState.RESPONDING: "tts",
+            }.get(self.state)
+            if self._session is not None and event.worker == expected:
+                self._cancel_locked(reason=f"сбой процесса {event.worker}", publish=True)
+
+    def _on_deadline(self, token: DeadlineToken) -> None:
+        self._on_timeout(token.state, token=token)
+
+    def _on_timeout(self, state: PipelineState, *, token: DeadlineToken | None = None) -> None:
         """A stage ran out of time. Say so, unless there is nothing to say.
 
         A listening window that closed with nobody speaking is the one case that
@@ -1043,6 +2088,10 @@ class Pipeline:
         """
         message = ""
         with self._lock:
+            if token is not None and (
+                token.scope != self.scope or not self._states.is_current(token)
+            ):
+                return
             session = self._session
             if session is None:
                 return
@@ -1050,6 +2099,11 @@ class Pipeline:
             if state is PipelineState.LISTENING:
                 speak = NOTHING_SAID_MESSAGE if session.trace.source == SOURCE_PTT else ""
             session.mark_cancelled(CANCEL_REASON_TIMEOUT)
+            if self._context is not None:
+                self._context.clear_pending(request_id=session.session_id)
+            if session.speech is not None:
+                session.speech.cancel()
+            self._bus.publish(CancelRequested(reason=CANCEL_REASON_TIMEOUT, scope=self.scope))
             message = self._finish_locked(
                 session,
                 ExecutionResult.TIMEOUT,
@@ -1064,27 +2118,75 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     def _begin_locked(self, *, source: str) -> _Session:
+        self._cancel_follow_up_locked()
+        if self._session is not None:
+            self._cancel_locked(reason=CANCEL_REASON_BARGE_IN, publish=True)
+        if self._terminal_lifetime is not None:
+            self._terminal_lifetime.cancel()
+            self._terminal_lifetime = None
+        if self._latest_trace is not None and self._latest_trace.lifetime.cancel():
+            self._bus.publish(
+                CancelRequested(
+                    reason=CANCEL_REASON_BARGE_IN,
+                    scope=self.latest_scope,
+                    completed_turn=self._latest_trace.finished_at > 0.0,
+                )
+            )
+        self._request_generation += 1
         session_id = uuid.uuid4().hex[:12]
-        trace = PipelineTrace(session_id=session_id, source=source, clock=self._clock)
+        self._visual_error = ""
+        trace = PipelineTrace(
+            session_id=session_id,
+            source=source,
+            clock=self._clock,
+            request_generation=self._request_generation,
+        )
+        self._latest_trace = trace
+        self._measurement_traces.append(trace)
+        if len(self._measurement_traces) > MAX_TRACES:
+            del self._measurement_traces[:-MAX_TRACES]
         trace.mode = self._mode.value
         session = _Session(session_id=session_id, trace=trace, mode=self._mode)
         self._session = session
+        if self._context is not None:
+            self._context.claim_pending(session_id)
+        self._sync_input_locked()
         return session
 
     def _cancel_locked(self, *, reason: str, publish: bool) -> bool:
         """Close the session in flight. Says nothing: a cancel is not an answer."""
+        self._cancel_follow_up_locked()
+        if self._terminal_lifetime is not None:
+            self._terminal_lifetime.cancel()
         session = self._session
+        trace = self._latest_trace
+        if trace is not None and (
+            (session is not None and self.state is PipelineState.RESPONDING)
+            or any(scope == trace.lifetime.scope for scope in self._tts_requests.values())
+            or any(item.scope == trace.lifetime.scope for item in self._tts_reservations)
+        ):
+            trace.response_interrupted = True
+            trace.response_interruption_reason = reason
+            self._refresh_history_locked(trace)
         if session is None:
+            if self._latest_trace is not None:
+                changed = self._latest_trace.lifetime.cancel()
+                if changed and publish:
+                    self._bus.publish(CancelRequested(reason=reason, scope=self.latest_scope))
             self._states.to_idle()
+            self._sync_input_locked()
+            self._sync_assistant_state(PipelineState.IDLE)
             return False
         # Flag before publishing: the pipeline subscribes to its own bus, and a
         # handler that ran against a session still marked live would close the
         # session that has just replaced it.
         speech = session.mark_cancelled(reason)
+        if self._context is not None:
+            self._context.clear_pending(request_id=session.session_id)
         if speech is not None:
             speech.cancel()
         if publish:
-            self._bus.publish(CancelRequested(reason=reason))
+            self._bus.publish(CancelRequested(reason=reason, scope=session.trace.lifetime.scope))
         self._finish_locked(session, ExecutionResult.CANCELLED, error=reason)
         return True
 
@@ -1102,27 +2204,40 @@ class Pipeline:
         and holding it through synthesis would block every cancel for as long as
         the answer lasts.
         """
-        if self._session is session:
-            self._session = None
+        if session.finished or self._session is not session:
+            return ""
+        session.finished = True
+        session.pending_parts.clear()
+        session.seen_segment_ids.clear()
+        session.handoff_pending = False
+        session.audio = None
+        session.command_done.set()
+        self._session = None
         trace = session.trace
         # Decide the follow-up re-arm from the state as it is now, before the
         # ``speak`` block below can backfill ``trace.answer`` on a failure path:
         # only a pass that succeeded and actually said something continues.
         should_continue = self._should_continue(session, outcome)
-        if trace.outcome is ExecutionResult.OK:
-            trace.outcome = outcome
+        trace.outcome = outcome
         if error and not trace.error:
             trace.error = error
         if speak:
             trace.user_message = speak
             if not trace.answer:
                 trace.answer = speak
+            # Право на завершающее уведомление выдаётся до выхода из lock.
+            # Отмена между завершением A и запуском TTS аннулирует его навсегда.
+            if self._terminal_lifetime is not None:
+                self._terminal_lifetime.cancel()
+            self._terminal_lifetime = RequestLifetime(trace.lifetime.scope)
         trace.finish()
         self._states.to_idle(detail=speak or error)
         self._sync_assistant_state(PipelineState.IDLE, failure=error if speak else "")
         self._record(session)
         if should_continue:
-            self._arm_follow_up_locked()
+            self._follow_up_pending = session.session_id
+        self._sync_input_locked()
+        self._try_follow_up_locked()
         return speak
 
     def _should_continue(self, session: _Session, outcome: ExecutionResult) -> bool:
@@ -1137,11 +2252,54 @@ class Pipeline:
         return (
             self._continue_listening
             and outcome is ExecutionResult.OK
-            and bool(session.trace.answer)
+            and session.spoken_answer
+            and not session.trace.speech_failed
+            and not session.trace.response_interrupted
+            and not session.media_command
+            and not self._music_active
             and not session.from_text
             and not session.dry_run
             and self._tts is not None
         )
+
+    def _cancel_follow_up_locked(self) -> None:
+        self._follow_up_pending = ""
+        if self._follow_up_timer is not None:
+            self._follow_up_timer.cancel()
+            self._follow_up_timer = None
+
+    def _try_follow_up_locked(self) -> None:
+        """Open the dialogue only when capture can actually accept the next word."""
+        if (
+            not self._follow_up_pending
+            or self._session is not None
+            or not self._subscriptions
+            or self._suspended
+            or not self._continue_listening
+            or self._music_active
+            or self._is_tts_playing
+        ):
+            return
+        if self._audio_control is not None:
+            if self._input_ready_generation != self._music_generation:
+                return
+        elif self._acoustic_blocked():
+            # A directly connected capture has no worker acknowledgement. Its
+            # timer is still outside the listening window, and is cancellable.
+            if self._follow_up_timer is None:
+                pending = self._follow_up_pending
+
+                def ready() -> None:
+                    with self._lock:
+                        if self._follow_up_pending != pending:
+                            return
+                        self._follow_up_timer = None
+                        self._try_follow_up_locked()
+
+                delay = max(0.001, 0.6 - (self._audio_clock() - self._last_tts_finished_at))
+                self._follow_up_timer = self._scheduler.call_later(delay, ready)
+            return
+        self._arm_follow_up_locked()
 
     def _arm_follow_up_locked(self) -> None:
         """Re-open a listening window after an answer, under the lock.
@@ -1153,7 +2311,7 @@ class Pipeline:
         each turn needs a real utterance, so this cannot spin on its own.
         """
         session = self._begin_locked(source=SOURCE_FOLLOWUP)
-        self._states.enter(PipelineState.LISTENING, session_id=session.session_id)
+        self._set_stage_locked(session, PipelineState.LISTENING)
         self._sync_assistant_state(PipelineState.LISTENING)
         _log.info("сессия %s открыта (диалог продолжается)", session.session_id)
 
@@ -1175,25 +2333,29 @@ class Pipeline:
             # phrase is dropped, so «повтори» and DevTools keep working.
             entry = replace(entry, stt_raw="")
         try:
-            self._history.add(entry)
+            stored = self._history.add(entry)
+            trace.history_id = stored.id
         except Exception as exc:
             # The user already got their answer; losing the history row is the
             # smaller loss, and a failing sink must not take the session with it.
             _log.warning("сессию %s не записать в историю: %r", trace.session_id, exc)
 
-    def _sync_assistant_state(self, state: PipelineState, *, failure: str = "") -> None:
+    def _sync_assistant_state(self, _stage: PipelineState, *, failure: str = "") -> None:
         """Drive the four-state machine the overlay animates."""
+        if failure:
+            self._visual_error = failure
         machine = self._state
         if machine is None:
             return
-        if failure:
-            machine.fail(failure)
-            return
-        target = ASSISTANT_STATES[state]
-        if target is AssistantState.IDLE:
-            machine.to_idle()
-        else:
-            machine.set_state(target, force=True)
+        target = self.visual_state
+        lifetime = self._latest_trace.lifetime if self._latest_trace else None
+        with bind_lifetime(lifetime):
+            if target is AssistantState.ERROR:
+                machine.fail(self._visual_error)
+            elif target is AssistantState.IDLE:
+                machine.to_idle()
+            else:
+                machine.set_state(target, force=True)
 
     # ------------------------------------------------------------------
     # the pass itself, off the lock
@@ -1211,7 +2373,8 @@ class Pipeline:
     def _run(self, session: _Session) -> PipelineResult:
         """Run every remaining stage, turning any failure into a sentence."""
         try:
-            return self._process(session)
+            with session.trace.bound():
+                return self._process(session)
         except _Stop as stop:
             return self._result(session, stop.outcome)
         except AyrisError as exc:
@@ -1225,6 +2388,7 @@ class Pipeline:
 
     def _process(self, session: _Session) -> PipelineResult:
         """The flow. Every ``_check`` and ``_enter`` is a cancel boundary."""
+        self._check(session)
         if not session.from_text:
             self._transcribe(session)
         self._enter(session, PipelineState.UNDERSTANDING)
@@ -1247,14 +2411,46 @@ class Pipeline:
         if source is None:
             raise SttError("no recognition engine configured")
         trace = session.trace
-        with trace.stage(Stage.STT):
+        with trace.segment(session.audio_segment_id), trace.stage(Stage.STT):
+            if trace.source == SOURCE_BARGE_IN:
+                # AEC оставляет тихие слоги. Усиливаем только сохранённую
+                # команду после проверки имени, с запасом до клиппинга.
+                level = pcm_level(audio.pcm)
+                if level.rms_db >= SILENCE_DBFS:
+                    gain = min(
+                        _BARGE_STT_MAX_GAIN,
+                        _BARGE_STT_TARGET_RMS / level.rms,
+                        _BARGE_STT_MAX_PEAK / level.peak,
+                    )
+                    if gain > 1.0:
+                        audio = replace(audio, pcm=apply_gain(audio.pcm, gain))
             result = source.transcribe(audio)
+        self._check(session)
+        trace.mark("text_ready", segment_id=session.audio_segment_id)
         trace.stt_engine = result.engine
         trace.stt_confidence = result.confidence
         trace.stt_raw = result.text
-        self._check(session)
+        if result.partial:
+            # transcribe() — batch-контракт. Гипотеза может быть показана, но
+            # ни повторы текста, ни высокая уверенность не превращают её в final.
+            self._publish_current(
+                session,
+                TranscriptReady(
+                    text=result.text,
+                    is_final=False,
+                    confidence=result.confidence,
+                    engine=result.engine,
+                    duration_ms=round(result.inference_ms),
+                    request_id=session.session_id,
+                ),
+            )
+            self._fail(session, "", error="STT returned a partial result without final")
+            raise _Stop(ExecutionResult.ERROR)
         if result.is_empty or not result.text.strip():
-            self._fail(session, NOT_HEARD_MESSAGE)
+            if session.trace.source != SOURCE_PTT and self._retry_voice_onset(session):
+                raise _Stop(ExecutionResult.OK)
+            speak = NOT_HEARD_MESSAGE if session.trace.source == SOURCE_PTT else ""
+            self._fail(session, speak, error="empty transcript")
             raise _Stop(ExecutionResult.ERROR)
         minimum = self._min_confidence()
         if 0.0 < result.confidence < minimum:
@@ -1264,18 +2460,73 @@ class Pipeline:
                 result.confidence,
                 minimum,
             )
-            self._fail(session, NOT_HEARD_MESSAGE, error="confidence below threshold")
+            if session.trace.source != SOURCE_PTT and self._retry_voice_onset(session):
+                raise _Stop(ExecutionResult.OK)
+            speak = NOT_HEARD_MESSAGE if session.trace.source == SOURCE_PTT else ""
+            self._fail(session, speak, error="confidence below threshold")
             raise _Stop(ExecutionResult.ERROR)
-        session.text = result.text
+        raw_text = result.text.strip()
+        clean_text = _strip_transcribed_address(raw_text, session.confirmed_address)
+        if (
+            session.trace.source == SOURCE_BARGE_IN
+            and session.joined_command_parts
+            and session.confirmed_address
+            and clean_text != raw_text
+        ):
+            clean_text = _collapse_repeated_addressed_command(clean_text)
+        if not clean_text:
+            # A wake word on its own is an activation, not a completed request.
+            # Do not speak over the command the user is about to start.
+            if not self._retry_voice_onset(session):
+                self._fail(session, "", error="wake word without a command")
+                raise _Stop(ExecutionResult.ERROR)
+            raise _Stop(ExecutionResult.OK)
+
+        session.text = clean_text
+        if (
+            session.trace.source != SOURCE_PTT
+            and (self._context is None or self._context.pending() is None)
+            and not any(char.isdigit() for char in clean_text)
+            and len(re.sub(r"[\W_]", "", clean_text, flags=re.UNICODE)) < 2
+        ):
+            # A letter or punctuation after an automatic wake is not a request.
+            # Keep a bounded window for the actual command, without publishing
+            # the fragment or letting the model infer an action from history.
+            if not self._retry_voice_onset(session):
+                self._fail(session, "", error="speech fragment after automatic wake")
+                raise _Stop(ExecutionResult.ERROR)
+            raise _Stop(ExecutionResult.OK)
+        trace.mark("command_audio_selected", segment_id=session.audio_segment_id)
         self._bus.publish(
             TranscriptReady(
-                text=result.text,
+                text=clean_text,
                 confidence=result.confidence,
                 engine=result.engine,
                 duration_ms=round(result.inference_ms),
                 request_id=session.session_id,
             )
         )
+
+    def _retry_voice_onset(self, session: _Session) -> bool:
+        """Give a split wake phrase a bounded, silent chance to continue."""
+        with self._lock:
+            self._check(session)
+            if self._session is not session:
+                raise _Cancelled
+            if session.input_cancel_reason:
+                self._cancel_locked(reason=session.input_cancel_reason, publish=True)
+                raise _Cancelled
+            if session.false_onset_rearms >= _MAX_FALSE_ONSET_REARMS:
+                return False
+            session.false_onset_rearms += 1
+            session.audio = None
+            self._set_stage_locked(session, PipelineState.LISTENING)
+            self._sync_assistant_state(PipelineState.LISTENING)
+            if (self._speech_active and not self._speech_tainted) or session.handoff_pending:
+                self._set_stage_locked(session, PipelineState.RECORDING)
+                self._sync_assistant_state(PipelineState.RECORDING)
+        self._submit_pending_parts(session)
+        return True
 
     def _min_confidence(self) -> float:
         return self._settings.voice.stt.min_confidence if self._settings is not None else 0.0
@@ -1290,8 +2541,29 @@ class Pipeline:
         from the model all have their answer already and nothing to run.
         """
         trace = session.trace
-        with trace.stage(Stage.NLU):
-            plan = self._plan(session)
+        if session.trace.source == SOURCE_BARGE_IN and normalize(session.text).text in {
+            "стоп",
+            "хватит",
+            "замолчи",
+            "останови ответ",
+            "прекрати говорить",
+        }:
+            # Обращение уже подтверждено worker. «Пауза» намеренно проходит
+            # обычный разбор новой команды и может управлять музыкой.
+            trace.intent = "speech.stop"
+            self._done(session, ExecutionResult.OK)
+            raise _Stop(ExecutionResult.OK)
+        if not session.text and session.from_text:
+            self._respond(session, "Я здесь, слушаю.")
+            self._done(session, ExecutionResult.OK)
+            raise _Stop(ExecutionResult.OK)
+        try:
+            with trace.stage(Stage.NLU):
+                plan = self._plan(session)
+        except _Stop:
+            trace.mark("route_selected")
+            raise
+        trace.mark("route_selected")
         if plan.resolved:
             return
         if plan.cancelled:
@@ -1299,9 +2571,17 @@ class Pipeline:
             self._publish_cancel(session)
             raise _Stop(ExecutionResult.CANCELLED)
         if plan.speak_only:
-            self._respond(session, plan.speak)
+            if plan.sound:
+                self._play_sound(plan.sound)
+            if plan.speak:
+                if plan.speak_aloud:
+                    self._respond(session, plan.speak)
+                else:
+                    self._announce_chat_only(session, plan.speak)
             self._done(session, plan.outcome)
             raise _Stop(plan.outcome)
+        self._media_intercept(session)
+        self._open_intercept(session)
         if not session.mode.uses_llm:
             self._fail(session, NOT_MATCHED_MESSAGE, outcome=ExecutionResult.UNMATCHED)
             raise _Stop(ExecutionResult.UNMATCHED)
@@ -1319,10 +2599,29 @@ class Pipeline:
             return conversational
         if self._match(session):
             return _Plan(resolved=True)
+        quick = self._plan_quick_reply(session)
+        if quick is not None:
+            return quick
         return _Plan()
+
+    def _plan_quick_reply(self, session: _Session) -> _Plan | None:
+        """Immediate answer from the local quick_replies dictionary, if matched."""
+        if self._quick_replies is None:
+            return None
+        reply = self._quick_replies.match_item(session.text)
+        if not reply:
+            return None
+        session.trace.match_source = "quick_reply"
+        session.trace.intent = "quick_reply"
+        return _Plan(speak=reply.text, sound=reply.sound, speak_aloud=reply.speak)
 
     def _plan_conversational(self, session: _Session) -> _Plan | None:
         """Cancel, repeat, or the answer to a question Ayris asked."""
+        with self._lock:
+            self._check(session)
+            return self._plan_conversational_current(session)
+
+    def _plan_conversational_current(self, session: _Session) -> _Plan | None:
         context = self._context
         if context is None:
             return None
@@ -1339,7 +2638,7 @@ class Pipeline:
             session.trace.intent = follow.kind.value
             return _Plan(cancelled=True, speak=follow.speak, outcome=ExecutionResult.CANCELLED)
         if follow.kind is FollowUpKind.CONFIRM and follow.pending is not None:
-            context.set_pending(follow.pending)
+            context.set_pending(replace(follow.pending, request_id=session.session_id))
             session.trace.intent = follow.kind.value
             return _Plan(speak=follow.pending.question)
         if follow.kind is FollowUpKind.REPEAT_ACTION and follow.command is not None:
@@ -1362,7 +2661,7 @@ class Pipeline:
         trace = session.trace
         status = answer.status
         if status is AnswerStatus.RETRY and answer.retry is not None:
-            context.set_pending(answer.retry)
+            context.set_pending(replace(answer.retry, owner_request_id=session.session_id))
             trace.intent = f"pending:{status.value}"
             return _Plan(speak=answer.speak)
         context.clear_pending()
@@ -1392,6 +2691,7 @@ class Pipeline:
         context = self._context
         snapshot = context.snapshot() if context is not None else None
         result = matcher.match(session.text, context=snapshot)
+        self._check(session)
         if result is None:
             return False
         trace.command_id = result.command_id
@@ -1405,7 +2705,8 @@ class Pipeline:
             # «Сухой прогон»: показать, что совпало, но не выпускать событие, по
             # которому диспетчер триггеров запустил бы команду.
             return True
-        self._bus.publish(
+        self._publish_current(
+            session,
             IntentMatched(
                 intent=trace.intent,
                 command_id=result.command_id,
@@ -1413,7 +2714,7 @@ class Pipeline:
                 source=result.kind.value,
                 slots=dict(trace.slots),
                 request_id=session.session_id,
-            )
+            ),
         )
         return True
 
@@ -1485,7 +2786,14 @@ class Pipeline:
         Only in гибрид, only when the user turned «понимание смысла» on, only
         with a command catalogue to choose from, and only with a model actually
         configured — an unset model goes to chat, which says «ИИ не настроен».
+        Compound requests with agent mode enabled bypass single-command NLU to run
+        as multi-step agent flows.
         """
+        if self._agent_enabled():
+            from ayris.nlu.llm.tools import _COMPOUND_ACTION_RE
+
+            if _COMPOUND_ACTION_RE.search(session.text):
+                return False
         return (
             session.mode is NluMode.HYBRID
             and self._llm_understanding
@@ -1525,6 +2833,7 @@ class Pipeline:
         if fact_to_remember:
             memory.remember_fact(fact_to_remember)
             session.trace.intent = session.trace.intent or "memory:remember"
+            self._remember_action(session, "memory:remember", ExecutionResult.OK)
             self._respond(session, f"Запомнила: {fact_to_remember}")
             self._done(session, ExecutionResult.OK)
             raise _Stop(ExecutionResult.OK)
@@ -1537,6 +2846,7 @@ class Pipeline:
             else:
                 reply = "В долговременной памяти пока нет сохранённых фактов о вас."
             session.trace.intent = session.trace.intent or "memory:query_facts"
+            self._remember_action(session, "memory:query_facts", ExecutionResult.OK)
             self._respond(session, reply)
             self._done(session, ExecutionResult.OK)
             raise _Stop(ExecutionResult.OK)
@@ -1549,9 +2859,75 @@ class Pipeline:
             else:
                 reply = f"Не нашла в памяти факт, похожий на «{fact_to_forget}»."
             session.trace.intent = session.trace.intent or "memory:forget_fact"
+            self._remember_action(session, "memory:forget_fact", ExecutionResult.OK)
             self._respond(session, reply)
             self._done(session, ExecutionResult.OK)
             raise _Stop(ExecutionResult.OK)
+
+    def _media_intercept(self, session: _Session) -> None:
+        """Fast-path for music and playback commands, bypassing open_target and LLM."""
+        if session.dry_run:
+            return
+        from ayris.actions.media.ym_player import execute_music_command
+        from ayris.nlu.llm.tools import is_bluetooth_control_request
+
+        if is_bluetooth_control_request(session.text):
+            return
+
+        reply = execute_music_command(session.text, allow_search=True)
+        if not reply.matched:
+            return
+        outcome = reply.outcome
+        self._remember_action(session, "media", outcome, reply.text)
+        self._check(session)
+        session.media_command = True
+        trace = session.trace
+        trace.intent = trace.intent or "media"
+        trace.match_source = "media_intercept"
+        if reply.text:
+            if reply.speak_aloud:
+                self._respond(session, reply.text, failed=outcome is not ExecutionResult.OK)
+            else:
+                self._announce_chat_only(session, reply.text)
+            self._remember_answer(session, reply.text)
+        if reply.extra_chat:
+            self._announce_chat_only(session, reply.extra_chat)
+        self._done(session, outcome)
+        raise _Stop(outcome)
+
+    def _open_intercept(self, session: _Session) -> None:
+        """Automatically launch an installed app or open a website before calling LLM."""
+        gateway = self._gateway
+        if gateway is None or session.dry_run:
+            return
+        if self._agent_enabled():
+            from ayris.nlu.llm.tools import _COMPOUND_ACTION_RE
+
+            if _COMPOUND_ACTION_RE.search(session.text):
+                return
+        self._check(session)
+        reply = gateway.open_target(
+            session.text, request_id=session.session_id, cancel=lambda: session.cancelled
+        )
+        self._check(session)
+        if reply is None:
+            return
+        if not reply.ok and not reply.timed_out and self._agent_enabled():
+            return
+        if (
+            self._agent_enabled()
+            and "К действию внутри программы перейдите в приложении" in reply.spoken
+        ):
+            return
+        trace = session.trace
+        trace.intent = trace.intent or "open_target"
+        trace.match_source = _SOURCE_OPEN_TARGET
+        outcome = self._remember_action_reply(session, "open_target", reply)
+        if reply.spoken:
+            self._respond(session, reply.spoken, failed=not reply.ok)
+            self._remember_answer(session, reply.spoken)
+        self._done(session, outcome)
+        raise _Stop(outcome)
 
     def _instant_intercept(self, session: _Session) -> None:
         """Let an action answer погода/время/курс before the model ever sees it.
@@ -1564,16 +2940,23 @@ class Pipeline:
         gateway = self._gateway
         if gateway is None or session.dry_run:
             return
-        spoken = gateway.instant_answer(session.text, request_id=session.session_id)
-        if not spoken:
+        self._check(session)
+        reply = gateway.instant_reply(
+            session.text, request_id=session.session_id, cancel=lambda: session.cancelled
+        )
+        self._check(session)
+        if reply is None:
             return
         trace = session.trace
         trace.intent = trace.intent or "instant"
         trace.match_source = _SOURCE_INSTANT
-        self._respond(session, spoken)
-        self._remember_answer(spoken)
-        self._done(session, ExecutionResult.OK)
-        raise _Stop(ExecutionResult.OK)
+        outcome = self._remember_action_reply(session, "instant", reply)
+        spoken = reply.spoken or ("Не удалось получить данные." if not reply.ok else "")
+        if spoken:
+            self._respond(session, spoken, failed=not reply.ok)
+            self._remember_answer(session, spoken)
+        self._done(session, outcome)
+        raise _Stop(outcome)
 
     def _llm_understand(self, session: _Session) -> NluDecision | None:
         """Ask the model to map the phrase onto a library command as strict JSON.
@@ -1627,20 +3010,29 @@ class Pipeline:
             if decision is not None:
                 self._route_command(session, decision)
                 return
-            spoken = self._run_action_tools(session, response)
+            spoken, tools_ok = self._run_action_tools(session, response)
             if spoken:
-                self._respond(session, spoken)
+                result = ExecutionResult.OK if tools_ok else ExecutionResult.ERROR
+                self._respond(session, spoken, failed=not tools_ok)
                 self._remember(session, spoken)
-                self._done(session, ExecutionResult.OK)
-                raise _Stop(ExecutionResult.OK)
-        answer = response.text.strip()
+                self._done(session, result)
+                raise _Stop(result)
+        raw_answer = response.text.strip()
+        answer = command_answer(session.text, AgentOutcome(raw_answer, (), "answered"))
         if not answer:
             self._fail(session, NOT_MATCHED_MESSAGE, outcome=ExecutionResult.UNMATCHED)
             raise _Stop(ExecutionResult.UNMATCHED)
-        outcome = ExecutionResult.OK if client.configured else ExecutionResult.ERROR
+        rejected_claim = answer != raw_answer
+        outcome = (
+            ExecutionResult.OK
+            if client.configured and not rejected_claim
+            else ExecutionResult.ERROR
+        )
         if not client.configured:
             trace.error = trace.error or "llm not configured"
-        self._respond(session, answer, failed=not client.configured)
+        if rejected_claim:
+            trace.error = "model claimed an action without a tool call"
+        self._respond(session, answer, failed=outcome is ExecutionResult.ERROR)
         self._remember(session, answer)
         self._done(session, outcome)
         raise _Stop(outcome)
@@ -1680,77 +3072,103 @@ class Pipeline:
         trace = session.trace
         trace.intent = trace.intent or _SOURCE_LLM
         trace.match_source = _SOURCE_LLM
-        history = list(self._chat_prompt(session, active_settings))
-        tools = list(active_gateway.action_tools())
+        history = list(self._agent_prompt(session, active_settings))
+        all_tools = list(active_gateway.action_tools())
+        tools = [t for t in all_tools if t.name in _AGENT_TOOL_NAMES] or all_tools
 
+        @trace.stage(Stage.LLM)
         def complete(messages: Sequence[LlmMessage], specs: Sequence[LlmTool]) -> LlmResponse:
             try:
-                return self._llm.complete(
+                response = self._llm.complete(
                     messages,
                     specs,
                     temperature=active_settings.ai.temperature,
                     max_tokens=active_settings.ai.max_tokens,
                     cancel=lambda: session.cancelled,
                 )
-            except LlmError:
+                self._check(session)
+                trace.mark("model_response")
+                return response
+            except (LlmError, _Stop):
                 raise
             except Exception as exc:
                 raise LlmError(f"llm request failed: {exc!r}") from exc
 
         def execute(name: str, arguments: Mapping[str, Any]) -> ActionReply:
-            reply = active_gateway.run_action(name, arguments, request_id=session.session_id)
+            self._check(session)
+            reply = active_gateway.run_action(
+                name, arguments, request_id=session.session_id, cancel=lambda: session.cancelled
+            )
+            self._remember_action_reply(session, name, reply)
             trace.action = trace.action or name
             return reply
 
         def on_step_start(index: int, tool: str, arguments: Mapping[str, Any]) -> None:
-            self._bus.publish(
+            self._publish_current(
+                session,
                 AgentStepStarted(
                     step=index,
                     tool=tool,
                     args_preview=self._mask_preview(arguments),
                     request_id=session.session_id,
-                )
+                ),
             )
 
         def on_step(index: int, step: AgentStep) -> None:
-            self._bus.publish(
+            self._publish_current(
+                session,
                 AgentStepFinished(
                     step=index,
                     tool=step.tool,
                     ok=step.ok,
-                    result_preview=step.result[:200],
+                    result_preview=step.summary[:200],
                     request_id=session.session_id,
-                )
+                ),
             )
 
-        with trace.stage(Stage.LLM):
-            outcome = run_agent(
-                history,
-                tools,
-                complete=complete,
-                execute=execute,
-                max_steps=active_settings.ai.agent_max_steps,
-                cancel=lambda: session.cancelled,
-                on_step_start=on_step_start,
-                on_step=on_step,
-            )
-        self._bus.publish(
-            AgentTurnFinished(
-                steps=len(outcome.steps),
-                answer=outcome.answer,
-                stop_reason=outcome.stop_reason,
-                request_id=session.session_id,
-            )
+        outcome = run_agent(
+            history,
+            tools,
+            complete=complete,
+            execute=execute,
+            max_steps=active_settings.ai.agent_max_steps,
+            cancel=lambda: session.cancelled,
+            on_step_start=on_step_start,
+            on_step=on_step,
         )
         self._check(session)
-        answer = outcome.answer.strip()
+        answer = command_answer(session.text, outcome)
+        self._publish_current(
+            session,
+            AgentTurnFinished(
+                steps=len(outcome.steps),
+                answer=answer,
+                stop_reason=outcome.stop_reason,
+                request_id=session.session_id,
+            ),
+        )
+        self._check(session)
         if not answer:
             self._fail(session, NOT_MATCHED_MESSAGE, outcome=ExecutionResult.UNMATCHED)
             raise _Stop(ExecutionResult.UNMATCHED)
-        self._respond(session, answer)
+        failed_steps = bool(unresolved_failures(outcome))
+        failed = (
+            outcome.stop_reason != "answered"
+            or failed_steps
+            or unverified_action_claim(session.text, outcome)
+        )
+        result = ExecutionResult.ERROR if failed else ExecutionResult.OK
+        if outcome.steps:
+            # Завершённые действия сохраняют свой итог даже при ошибке ответа
+            # модели или исчерпании лимита. Исправленный повтор учитывается,
+            # а каждый шаг остаётся в истории независимо от общего итога.
+            trace.action_outcome = ExecutionResult.ERROR if failed_steps else ExecutionResult.OK
+        if failed:
+            trace.error = trace.error or "agent did not complete all requested actions"
+        self._respond(session, answer, failed=failed)
         self._remember(session, answer)
-        self._done(session, ExecutionResult.OK)
-        raise _Stop(ExecutionResult.OK)
+        self._done(session, result)
+        raise _Stop(result)
 
     @staticmethod
     def _mask_preview(arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -1788,7 +3206,8 @@ class Pipeline:
         trace.slots = {name: _plain(value) for name, value in decision.params.items()}
         if session.dry_run:
             return
-        self._bus.publish(
+        self._publish_current(
+            session,
             IntentMatched(
                 intent=trace.intent,
                 command_id=decision.command_id,
@@ -1796,7 +3215,7 @@ class Pipeline:
                 source=_SOURCE_LLM,
                 slots=dict(trace.slots),
                 request_id=session.session_id,
-            )
+            ),
         )
 
     def _command_tool(
@@ -1823,7 +3242,7 @@ class Pipeline:
             )
         return None
 
-    def _run_action_tools(self, session: _Session, response: LlmResponse) -> str:
+    def _run_action_tools(self, session: _Session, response: LlmResponse) -> tuple[str, bool]:
         """Run the built-in actions the model called; return what to say back.
 
         Only through the gateway, so the same registry — with its rights and
@@ -1832,23 +3251,65 @@ class Pipeline:
         """
         gateway = self._gateway
         if gateway is None or session.dry_run:
-            return ""
+            return "", False
         parts: list[str] = []
+        ok = True
         for call in response.tool_calls:
+            self._check(session)
             if parse_command_tool(call.name) is not None:
                 continue
-            reply = gateway.run_action(call.name, call.arguments, request_id=session.session_id)
+            reply = gateway.run_action(
+                call.name,
+                call.arguments,
+                request_id=session.session_id,
+                cancel=lambda: session.cancelled,
+            )
+            self._remember_action_reply(session, call.name, reply)
+            self._check(session)
             session.trace.action = session.trace.action or call.name
+            if not reply.ok:
+                ok = False
+                session.trace.error = session.trace.error or reply.error or "action failed"
             if reply.spoken:
                 parts.append(reply.spoken)
-        return " ".join(part for part in parts if part).strip()
+            if not reply.ok:
+                break
+        return " ".join(part for part in parts if part).strip(), ok
+
+    def _remember_action_reply(
+        self, session: _Session, name: str, reply: ActionReply
+    ) -> ExecutionResult:
+        """Зафиксировать ответ шлюза до начала прерываемой озвучки."""
+        result = ExecutionResult.OK if reply.ok else ExecutionResult.ERROR
+        self._remember_action(session, name, result, reply.detail or reply.spoken)
+        return result
+
+    def _remember_action(
+        self, session: _Session, name: str, result: ExecutionResult, detail: str = ""
+    ) -> None:
+        """Итоги исполненных шагов не зависят от последующей отмены речи.
+
+        Ошибка одного шага сохраняется при успешном следующем. Агент может
+        уточнить общий итог после проверки исправленных ошибок. Аргументы
+        инструментов здесь не сохраняются; их маскирует отдельный audit.
+        """
+        with self._lock:
+            trace = session.trace
+            trace.action_steps.append({"action": name, "result": result.value})
+            if trace.action_outcome is None or result is not ExecutionResult.OK:
+                trace.action_outcome = result
+            if detail:
+                trace.action_result = detail
+            if session.finished:
+                self._refresh_history_locked(trace)
 
     def _remember(self, session: _Session, answer: str) -> None:
         """Keep the answer both for «повтори» (context) and for the model (memory)."""
-        self._remember_answer(answer)
-        memory = self._memory
-        if memory is not None and answer:
-            memory.remember(session.text, answer)
+        with self._lock:
+            self._remember_answer(session, answer)
+            memory = self._memory
+            if memory is not None and answer:
+                memory.remember(session.text, answer)
 
     def _complete(
         self,
@@ -1861,14 +3322,17 @@ class Pipeline:
     ) -> LlmResponse:
         settings = self._settings
         try:
-            return client.complete(
+            response = client.complete(
                 self._prompt(session, kind=kind, cards=cards, retry=retry),
                 self._tools(kind=kind, cards=cards),
                 temperature=settings.ai.temperature if settings is not None else None,
                 max_tokens=settings.ai.max_tokens if settings is not None else None,
                 cancel=lambda: session.cancelled,
             )
-        except LlmError:
+            self._check(session)
+            session.trace.mark("model_response")
+            return response
+        except (LlmError, _Stop):
             raise
         except Exception as exc:
             raise LlmError(f"llm request failed: {exc!r}") from exc
@@ -1938,6 +3402,95 @@ class Pipeline:
         messages.append(LlmMessage.user(session.text))
         return messages
 
+    def _agent_prompt(self, session: _Session, settings: Settings) -> list[LlmMessage]:
+        base_system = (
+            "Ты — голосовой ассистент и оператор компьютера Ayris. Отвечай по-русски.\n"
+            "Выполняй просьбы доступными инструментами. Утверждай только результат, "
+            "подтверждённый инструментом. Не обещай действие текстом вместо его выполнения.\n"
+            "\n"
+            "Выбор инструментов:\n"
+            "- Приложение открывается через RunApp, сайт — OpenURL. Если просят приложение, "
+            "не заменяй его поиском в интернете. По умолчанию OpenURL использует системный "
+            "браузер и new_window=False. Выбирай конкретный браузер только по просьбе "
+            "пользователя. Одного успешного открытия достаточно.\n"
+            "- Фотографии и картинки в интернете: SearchWeb(query=предмет поиска, "
+            "mode='images'). Обычный поиск: mode='web'. SearchWeb открывает выдачу, но не "
+            "читает результаты и не подтверждает сведения.\n"
+            "- Музыка играет внутри Ayris: YMWave(preset='') для Моей волны, «включи волну», "
+            "«радио»; preset='рок' и т.п. для жанра. Конкретный трек/исполнитель — YMSearch. "
+            "Продолжить — YMPlay, пауза/стоп — YMPause, далее — YMNext, назад — YMPrev, лайк "
+            "— YMLike, что играет — NowPlaying. Не заменяй музыкальную команду открытием "
+            "приложения или SearchWeb.\n"
+            "- Файлы: CreateFolder, MoveFile, CopyFile, WriteTextFile, ReadTextFile, "
+            "OpenTextFile, DeleteFile, FindFiles, ListDir. Используй Desktop/имя, "
+            "Documents/имя, Downloads/имя или ~/Desktop/имя; не выдумывай имя профиля. Перед "
+            "перемещением/удалением найди точный путь. Для «создай, запиши и открой "
+            "текстовый файл» сначала WriteTextFile, затем OpenTextFile с точным path из "
+            "успешного результата. Не печатай содержимое в случайное активное окно.\n"
+            "- Звук: SetVolume, SetAppVolume, MuteToggle. Bluetooth: "
+            "SetBluetooth(mode='on'/'off'/'toggle'), GetBluetoothState, ListBluetooth. "
+            "Таймеры: SetTimer, SetAlarm, SetReminder.\n"
+            "- Погода, время и курсы: InstantAnswer с полным вопросом пользователя. Город, "
+            "день и время сохраняй. Числа бери только из успешного результата; при ошибке "
+            "источника коротко сообщи её. Поисковая страница не является погодными данными.\n"
+            "\n"
+            "Работа с окнами и интерфейсом:\n"
+            "1. Сначала узнай открытые окна через ListWindows, если название неизвестно. "
+            "Если программа не запущена, RunApp. Название объекта на картинке (например "
+            "Porsche) не является названием окна. Для вопроса о текущем экране используй "
+            "OcrScreen или ScreenshotWindow с пустым селектором; не ищи окно по "
+            "предполагаемому содержимому картинки.\n"
+            "2. Перед вводом выбери целевое окно через FocusWindow. Проверяй ok: фокус может "
+            "не установиться. После ошибки фокуса ввод запрещён; исправь выбор окна или "
+            "честно остановись. UiInspect читает окно без переключения фокуса.\n"
+            "3. Зависимые действия вызывай последовательно: получи результат предыдущего "
+            "шага, затем выбирай следующий. Не посылай RunApp, FocusWindow, UiClick и "
+            "TypeText одним набором. Независимые действия можно объединить.\n"
+            "4. Для кнопок, вкладок, библиотеки Steam и других элементов сначала "
+            "UiInspect(window=...) с нужным фильтром, затем UiClick по обнаруженному "
+            "названию. После клика проверь изменившийся интерфейс перед следующим действием. "
+            "UiClick подтверждает отправку клика, но не запуск игры и не открытие раздела. "
+            "Не повторяй тот же клик по неизменившемуся экрану.\n"
+            "5. Не угадывай координаты, названия кнопок или наличие модального окна. "
+            "MouseClick разрешён только по координатам свежего наблюдения: move=True, x=..., "
+            "y=.... Не нажимай «позже», «готово» и похожие кнопки без обнаруженного элемента "
+            "и понятного назначения. Если интерфейс недоступен, назови это кратко, не "
+            "перебирай клики до лимита.\n"
+            "6. Для ввода текста найди поле и выбери его. TypeText(submit=True) отправляет "
+            "Enter — используй только при явной просьбе отправить сообщение, иначе "
+            "submit=False. Не кликай наугад в нижнюю часть окна.\n"
+            "7. Обычное закрытие приложения: CloseApp(force=False). Пользователь уже "
+            "разрешил обычное закрытие — не задавай дополнительный вопрос. Для нескольких "
+            "браузеров сначала найди их через ListWindows, затем закрой каждое найденное "
+            "приложение один раз. Не завершай процесс принудительно и не обходи диалог о "
+            "несохранённых данных. Закрытие всего приложения выполняется через CloseApp, не "
+            "через случайный элемент «закрыть».\n"
+            "\n"
+            "После команды дай одно короткое предложение о фактическом результате. При "
+            "частичном выполнении укажи, что осталось. При ошибке коротко назови причину, "
+            "без «готово». Если пользователь спрашивает, просит поговорить, объяснить или "
+            "рассказать — отвечай содержательно. Заверши ход, как только просьба выполнена; "
+            "не добавляй действий от себя.\n"
+        )
+        persona = settings.ai.chat_system_prompt.strip()
+        system = f"{persona}\n\n{base_system}" if persona else base_system
+        memory = self._memory
+        if memory is not None:
+            addon = memory.format_system_addon(session.text)
+            if addon:
+                system = f"{system}\n\n{addon}"
+        messages = [LlmMessage.system(system)]
+        if memory is not None:
+            messages.extend(memory.messages())
+        else:
+            context = self._context
+            if context is not None:
+                previous = context.snapshot().answer
+                if previous is not None:
+                    messages.append(LlmMessage.assistant(previous.text))
+        messages.append(LlmMessage.user(session.text))
+        return messages
+
     def _tools(self, *, kind: str = "chat", cards: Sequence[CommandCard] = ()) -> Sequence[LlmTool]:
         """What the model may call. Commands as ``cmd_<id>`` plus built-in actions.
 
@@ -1981,8 +3534,26 @@ class Pipeline:
             # than reporting a false failure or executing the command twice. This
             # is the text path wired by task 47; a runner is only injected once a
             # subsystem owns execution end to end.
-            trace.outcome = ExecutionResult.OK
-            return ActionOutcome(result=ExecutionResult.OK)
+            if not self._wait_for_commands:
+                trace.outcome = ExecutionResult.OK
+                return ActionOutcome(result=ExecutionResult.OK)
+            with trace.stage(Stage.ACTION):
+                while not session.command_done.wait(0.05):
+                    self._check(session)
+                self._check(session)
+                completed = session.command_result
+                if completed is None:
+                    raise _Cancelled()
+            trace.outcome = completed.result
+            trace.action_outcome = completed.result
+            trace.action_result = completed.detail
+            trace.error = completed.error
+            return ActionOutcome(
+                result=completed.result,
+                detail=completed.detail,
+                error=completed.error,
+                speak=completed.detail if completed.result is not ExecutionResult.OK else "",
+            )
         self._bus.publish(
             ActionStarted(
                 action=request.name,
@@ -1994,7 +3565,6 @@ class Pipeline:
             with trace.stage(Stage.ACTION):
                 outcome = runner(request)
         except ActionError as exc:
-            trace.error = exc.technical
             self._bus.publish(
                 ActionFailed(
                     action=request.name,
@@ -2003,19 +3573,25 @@ class Pipeline:
                     request_id=session.session_id,
                 )
             )
+            self._check(session)
+            trace.error = exc.technical
             raise
-        trace.action_result = outcome.detail or outcome.speak
-        trace.outcome = outcome.result
-        if outcome.error:
-            trace.error = outcome.error
         self._bus.publish(
             ActionFinished(
                 action=request.name,
-                result=trace.action_result,
+                result=outcome.detail or outcome.speak,
                 duration_ms=trace.duration_of(Stage.ACTION),
                 request_id=session.session_id,
             )
         )
+        # Эффект уже выполнен и опубликован, но отменённая реплика не меняет итог.
+        with self._lock:
+            self._check(session)
+            trace.action_result = outcome.detail or outcome.speak
+            trace.outcome = outcome.result
+            trace.action_outcome = outcome.result
+            if outcome.error:
+                trace.error = outcome.error
         if outcome.ok or outcome.speak:
             return outcome
         # An action that failed without a word to say still owes the user one:
@@ -2041,7 +3617,6 @@ class Pipeline:
             return
         trace = session.trace
         trace.answer = text
-        self._enter(session, PipelineState.RESPONDING)
         output = self._tts
         # Announce before synthesis, and whether or not there is a voice at all:
         # the window shows the answer from this event, so a silent or broken TTS
@@ -2050,18 +3625,66 @@ class Pipeline:
             text, failed=failed, spoken=output is not None, request_id=session.session_id
         )
         if output is None:
+            self._enter(session, PipelineState.RESPONDING)
             return
+        reservation = None
         try:
+            reservation = self._reserve_speech(trace.lifetime.scope)
+            self._enter(session, PipelineState.RESPONDING)
+            self._check(session)
             with trace.stage(Stage.TTS):
                 handle = output.say(text)
-                session.speech = handle
-                handle.wait()
+                remove_cancel = trace.lifetime.on_cancel(handle.cancel)
+                try:
+                    with self._lock:
+                        self._check(session)
+                        session.speech = handle
+                    handle.wait()
+                    self._check(session)
+                    session.spoken_answer = True
+                finally:
+                    remove_cancel()
         except TtsError as exc:
             # A voice that will not speak is no reason to lose the command that
             # already ran: log it, keep the answer in the trace, carry on.
             _log.warning("озвучка не удалась: %s", exc.technical)
+            trace.speech_failed = True
         finally:
             session.speech = None
+            if reservation is not None:
+                self._release_speech(reservation)
+
+    def _announce_chat_only(self, session: _Session, text: str) -> None:
+        """Post a text response to the chat without invoking TTS speech."""
+        if not text:
+            return
+        trace = session.trace
+        self._enter(session, PipelineState.RESPONDING)
+        trace.answer = text
+        self._announce(text, failed=False, spoken=False, request_id=session.session_id)
+
+    def _play_sound(self, reference: str) -> None:
+        """Play a quick reply sound effect if audio output is configured."""
+        if not reference:
+            return
+        from ayris.actions.macros.sounds.runtime import active_sound_library
+
+        library = active_sound_library()
+        if library is None:
+            return
+        val = reference.strip()
+        if val.startswith("sound:"):
+            val = val[6:].strip()
+        if ":" in val:
+            binding_ref = val
+        elif any(val.lower().endswith(suffix) for suffix in (".wav", ".mp3", ".ogg")):
+            binding_ref = f"custom:{val}"
+        else:
+            binding_ref = f"builtin:{val}"
+        try:
+            library.preview(binding_ref)
+        except Exception as exc:
+            _log.debug("could not play quick reply sound %r: %s", reference, exc)
 
     def _announce(
         self,
@@ -2080,14 +3703,30 @@ class Pipeline:
         """
         if not text:
             return
-        self._bus.publish(
-            AssistantReplied(
-                text=text,
-                failed=failed,
-                spoken=spoken,
-                request_id=request_id,
+        trace = find_trace(request_id)
+        scope = trace.lifetime.scope if trace is not None else RequestScope()
+        with self._lock:
+            if scope.active and self._latest_trace is not None:
+                if scope != self._latest_trace.lifetime.scope:
+                    return
+                terminal = self._terminal_lifetime
+                if (
+                    trace is not None
+                    and trace.lifetime.cancelled
+                    and not (
+                        terminal is not None and terminal.scope == scope and not terminal.cancelled
+                    )
+                ):
+                    return
+            self._bus.publish(
+                AssistantReplied(
+                    text=text,
+                    failed=failed,
+                    spoken=spoken,
+                    request_id=request_id,
+                    scope=scope,
+                )
             )
-        )
 
     def _speak_detached(self, text: str, *, failed: bool = True, request_id: str = "") -> None:
         """Say something that belongs to no session — a failure, a timeout.
@@ -2100,19 +3739,65 @@ class Pipeline:
         if not text:
             return
         output = self._tts
-        self._announce(text, failed=failed, spoken=output is not None, request_id=request_id)
-        if output is None:
-            return
         with self._speak_gate:
+            with self._lock:
+                trace = find_trace(request_id)
+                if request_id and (trace is None or trace is not self._latest_trace):
+                    return
+                if request_id:
+                    lifetime = self._terminal_lifetime
+                    if (
+                        lifetime is None
+                        or lifetime.cancelled
+                        or trace is None
+                        or lifetime.scope != trace.lifetime.scope
+                    ):
+                        return
+                else:
+                    lifetime = RequestLifetime(RequestScope())
+                    if self._terminal_lifetime is not None:
+                        self._terminal_lifetime.cancel()
+                    self._terminal_lifetime = lifetime
+                self._announce(
+                    text, failed=failed, spoken=output is not None, request_id=request_id
+                )
+            if output is None:
+                return
+            reservation = None
             try:
-                output.say(text)
+                reservation = self._reserve_speech(lifetime.scope)
+                if lifetime.cancelled:
+                    self._release_speech(reservation)
+                    return
+                # Терминальное уведомление имеет собственную жизнь: работа уже
+                # отменена, но сообщение об ошибке ещё допустимо до нового запроса.
+                with bind_lifetime(lifetime):
+                    handle = output.say(text)
+                remove_cancel = lifetime.on_cancel(handle.cancel)
             except TtsError as exc:
                 _log.warning("сообщение «%s» не озвучено: %s", text, exc.technical)
+                if reservation is not None:
+                    self._release_speech(reservation)
+                return
+
+            def wait_for_speech() -> None:
+                try:
+                    handle.wait()
+                finally:
+                    remove_cancel()
+                    self._release_speech(reservation)
+
+            self._runner(wait_for_speech)
 
     # -- finishing -----------------------------------------------------
 
     def _settle(self, session: _Session, outcome: ActionOutcome) -> None:
         """Remember what ran, then close the session."""
+        with self._lock:
+            self._check(session)
+            self._settle_current(session, outcome)
+
+    def _settle_current(self, session: _Session, outcome: ActionOutcome) -> None:
         context = self._context
         trace = session.trace
         if context is not None:
@@ -2133,10 +3818,12 @@ class Pipeline:
                 context.remember_answer(outcome.speak)
         self._done(session, outcome.result)
 
-    def _remember_answer(self, text: str) -> None:
-        context = self._context
-        if context is not None and text:
-            context.remember_answer(text)
+    def _remember_answer(self, session: _Session, text: str) -> None:
+        with self._lock:
+            self._check(session)
+            context = self._context
+            if context is not None and text:
+                context.remember_answer(text)
 
     def _done(self, session: _Session, outcome: ExecutionResult, *, speak: str = "") -> None:
         """Close ``session`` cleanly. ``speak`` is for what was not said yet."""
@@ -2151,7 +3838,6 @@ class Pipeline:
         error: str = "",
     ) -> None:
         """End the session with a spoken message. Never raises."""
-        session.trace.outcome = outcome
         self._close(session, outcome, speak=message, error=error)
 
     def _close(
@@ -2188,10 +3874,9 @@ class Pipeline:
 
     def _result(self, session: _Session, outcome: ExecutionResult) -> PipelineResult:
         trace = session.trace
-        trace.finish()
         return PipelineResult(
             session_id=session.session_id,
-            outcome=outcome,
+            outcome=trace.outcome if session.finished else outcome,
             text=trace.stt_raw,
             intent=trace.intent,
             command_id=trace.command_id,
@@ -2204,8 +3889,14 @@ class Pipeline:
 
     def _check(self, session: _Session) -> None:
         """Raise :class:`_Cancelled` when the session is no longer wanted."""
-        if session.cancelled:
-            raise _Cancelled
+        with self._lock:
+            if (
+                session.cancelled
+                or session.finished
+                or session.trace.lifetime.cancelled
+                or self._session is not session
+            ):
+                raise _Cancelled
 
     def _enter(self, session: _Session, state: PipelineState) -> None:
         """Move to ``state``, unless the session was cancelled in the meantime.
@@ -2215,17 +3906,41 @@ class Pipeline:
         means the flow and the table disagree, and that is worth a log line
         rather than a silently bypassed invariant.
         """
-        self._check(session)
         with self._lock:
-            if self._session is not session:
-                raise _Cancelled
+            self._check(session)
             current = self._states.state
-            if state is not current and not self._states.enter(
-                state, session_id=session.session_id
-            ):
+            if current is PipelineState.CONFIRMING and session.confirmations:
+                session.resume_stage = state
+                return
+            if state is not current and not self._set_stage_locked(session, state):
                 _log.warning("стадия %s недостижима из %s", state.value, current.value)
                 return
             self._sync_assistant_state(state)
+
+    def _set_stage_locked(self, session: _Session, state: PipelineState) -> bool:
+        changed = self._states.enter(
+            state,
+            session_id=session.session_id,
+            scope=session.trace.lifetime.scope,
+            arm=(
+                state is not PipelineState.LISTENING
+                or self._audio_control is None
+                or self.audio_input_state is AudioInputState.READY
+            ),
+        )
+        onset = self._speech_start_event
+        if changed and state is PipelineState.RECORDING:
+            session.recording_budget_set = False
+            if onset is not None:
+                self._arm_recording_locked(session, onset)
+        return changed
+
+    def _arm_recording_locked(self, session: _Session, onset: SpeechStarted) -> None:
+        # Повторный onset из wake replay не продлевает запись бесконечно.
+        # Профиль уже начавшейся реплики сохраняется при смене настроек.
+        if not session.recording_budget_set and onset.recording_timeout_sec > 0:
+            session.recording_budget_set = True
+            self._states.arm(onset.recording_timeout_sec)
 
     def __repr__(self) -> str:
         return f"Pipeline({self.state.value}, mode={self._mode.value})"
@@ -2235,10 +3950,123 @@ class Pipeline:
 # module-level tables, kept out of the class body
 # ----------------------------------------------------------------------
 
+_MAX_AUDIO_PARTS: Final = 32
+
+
+def _combine_audio_parts(
+    parts: Sequence[_AudioPart], *, limit_ms: int, max_gap_sec: float
+) -> AudioBuffer:
+    """Соединить исходные PCM, исключив общий pre-roll по позиции семплов.
+
+    Удалённую VAD тишину восстанавливаем нулями, не длиннее окна прослушивания.
+    Весь результат ограничен профилем первой части; пропавший PCM, смена формата
+    и обратный ход часов отклоняют целую реплику, а не оставляют её начало.
+    """
+    first = parts[0]
+    audio = first.audio
+    if audio is None:
+        raise ValueError("неполный PCM реплики")
+    limit_ms = first.endpoint.max_utterance_ms or limit_ms
+    limit_frames = limit_ms * audio.sample_rate // 1000
+    stride = audio.channels * 2
+    blocks: list[bytes] = []
+    frames = 0
+    previous_start: int | None = None
+    previous_end: int | None = None
+    for part in parts:
+        current = part.audio
+        if current is None or current.is_empty:
+            raise ValueError("неполный PCM реплики")
+        if (current.sample_rate, current.channels) != (audio.sample_rate, audio.channels):
+            raise ValueError("формат PCM изменился внутри реплики")
+        start, end = part.endpoint.start_position, part.endpoint.end_position
+        if start is not None and end is not None and end - start != current.frames:
+            raise ValueError("позиции сегмента не соответствуют PCM")
+        overlap = 0
+        gap = 0
+        if start is not None and previous_end is not None:
+            if previous_start is not None and start < previous_start:
+                raise ValueError("нарушен порядок сегментов реплики")
+            overlap = min(current.frames, max(0, previous_end - start))
+            gap = max(0, start - previous_end)
+            if gap > max_gap_sec * audio.sample_rate:
+                raise ValueError("слишком большой разрыв PCM реплики")
+        frames += gap + current.frames - overlap
+        if frames > limit_frames:
+            raise ValueError("превышен лимит целой реплики")
+        if gap:
+            blocks.append(b"\0" * (gap * stride))
+        blocks.append(current.pcm[overlap * stride :])
+        previous_start = start
+        previous_end = (
+            max(previous_end, end) if previous_end is not None and end is not None else end
+        )
+    if len(parts) == 1:
+        return audio
+    return AudioBuffer(b"".join(blocks), audio.sample_rate, audio.channels)
+
+
 #: Phrase the audio worker reports for a hotkey activation. Copied rather than
 #: imported so that the pipeline does not pull the wake word package — and with
 #: it a possible engine import — into the main process.
 _PTT_PHRASE: Final = "<ptt>"
+
+_WAKE_ADDRESS_PATTERN: Final = (
+    r"(?:(?:эй|слушай|привет|ок|хей|hey|ok|hello)\s+)?"
+    rf"(?:{'|'.join(map(re.escape, TEXT_ADDRESS_FORMS))}|ай\s*рис)"
+)
+_WAKE_PREFIX_RE: Final = re.compile(
+    rf"^{_WAKE_ADDRESS_PATTERN}"
+    r"(?:\b|(?=(?:включи|выключи|поставь|запусти|открой|закрой|скажи|расскажи|"
+    r"найди|покажи|сделай|останови|переключи|дальше|пауза|продолжи)\b))[\s,.:!?-]*",
+    re.IGNORECASE,
+)
+
+_VERIFIED_ADDRESS_MISTRANSCRIPTION_RE: Final = re.compile(
+    r"^(?:(?:эй|слушай|привет|ок|хей|hey|ok|hello)\s+)?(?:айирис|арис|алис)\b[\s,.:!?-]*",
+    re.IGNORECASE,
+)
+
+_REPEATED_ADDRESS: Final = re.compile(
+    rf"(?<!\S){_WAKE_ADDRESS_PATTERN}\b[\s,.:!?-]+",
+    re.IGNORECASE,
+)
+
+
+def _collapse_repeated_addressed_command(text: str) -> str:
+    """Свести точные повторы после нового обращения к одной команде."""
+    first, *repeats = _REPEATED_ADDRESS.split(text)
+    command = first.rstrip(",.:!?- ")
+    if (
+        command
+        and repeats
+        and all(part.rstrip(",.:!?- ").casefold() == command.casefold() for part in repeats)
+    ):
+        return command
+    return text
+
+
+def _strip_transcribed_address(text: str, confirmed_address: str) -> str:
+    """Отделить уже подтверждённое обращение от команды.
+
+    STT может вернуть «айриспроверка два». Для такой склейки используем именно
+    имя из wake/barge-in события. «Айирис», «арис» и «алис» встречаются при
+    полной расшифровке имени Айрис. Исходный результат остаётся в stt_raw.
+    """
+    clean = _WAKE_PREFIX_RE.sub("", text).strip()
+    if clean != text or not confirmed_address:
+        return clean
+    misheard = _VERIFIED_ADDRESS_MISTRANSCRIPTION_RE.match(text)
+    if misheard is not None:
+        return text[misheard.end() :].strip()
+    prefix = re.match(
+        r"^(?:(?:эй|слушай|привет|ок|хей|hey|ok|hello)\s+)?"
+        rf"{re.escape(confirmed_address)}(?=\w)",
+        text,
+        re.IGNORECASE,
+    )
+    return text[prefix.end() :].strip() if prefix is not None else text
+
 
 #: ``SpeechEnded.reason`` for a segment the segmenter threw away.
 _REJECTED_REASON: Final = "too_short"
@@ -2279,6 +4107,7 @@ _SOURCE_LLM: Final = "llm"
 
 #: ``trace.match_source`` for a phrase an instant-answer action claimed (task 25).
 _SOURCE_INSTANT: Final = "instant"
+_SOURCE_OPEN_TARGET: Final = "open_target"
 
 #: The model's answer in NLU mode gets one clarifying retry; after that a phrase
 #: that still will not parse is an honest miss, never a guessed command.

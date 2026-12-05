@@ -27,9 +27,10 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final
 
+from ayris.core.pipeline_trace import timing_span
 from ayris.nlu.llm.base import LlmTool
 
 if TYPE_CHECKING:
@@ -46,8 +47,12 @@ __all__ = [
     "action_tools",
     "command_tool_name",
     "command_tools",
+    "is_bluetooth_control_request",
+    "parse_bluetooth_request",
     "parse_command_tool",
+    "parse_open_target",
     "render_catalog",
+    "resolve_web_url",
     "select_cards",
 ]
 
@@ -236,6 +241,7 @@ class ActionReply:
     dangerous: bool = False
     content: str = ""
     data: Mapping[str, Any] = field(default_factory=dict)
+    timed_out: bool = False
 
     @property
     def as_tool_result(self) -> str:
@@ -263,9 +269,9 @@ class ActionReply:
 def _render_value(value: Any, *, limit: int = 2000) -> str:
     """Компактно показать типизированный результат действия агенту.
 
-    Строку отдаём как есть, последовательность записей — через их ``as_data``,
-    всё остальное — через ``str``; результат обрезаем, чтобы один вызов не съел
-    контекст модели.
+    Строку отдаём как есть, последовательность записей — через их ``as_data`` или ``as_dict``,
+    сложные объекты (OCR, окна, снимки) — в структурированном виде для вызова следующих шагов;
+    результат обрезаем, чтобы один вызов не съел контекст модели.
     """
     if value is None:
         return ""
@@ -275,9 +281,442 @@ def _render_value(value: Any, *, limit: int = 2000) -> str:
         rendered: list[str] = []
         for item in list(value)[:50]:
             as_data = getattr(item, "as_data", None)
-            rendered.append(str(as_data()) if callable(as_data) else str(item))
+            if callable(as_data):
+                rendered.append(str(as_data()))
+                continue
+            as_dict = getattr(item, "as_dict", None)
+            if callable(as_dict):
+                try:
+                    d = as_dict()
+                    if isinstance(d, dict) and "title" in d and "rect" in d:
+                        t = d.get("title") or d.get("process")
+                        rendered.append(f"«{t}» (pid={d.get('pid')}, rect={d.get('rect')})")
+                    else:
+                        rendered.append(str(d))
+                    continue
+                except Exception:
+                    pass
+            rendered.append(str(item))
         return "; ".join(rendered)[:limit]
+    as_data = getattr(value, "as_data", None)
+    if callable(as_data):
+        return str(as_data())[:limit]
+    as_dict = getattr(value, "as_dict", None)
+    if callable(as_dict):
+        try:
+            d = as_dict()
+            if isinstance(d, dict):
+                if "text" in d and "blocks" in d:
+                    block_strs = []
+                    for b in d.get("blocks", [])[:30]:
+                        if isinstance(b, dict):
+                            t = str(b.get("text", "")).strip()
+                            r = b.get("rect")
+                            if t and isinstance(r, dict):
+                                left = r.get("left", 0)
+                                top = r.get("top", 0)
+                                width = r.get("width")
+                                height = r.get("height")
+                                right = (
+                                    r.get("right")
+                                    if "right" in r
+                                    else (left + width if width is not None else left)
+                                )
+                                bottom = (
+                                    r.get("bottom")
+                                    if "bottom" in r
+                                    else (top + height if height is not None else top)
+                                )
+                                cx = (left + right) // 2
+                                cy = (top + bottom) // 2
+                                block_strs.append(f"«{t}» center=({cx}, {cy})")
+                    text_preview = str(d.get("text", "")).strip()
+                    lines = [f"Текст:\n{text_preview}"]
+                    if block_strs:
+                        lines.append("Координаты элементов: " + "; ".join(block_strs))
+                    return "\n".join(lines)[:limit]
+                return str(d)[:limit]
+        except Exception:
+            pass
     return str(value)[:limit]
+
+
+_HESITATION_WORDS: Final = r"[эеа]+(?:-[эеа]+)*|[эеа]мм*|мм+|типа|как\s+его|это\s+самое"
+
+_HESITATION_RE: Final = re.compile(
+    rf"\b(?:{_HESITATION_WORDS})\b",
+    re.IGNORECASE,
+)
+
+_OPEN_PREFIX_RE: Final = re.compile(
+    rf"^(?:(?:привет|здравствуй(?:те)?|слушай|айрис|пожалуйста|эй|плиз|ну(?:-?\s*ка)?|{_HESITATION_WORDS})\s+)*"
+    r"(?:[ао]ткр[оы][йеюи][а-я]*(?:-?ка)?(?:те)?|"
+    r"запу[сщ]ь?[тщ][иье][а-я]*(?:-?ка)?(?:те)?|"
+    r"вкл[юи]ч[а-я]*(?:-?ка)?(?:те)?|"
+    r"вруб[а-я]*(?:-?ка)?(?:те)?|"
+    r"старт[а-я]*(?:-?ка)?(?:те)?|"
+    r"(?:по|па)каж[а-я]*(?:-?ка)?(?:те)?)\s*"
+    r"(?:\s+ка)?"
+    rf"(?:\s+(?:мне|нам|пожалуйста|плиз|быстро|поскорее|сейчас|ка|{_HESITATION_WORDS}))*"
+    r"\s+",
+    re.IGNORECASE,
+)
+_EXPLICIT_APP_RE: Final = re.compile(
+    r"^(?:приложение|приложения|программу|программа|прогу|проге|игру|игре|софт)\s+",
+    re.IGNORECASE,
+)
+_EXPLICIT_SITE_RE: Final = re.compile(
+    r"^(?:сайт|сайте|страницу|страничку|ссылку|веб-сайт|вебсайт)\s+",
+    re.IGNORECASE,
+)
+_TARGET_FILLERS: Final = frozenset(
+    {
+        "мой",
+        "моя",
+        "мое",
+        "моё",
+        "любимый",
+        "любимая",
+        "любимое",
+        "этот",
+        "эта",
+        "это",
+        "наш",
+        "наша",
+        "наше",
+        "свой",
+        "своя",
+        "свое",
+        "своё",
+    }
+)
+
+_QUESTION_STARTERS: Final = frozenset(
+    {
+        "кто",
+        "что",
+        "где",
+        "когда",
+        "куда",
+        "откуда",
+        "почему",
+        "зачем",
+        "как",
+        "сколько",
+        "какой",
+        "какая",
+        "какое",
+        "какие",
+        "каком",
+        "какую",
+        "каких",
+        "чей",
+        "чья",
+        "чье",
+        "чьи",
+        "расскажи",
+        "объясни",
+        "подскажи",
+        "посоветуй",
+        "напомни",
+        "помоги",
+        "напиши",
+        "привет",
+        "здравствуй",
+        "здравствуйте",
+        "пока",
+        "спасибо",
+    }
+)
+
+_NON_WEB_WORDS: Final = frozenset(
+    {
+        "окно",
+        "окна",
+        "окне",
+        "дверь",
+        "двери",
+        "дверцу",
+        "форточка",
+        "форточку",
+        "глаза",
+        "глаз",
+        "рот",
+        "секрет",
+        "тайну",
+        "тайна",
+        "пакет",
+        "коробка",
+        "коробку",
+        "бутылка",
+        "бутылку",
+        "банка",
+        "банку",
+        "холодильник",
+        "занавеска",
+        "занавеску",
+        "штора",
+        "шторы",
+        "жалюзи",
+        "сундук",
+        "чемодан",
+        "сумка",
+        "сумку",
+        "карман",
+        "кран",
+        "вода",
+        "воду",
+        "газ",
+        "шкаф",
+        "книга",
+        "книгу",
+        "парашют",
+        "погода",
+        "погоду",
+        "погоде",
+        "время",
+        "времени",
+        "курс",
+        "курсы",
+        "дела",
+        "новость",
+        "новости",
+    }
+)
+
+
+_OPEN_VERBS_SINGLE: Final = frozenset(
+    {
+        "открой",
+        "аткрой",
+        "откройте",
+        "запусти",
+        "запустите",
+        "запусьти",
+        "включи",
+        "включите",
+        "вруби",
+        "врубите",
+        "старт",
+        "покажи",
+        "покажите",
+        "пакажи",
+    }
+)
+
+
+_COMPOUND_ACTION_RE: Final = re.compile(
+    r"""(?xi)
+    (?:
+        \s*(?:,\s*|\s+)
+        (?:и|а\s+затем|затем|после\s+чего|потом|дальше|далее)\s+
+        |
+        \s*,\s*
+    )
+    (?:
+        зайди|зайдите|зайти|перейди|перейдите|перейти|войди|войдите|войти
+        |кликни|кликните|кликнуть|нажми|нажмите|нажать|щёлкни|щелкни|щелкните|тыкни|тыркни
+        |напиши|напишите|написать|введи|введите|ввести|напечатай|напечатайте|напечатать
+        |найди|найдите|найти|поищи|поищите|поискать
+        |сделай|сделайте|сделать|выполни|выполните|выполнить
+        |выбери|выберите|выбрать
+        |перенеси|перенесите|перенести|перемести|переместите|переместить
+        |скопируй|скопируйте|скопировать|скопируй-ка
+        |удали|удалите|удалить|сотри|сотрите
+        |создай|создайте|создать|создай-ка
+        |сохрани|сохраните|сохранить
+        |посмотри|посмотрите|посмотреть|проверь|проверьте|проверить|глянь|гляньте|взгляни|взгляните
+        |включи|включите|включить|выключи|выключите|выключить|вруби|врубите|врубить|выруби|вырубите
+        |поставь|поставьте|поставить|установи|установите|установить
+        |убавь|убавьте|убавить|прибавь|прибавьте|прибавить
+        |сверни|сверните|свернуть|разверни|разверните|развернуть
+        |закрой|закройте|закрыть
+        |открой|откройте|открыть|запусти|запустите|запустить
+        |заскринь|заскриньте|сфоткай|сфоткайте|прочитай|прочитайте|переименуй|переименуйте|отправь|отправьте
+        |поиграй|поиграйте|сыграй|сыграйте
+        |посчитай|посчитайте|подсчитай|подсчитайте|вычисли|вычислите
+    )\b
+    """
+)
+
+
+def _strip_fillers(text: str) -> str:
+    cleaned = _HESITATION_RE.sub(" ", text).strip()
+    words = cleaned.split()
+    while words and words[0].lower() in _TARGET_FILLERS:
+        words.pop(0)
+    res = " ".join(words).strip()
+    return _HESITATION_RE.sub(" ", res).strip()
+
+
+def parse_open_target(utterance: str) -> tuple[str | None, str] | None:
+    text = utterance.strip()
+    match = _OPEN_PREFIX_RE.match(text)
+    if match:
+        rest = text[match.end() :].strip()
+        if not rest:
+            return None
+        rest = _strip_fillers(rest)
+        mode = None
+        browser_context = re.search(r"\bв\s+браузере\b", rest, re.IGNORECASE)
+        if browser_context:
+            rest = (rest[: browser_context.start()] + rest[browser_context.end() :]).strip()
+            mode = "site"
+        m_app = _EXPLICIT_APP_RE.match(rest)
+        if m_app:
+            mode = "app"
+            rest = rest[m_app.end() :].strip()
+        else:
+            m_site = _EXPLICIT_SITE_RE.match(rest)
+            if m_site:
+                mode = "site"
+                rest = rest[m_site.end() :].strip()
+        rest = _strip_fillers(rest)
+        m_compound = _COMPOUND_ACTION_RE.search(rest)
+        if m_compound:
+            rest = rest[: m_compound.start()].strip()
+            rest = _strip_fillers(rest)
+        if not rest:
+            return None
+        return mode, rest
+
+    cleaned = _strip_fillers(text)
+    if not cleaned or any(p in cleaned for p in "?!;,"):
+        return None
+    words = cleaned.split()
+    if len(words) > 4:
+        return None
+    first_lower = words[0].lower()
+    if first_lower in _QUESTION_STARTERS or first_lower in _OPEN_VERBS_SINGLE:
+        return None
+    if cleaned.lower() in _NON_WEB_WORDS:
+        return None
+    if _COMPOUND_ACTION_RE.search(cleaned):
+        return None
+    return None, cleaned
+
+
+def parse_image_search(utterance: str) -> str | None:
+    """Разобрать просьбу показать картинки, сохранив приложение «Фотографии»."""
+    text = utterance.strip()
+    opening = _OPEN_PREFIX_RE.match(text) or re.match(
+        r"^(?:(?:а|ну|пожалуйста)\s+)*(?:найди|найдите|поищи)\s+", text, re.IGNORECASE
+    )
+    if opening is None or _COMPOUND_ACTION_RE.search(text):
+        return None
+    rest = _strip_fillers(text[opening.end() :])
+    if _EXPLICIT_APP_RE.match(rest):
+        return None
+    rest = re.sub(r"\bв\s+(?:браузере|интернете)\b", "", rest, flags=re.IGNORECASE).strip()
+    found = re.fullmatch(
+        r"(?:фотографии|фотографию|фото|картинки|картинку|изображения|изображение)\s+(.+)",
+        rest,
+        re.IGNORECASE,
+    )
+    if found is None:
+        return None
+    return found.group(1).strip(" .,!?…") or None
+
+
+def detect_instant_question(utterance: str) -> str:
+    """Только прямые вопросы с данными; поиск и составные команды остаются агенту."""
+    if _COMPOUND_ACTION_RE.search(utterance):
+        return ""
+    text = " ".join(utterance.casefold().replace("ё", "е").split()).strip(" .,!?…")
+    text = re.sub(r"^(?:(?:а|ну|скажи|подскажи|пожалуйста|мне)\b[,\s]*)+", "", text)
+    if re.match(
+        r"^(?:(?:какая|какой|как|что|сколько|сейчас|сегодня|завтра|послезавтра|"
+        r"будет|там|у нас|с)\s+)*"
+        r"(?:погод[ауыей]|прогноз(?:\s+погоды)?|температура)\b",
+        text,
+    ):
+        return "weather"
+    if re.match(r"^(?:сколько\s+(?:сейчас\s+)?времени|который\s+час|время\b)", text):
+        return "time"
+    if re.match(
+        r"^(?:курс\s+(?:доллара|евро|юаня|рубля)|сколько\s+стоит\s+(?:доллар|евро|юань))\b", text
+    ):
+        return "rates"
+    return ""
+
+
+def resolve_web_url(target: str, *, timeout: float = 0.5) -> str | None:
+    """Универсальное динамическое разрешение имени или запроса в веб-адрес."""
+    from ayris.actions.system.browser import normalize_url
+
+    try:
+        return normalize_url(target)
+    except Exception:
+        pass
+
+    try:
+        import json
+        import urllib.parse
+        import urllib.request
+
+        q = urllib.parse.quote(target.strip())
+        suggest_url = f"https://suggestqueries.google.com/complete/search?client=chrome&q={q}"
+        req = urllib.request.Request(suggest_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if len(data) > 1 and isinstance(data[1], list):
+                types = (
+                    data[4].get("google:suggesttype", [])
+                    if len(data) > 4 and isinstance(data[4], dict)
+                    else []
+                )
+                for item, stype in zip(data[1], types, strict=False):
+                    if not isinstance(item, str):
+                        continue
+                    if (
+                        stype == "NAVIGATION"
+                        or item.startswith("http://")
+                        or item.startswith("https://")
+                    ):
+                        return item
+                    if re.match(r"^(?:www\.)?[\w-]+\.[a-z]{2,}(?:/.*)?$", item, re.IGNORECASE):
+                        return f"https://{item}"
+    except Exception:
+        pass
+
+    return None
+
+
+_BLUETOOTH_NAME: Final = r"(?:bluetooth|блюту[зс](?:а|у|ом|е)?)"
+_BLUETOOTH_CONTROL: Final = re.compile(
+    rf"(?:(?P<on>включи(?:ть|те)?|вруби(?:ть|те)?|активируй)|"
+    rf"(?P<off>выключи(?:ть|те)?|выруби(?:ть|те)?|отключи(?:ть|те)?)|"
+    rf"(?P<toggle>переключи(?:ть|те)?))\s+(?:мне\s+)?{_BLUETOOTH_NAME}\b",
+    re.IGNORECASE,
+)
+
+
+def parse_bluetooth_request(utterance: str) -> tuple[str, dict[str, str]] | None:
+    """Resolve an explicit Bluetooth request without guessing from song titles."""
+    text = " ".join(utterance.casefold().replace("ё", "е").split()).strip(" .,!?…")
+    text = re.sub(r"^пожалуйста[,\s]+|[,\s]+пожалуйста$", "", text)
+    text = re.sub(r"^(?:можешь|можете)\s+", "", text)
+    control = _BLUETOOTH_CONTROL.fullmatch(text)
+    if control:
+        mode = "on" if control.group("on") else "off" if control.group("off") else "toggle"
+        return "SetBluetooth", {"mode": mode}
+    status = (
+        rf"(?:{_BLUETOOTH_NAME}|(?:статус|состояние)\s+{_BLUETOOTH_NAME}|"
+        rf"(?:включен|выключен|работает)\s+ли\s+{_BLUETOOTH_NAME}|"
+        rf"{_BLUETOOTH_NAME}\s+(?:включен|выключен|работает)|"
+        rf"проверь\s+(?:(?:состояние|статус)\s+)?{_BLUETOOTH_NAME})"
+    )
+    if re.fullmatch(status, text):
+        return "GetBluetoothState", {}
+    if re.fullmatch(rf"открой(?:те)?\s+(?:настройки|параметры)\s+{_BLUETOOTH_NAME}", text):
+        return "RunApp", {"app": "проводник", "arguments": "ms-settings:bluetooth"}
+    return None
+
+
+def is_bluetooth_control_request(utterance: str) -> bool:
+    """Keep compound radio commands out of the music search fast path."""
+    text = re.sub(r"^(?:пожалуйста[,\s]+)?(?:можешь\s+)?", "", utterance.strip().casefold())
+    return _BLUETOOTH_CONTROL.match(text) is not None
 
 
 class RegistryGateway:
@@ -297,30 +736,166 @@ class RegistryGateway:
         instant_action: str = "InstantAnswer",
     ) -> None:
         self._registry = registry
-        self._detect = detect
+        self._detect = detect if detect is not None else detect_instant_question
         self._instant_action = instant_action
 
-    def instant_answer(self, utterance: str, *, request_id: str = "") -> str | None:
+    def instant_answer(
+        self, utterance: str, *, request_id: str = "", cancel: Callable[[], bool] | None = None
+    ) -> str | None:
         """Мгновенный ответ на фразу, если её claim какой-нибудь провайдер.
 
         Вопрос без явного провайдера (просто «расскажи что-нибудь») не перехватыва-
         ется здесь: детектор возвращает пустой вид, и фраза уходит к модели. Так
         числа и даты не выдумываются, а болтовня остаётся болтовнёй.
         """
-        if self._detect is None:
-            return None
+        reply = self.instant_reply(utterance, request_id=request_id, cancel=cancel)
+        return reply.spoken if reply is not None else None
+
+    def instant_reply(
+        self, utterance: str, *, request_id: str = "", cancel: Callable[[], bool] | None = None
+    ) -> ActionReply | None:
+        """Сохранить статус источника: ошибка сервиса не является успешным ответом."""
         kind = self._detect(utterance)
         if not kind:
             return None
         if not self._registry.has(self._instant_action):
             return None
-        reply = self.run_action(
+        params = {"query": utterance}
+        if self._instant_action != "InstantAnswer":
+            params["kind"] = kind
+        return self.run_action(
             self._instant_action,
-            {"query": utterance, "kind": kind},
+            params,
             request_id=request_id,
+            cancel=cancel,
         )
-        return reply.spoken or None
 
+    def open_target(
+        self, utterance: str, *, request_id: str = "", cancel: Callable[[], bool] | None = None
+    ) -> ActionReply | None:
+        image_query = parse_image_search(utterance)
+        if image_query:
+            return self.run_action(
+                "SearchWeb",
+                {"query": image_query, "mode": "images"},
+                request_id=request_id,
+                cancel=cancel,
+            )
+        parsed = parse_open_target(utterance)
+        if not parsed:
+            return None
+        mode, target = parsed
+        has_open_verb = bool(_OPEN_PREFIX_RE.match(utterance.strip()))
+        has_compound = bool(_COMPOUND_ACTION_RE.search(utterance))
+        is_explicit_url = bool(
+            re.search(r"^(?:https?://|www\.)|(?:\.[\w-]{2,}(?:/.*)?)$", target, re.IGNORECASE)
+        )
+        # The same intent gate applies to installed apps and websites. In
+        # particular, a misheard address must not resolve to the Ayris app.
+        if not has_open_verb and mode != "site" and not is_explicit_url:
+            return None
+        from ayris.actions.system.app_index import (
+            AppAmbiguous,
+            AppCandidate,
+            AppNotFound,
+            get_app_index,
+        )
+
+        def _wrap(rep: ActionReply | None) -> ActionReply | None:
+            if rep is not None and rep.ok and has_compound:
+                extra = "К действию внутри программы перейдите в приложении."
+                spk = rep.spoken.rstrip()
+                if spk and not spk.endswith("."):
+                    spk += "."
+                return replace(rep, spoken=f"{spk} {extra}" if spk else extra)
+            return rep
+
+        target_lower = target.casefold().strip()
+        if target_lower in _NON_WEB_WORDS:
+            if mode == "site":
+                return ActionReply(
+                    ok=False,
+                    spoken=f"«{target}» не похоже на адрес сайта.",
+                    error="not an address",
+                )
+            return None
+
+        # 1. Local installed apps have priority (unless user explicitly said "сайт <target>")
+        index = get_app_index()
+        uninstalled_candidate: AppCandidate | None = None
+        if mode != "site":
+            try:
+                resolved_candidate = index.resolve(target)
+                if resolved_candidate.installed:
+                    return _wrap(
+                        self.run_action(
+                            "RunApp",
+                            {"app": resolved_candidate.app_id},
+                            request_id=request_id,
+                            cancel=cancel,
+                        )
+                    )
+                uninstalled_candidate = resolved_candidate
+            except AppAmbiguous as exc:
+                return ActionReply(ok=False, spoken=exc.user_message, error=exc.technical)
+            except AppNotFound as exc:
+                if mode == "app":
+                    return ActionReply(ok=False, spoken=exc.user_message, error=exc.technical)
+
+        if mode == "app":
+            if uninstalled_candidate is not None:
+                return _wrap(
+                    self.run_action(
+                        "RunApp",
+                        {"app": uninstalled_candidate.app_id},
+                        request_id=request_id,
+                        cancel=cancel,
+                    )
+                )
+            return ActionReply(
+                ok=False,
+                spoken=f"Приложение «{target}» не найдено на этом компьютере.",
+                error="app not found",
+            )
+
+        # 2. Universal web resolution (aliases, suggest navigation, transliteration + DNS)
+        web_url = resolve_web_url(target)
+        if web_url:
+            return _wrap(
+                self.run_action("OpenURL", {"url": web_url}, request_id=request_id, cancel=cancel)
+            )
+
+        # 3. Uninstalled app notification
+        if uninstalled_candidate is not None:
+            return _wrap(
+                self.run_action(
+                    "RunApp",
+                    {"app": uninstalled_candidate.app_id},
+                    request_id=request_id,
+                    cancel=cancel,
+                )
+            )
+
+        # 4. Fallback for explicit open commands: open browser web search
+        # "включи", "вруби", "сыграй" are media/device commands, never browser searches.
+        if (has_open_verb or mode == "site") and not re.search(
+            r"\b(?:вкл[юи]ч|вруб|сыграй|поиграй)\w*", utterance, re.IGNORECASE
+        ):
+            if self._registry.has("SearchWeb"):
+                return _wrap(
+                    self.run_action(
+                        "SearchWeb", {"query": target}, request_id=request_id, cancel=cancel
+                    )
+                )
+            return ActionReply(
+                ok=False,
+                spoken=f"«{target}» не похоже на адрес сайта.",
+                error="not an address",
+            )
+
+        return None
+
+    @timing_span("action_dispatch")
     def run_action(
         self,
         name: str,
@@ -328,17 +903,27 @@ class RegistryGateway:
         *,
         request_id: str = "",
         command_id: int | None = None,
+        cancel: Callable[[], bool] | None = None,
     ) -> ActionReply:
         """Выполнить действие и свести его итог к пригодной для озвучки реплике."""
-        from ayris.core.errors import ActionError, ActionNotConfirmed
+        from ayris.core.errors import ActionError, ActionNotConfirmed, ActionTimeout
 
         try:
-            result = self._registry.execute(
-                name, params, request_id=request_id, command_id=command_id
-            )
+            if cancel is None:
+                result = self._registry.execute(
+                    name, params, request_id=request_id, command_id=command_id
+                )
+            else:
+                result = self._registry.execute(
+                    name, params, request_id=request_id, command_id=command_id, cancel=cancel
+                )
         except ActionNotConfirmed as exc:
             return ActionReply(
                 ok=False, spoken=exc.user_message, error=exc.technical, dangerous=True
+            )
+        except ActionTimeout as exc:
+            return ActionReply(
+                ok=False, spoken=exc.user_message, error=exc.technical, timed_out=True
             )
         except ActionError as exc:
             _log.info("действие %s не выполнено: %s", name, exc.technical)

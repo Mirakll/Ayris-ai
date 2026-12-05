@@ -12,6 +12,7 @@ import asyncio
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
@@ -51,9 +52,10 @@ from ayris.core.errors import (
 from ayris.core.events import ActionFailed, ActionFinished, ActionStarted, Event, EventBus
 from ayris.core.models import ExecutionResult
 from ayris.core.repositories import Repositories
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
@@ -768,10 +770,16 @@ class TestElevation:
 
 class TestTimeout:
     def test_sync_timeout_raises_and_marks_the_thread_as_stuck(
-        self, registry: ActionRegistry, recorder: Recorder
+        self, registry: ActionRegistry, recorder: Recorder, bus: EventBus
     ) -> None:
         wedging = registry.get("Wedging")
         assert isinstance(wedging, Wedging)
+        completed = threading.Event()
+        bus.subscribe(
+            ActionFinished,
+            lambda event: completed.set() if event.action == "Wedging" else None,
+            weak=False,
+        )
         try:
             assert registry.free_workers == 2
             with pytest.raises(ActionTimeout):
@@ -781,12 +789,16 @@ class TestTimeout:
             # must not be counted as available.
             assert registry.stuck_workers == 1
             assert registry.free_workers == 1
-            assert recorder.names == ["ActionStarted", "ActionFailed"]
-            assert recorder.of(ActionFailed)[0].reason == "timeout"
+            assert recorder.names == ["ActionStarted"]
             # The remaining worker still takes work.
             assert registry.execute("Counter").ok
         finally:
             wedging.release.set()
+        assert completed.wait(2)
+        assert not recorder.of(ActionFailed)
+        finished = [event for event in recorder.of(ActionFinished) if event.action == "Wedging"]
+        assert len(finished) == 1
+        assert finished[0].ok
 
     def test_stuck_worker_is_released_when_the_action_finally_returns(
         self, registry: ActionRegistry
@@ -859,6 +871,155 @@ class TestTimeout:
 # --------------------------------------------------------------------------- #
 
 
+class TestActionCancellation:
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_late_worker_cannot_change_desktop(self, bare: ActionRegistry, cancelled: bool) -> None:
+        from ayris.actions.registry import check_action_active
+
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        effects: list[str] = []
+
+        class LateInput(Action):
+            meta = ActionMeta(
+                name="LateInput",
+                category=ActionCategory.INPUT,
+                title_ru="Поздний ввод",
+                timeout_ms=200,
+            )
+
+            def run(self, params: ActionParams) -> ActionResult[None]:
+                entered.set()
+                try:
+                    release.wait(5)
+                    check_action_active()
+                    effects.append("click")
+                    return ActionResult.done()
+                finally:
+                    finished.set()
+
+        bare.add(LateInput)
+        try:
+            with pytest.raises(ActionError if cancelled else ActionTimeout):
+                bare.execute("LateInput", cancel=entered.is_set if cancelled else None)
+            assert entered.is_set()
+            assert bare.stuck_workers == 1
+        finally:
+            release.set()
+        assert finished.wait(2)
+        assert effects == []
+        bare.add(Counter)
+        assert bare.execute("Counter").ok
+
+    def test_completed_future_at_poll_boundary_keeps_its_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        from ayris.actions.registry import _WorkerPool
+
+        expected = ActionResult.done("готово")
+        future: Future[ActionResult[None]] = Future()
+
+        def cancel_at_boundary() -> bool:
+            future.set_result(expected)
+            return True
+
+        pool = _WorkerPool(1)
+        original = pool._pool
+        monkeypatch.setattr(pool, "_pool", SimpleNamespace(submit=lambda *_args: future))
+        try:
+            assert pool.run(lambda: expected, 1.0, cancel=cancel_at_boundary) is expected
+            assert pool.stuck == 0
+        finally:
+            original.shutdown()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancelled", [False, True])
+    async def test_async_cleanup_is_bounded_and_retains_expiry(
+        self, bare: ActionRegistry, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+    ) -> None:
+        from types import SimpleNamespace
+
+        from ayris.actions.registry import check_action_active
+
+        clock = [0.0]
+        stopping = [False]
+        released = asyncio.Event()
+        finished = asyncio.Event()
+        saw_cancel = asyncio.Event()
+        late_errors: list[type[BaseException]] = []
+        effects: list[str] = []
+        monkeypatch.setattr(
+            "ayris.actions.registry.time", SimpleNamespace(monotonic=lambda: clock[0])
+        )
+
+        class Stubborn(Action):
+            meta = ActionMeta(
+                name="Stubborn",
+                category=ActionCategory.INPUT,
+                title_ru="Поздний async",
+                timeout_ms=1000,
+            )
+
+            async def arun(self, params: ActionParams) -> ActionResult[None]:
+                clock[0] = 2.0
+                stopping[0] = cancelled
+                try:
+                    await released.wait()
+                except asyncio.CancelledError:
+                    saw_cancel.set()
+                    await released.wait()
+                try:
+                    check_action_active()
+                    effects.append("type")
+                except ActionError as exc:
+                    late_errors.append(type(exc))
+                finally:
+                    finished.set()
+                return ActionResult.done()
+
+        bare.add(Stubborn)
+        try:
+            with pytest.raises(ActionError if cancelled else ActionTimeout):
+                await asyncio.wait_for(bare.aexecute("Stubborn", cancel=lambda: stopping[0]), 2)
+            assert saw_cancel.is_set()
+            assert not finished.is_set()
+            check_action_active()  # caller context was restored
+        finally:
+            released.set()
+            await asyncio.wait_for(finished.wait(), 2)
+        assert effects == []
+        assert len(late_errors) == 1
+        assert issubclass(late_errors[0], ActionError if cancelled else ActionTimeout)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_caller_cleans_up_action(self, bare: ActionRegistry) -> None:
+        entered = asyncio.Event()
+        finished = asyncio.Event()
+
+        class Pending(Action):
+            meta = ActionMeta(name="Pending", category=ActionCategory.WEB, title_ru="Ожидание")
+
+            async def arun(self, params: ActionParams) -> ActionResult[None]:
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    finished.set()
+                return ActionResult.done()
+
+        bare.add(Pending)
+        task = asyncio.create_task(bare.aexecute("Pending"))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+
 class TestEvents:
     def test_success_publishes_started_then_finished(
         self, registry: ActionRegistry, recorder: Recorder
@@ -924,6 +1085,115 @@ class TestEvents:
 
 
 class TestAudit:
+    def test_failed_action_is_journalled_before_delayed_callback(
+        self, repos: Repositories, bus: EventBus, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        callbacks: list[Callable[[Future[ActionResult[Any]]], object]] = []
+
+        class DeferredCallbackFuture(Future[ActionResult[Any]]):
+            def add_done_callback(self, fn: Callable[[Future[ActionResult[Any]]], object]) -> None:
+                callbacks.append(fn)
+
+        future = DeferredCallbackFuture()
+
+        def submit(work: Callable[..., ActionResult[Any]], *args: Any) -> Any:
+            try:
+                future.set_result(work(*args))
+            except BaseException as exc:
+                future.set_exception(exc)
+            return future
+
+        instance = ActionRegistry(bus=bus, audit=repos.audit, audit_enabled=lambda: True)
+        instance.add(Failing)
+        monkeypatch.setattr(instance._pool._pool, "submit", submit)
+        events: list[ActionFailed] = []
+        bus.subscribe(ActionFailed, events.append, weak=False)
+        lifetime = RequestLifetime(RequestScope("failed-request", 17))
+        try:
+            with bind_lifetime(lifetime), pytest.raises(ActionError, match="boom"):
+                instance.execute("Failing", request_id="failed-tool")
+            assert len(callbacks) == 1
+            entries = repos.audit.recent(10)
+            assert len(entries) == 1
+            assert entries[0].result is ExecutionResult.ERROR
+            assert entries[0].request_id == "failed-tool"
+            assert entries[0].session_id == "failed-request"
+            assert entries[0].request_generation == 17
+            assert len(events) == 1
+            assert events[0].scope == lifetime.scope
+            callbacks[0](future)
+            assert repos.audit.count() == 1
+            assert len(events) == 1
+        finally:
+            instance.shutdown()
+
+    def test_cancelled_wait_keeps_late_side_effect_and_new_request_separate(
+        self, repos: Repositories, bus: EventBus
+    ) -> None:
+        class HeldAction(Wedging):
+            meta = ActionMeta(
+                name="HeldAction",
+                category=ActionCategory.LOGIC,
+                title_ru="Удержанное действие",
+                timeout_ms=10_000,
+            )
+
+        instance = ActionRegistry(
+            bus=bus, audit=repos.audit, audit_enabled=lambda: True, max_workers=2
+        )
+        instance.add(HeldAction)
+        instance.add(Echo)
+        action = instance.get("HeldAction")
+        assert isinstance(action, HeldAction)
+        lifetime = RequestLifetime(RequestScope("request-A", 10))
+        finished = threading.Event()
+        events: list[ActionFinished] = []
+        errors: list[ActionError] = []
+
+        def collect(event: ActionFinished) -> None:
+            if event.action == "HeldAction":
+                events.append(event)
+                finished.set()
+
+        bus.subscribe(ActionFinished, collect, weak=False)
+
+        def execute() -> None:
+            with bind_lifetime(lifetime):
+                try:
+                    instance.execute("HeldAction", request_id="tool-A")
+                except ActionError as exc:
+                    errors.append(exc)
+
+        worker = threading.Thread(target=execute)
+        worker.start()
+        try:
+            assert action.entered.wait(3)
+            lifetime.cancel()
+            worker.join(3)
+            assert not worker.is_alive()
+            assert len(errors) == 1
+            assert repos.audit.count() == 0
+            with bind_lifetime(RequestLifetime(RequestScope("request-B", 11))):
+                assert (
+                    instance.execute("Echo", {"text": "новый"}, request_id="tool-B").value
+                    == "новый"
+                )
+            action.release.set()
+            assert finished.wait(3)
+            entries = {entry.request_id: entry for entry in repos.audit.recent(10)}
+            assert set(entries) == {"tool-A", "tool-B"}
+            assert entries["tool-A"].result is ExecutionResult.OK
+            assert entries["tool-A"].session_id == "request-A"
+            assert entries["tool-A"].request_generation == 10
+            assert entries["tool-B"].session_id == "request-B"
+            assert entries["tool-B"].request_generation == 11
+            assert len(events) == 1
+            assert events[0].scope == lifetime.scope
+        finally:
+            action.release.set()
+            worker.join(3)
+            instance.shutdown()
+
     def test_success_is_journalled(self, repos: Repositories) -> None:
         instance = ActionRegistry(
             audit=repos.audit, audit_enabled=lambda: True, is_elevated=lambda: False
@@ -951,9 +1221,17 @@ class TestAudit:
         assert entry.params["token"] == SECRET_MASK
         assert "sk-live-999" not in str(entry.params)
 
-    def test_failures_are_journalled_with_their_outcome(self, repos: Repositories) -> None:
+    def test_failures_are_journalled_with_their_outcome(
+        self, repos: Repositories, bus: EventBus
+    ) -> None:
+        completed = threading.Event()
+        bus.subscribe(
+            ActionFinished,
+            lambda event: completed.set() if event.action == "Wedging" else None,
+            weak=False,
+        )
         instance = ActionRegistry(
-            audit=repos.audit, audit_enabled=lambda: True, is_elevated=lambda: False
+            bus=bus, audit=repos.audit, audit_enabled=lambda: True, is_elevated=lambda: False
         )
         for action_class in (Failing, Elevated, Wedging):
             instance.add(action_class)
@@ -966,14 +1244,17 @@ class TestAudit:
                 instance.execute("Elevated")
             with pytest.raises(ActionTimeout):
                 instance.execute("Wedging")
+            assert all(entry.command_name != "Wedging" for entry in repos.audit.recent(10))
         finally:
             wedging.release.set()
+            assert completed.wait(2)
             instance.shutdown()
+        assert repos.audit.count() == 3
         outcomes = {entry.command_name: entry.result for entry in repos.audit.recent(10)}
         assert outcomes == {
             "Failing": ExecutionResult.ERROR,
             "Elevated": ExecutionResult.DENIED,
-            "Wedging": ExecutionResult.TIMEOUT,
+            "Wedging": ExecutionResult.OK,
         }
 
     def test_admin_flag_is_recorded(self, repos: Repositories) -> None:

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
@@ -61,12 +62,14 @@ from ayris.audio.tts.sentence_split import is_speakable, split_sentences
 from ayris.core.errors import TtsError
 from ayris.core.events import NotificationRequested, OnlineStatusChanged, TtsFinished
 from ayris.core.models import utc_now
+from ayris.core.pipeline_trace import current_trace
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from datetime import datetime
 
+    from ayris.audio.render_reference import RenderSink
     from ayris.audio.tts.base import TtsEngine, VoiceSpec
     from ayris.audio.tts.cache import PhraseCache
     from ayris.audio.tts.player import TtsPlayer
@@ -253,7 +256,7 @@ class SpokenPhrase:
     """One thing the assistant said, for the history hook and DevTools.
 
     Attributes:
-        text: What was spoken.
+        text: Полный запрошенный текст; услышанную часть описывает spoken_fragments.
         engine: Engine that produced the audio, as in ``piper`` or ``azure``.
         request_id: Correlates with :class:`~ayris.core.events.TtsFinished`.
         reason: A :class:`~ayris.audio.tts.player.PlaybackReason` value - a
@@ -267,6 +270,13 @@ class SpokenPhrase:
     request_id: str = ""
     reason: str = PlaybackReason.COMPLETED
     at: datetime | None = None
+    spoken_fragments: tuple[str, ...] = ()
+    playback_tail_unknown: bool = False
+
+    @property
+    def interrupted(self) -> bool:
+        """Пользователь отменил речь; это не означает откат выполненного действия."""
+        return self.reason == PlaybackReason.CANCELLED
 
 
 class SpeechHandle:
@@ -281,7 +291,16 @@ class SpeechHandle:
     deliver it.
     """
 
-    __slots__ = ("_done", "_engine", "_player", "_preview", "_reason", "_request_id", "_text")
+    __slots__ = (
+        "_done",
+        "_engine",
+        "_lock",
+        "_player",
+        "_preview",
+        "_reason",
+        "_request_id",
+        "_text",
+    )
 
     def __init__(
         self,
@@ -298,6 +317,7 @@ class SpeechHandle:
         self._engine = ""
         self._reason = ""
         self._done = threading.Event()
+        self._lock = threading.Lock()
 
     @property
     def request_id(self) -> str:
@@ -373,11 +393,12 @@ class SpeechHandle:
 
     def _resolve(self, reason: str) -> bool:
         """Mark the phrase finished. Idempotent; returns whether this call did it."""
-        if self._done.is_set():
-            return False
-        self._reason = reason
-        self._done.set()
-        return True
+        with self._lock:
+            if self._done.is_set():
+                return False
+            self._reason = reason
+            self._done.set()
+            return True
 
 
 class _Slot:
@@ -544,6 +565,18 @@ class TtsRouter:
             # No bus means no bridge, so nothing else owns the player's
             # callbacks and the router can read completions straight off it.
             player.set_observers(on_finished=self._on_player_finished)
+
+    def set_output_observer(self, observer: Callable[[bool], None] | None) -> None:
+        """Install the capture gate for speech, previews and macro sounds."""
+        self._player.set_output_observer(observer)
+
+    def set_render_sink(self, sink: RenderSink | None) -> None:
+        """Передать эталон фактического вывода AEC независимо от input gate."""
+        self._player.set_render_sink(sink)
+
+    def set_render_epoch_observer(self, observer: Callable[[int], None] | None) -> None:
+        """Подтвердить начало каждой эпохи до фактического вывода."""
+        self._player.set_render_epoch_observer(observer)
 
     # ------------------------------------------------------------- properties
 
@@ -773,7 +806,7 @@ class TtsRouter:
     def synthesize(self, text: str, *, params: VoiceParams | None = None) -> AudioChunk:
         """Synthesize without playback, for cached sounds that share this router."""
         wanted = params or self._params
-        request = SpeechRequest(text=text, request_id=uuid4().hex)
+        request = SpeechRequest(text=text, request_id=uuid4().hex, trace=current_trace())
         handle = SpeechHandle(request.request_id, text)
         chunks = list(self._speech(request, handle, wanted))
         if not chunks:
@@ -811,6 +844,7 @@ class TtsRouter:
             request_id=request_id,
             engine="",
             priority=priority,
+            trace=current_trace(),
         )
         cache = self._cache
         cache_voice = None if preview else self._cache_voice(text, params)
@@ -928,9 +962,9 @@ class TtsRouter:
     ) -> Iterator[AudioChunk]:
         """Yield the whole answer, sentence by sentence.
 
-        Consumed by the player's writer thread, one chunk at a time. Everything
-        below this line therefore runs *while the previous chunk is sounding*,
-        which is what makes a fallback cheap enough to do mid-answer.
+        Consumed by the player's synthesis thread, one chunk ahead of its writer.
+        The next sentence is prepared while the previous one is sounding,
+        keeping model inference outside the device's blocking write loop.
 
         When ``sentence_pause`` is set, a chunk of silence is slipped in ahead of
         each sentence after the first audible one. It is emitted lazily - on the
@@ -938,6 +972,7 @@ class TtsRouter:
         sentence never earns a gap and the answer never ends on trailing silence.
         """
         pause = params.sentence_pause
+        request.fragment_boundaries = True
         audible_before = False
         for sentence in split_sentences(request.text):
             first_of_sentence = True
@@ -960,10 +995,11 @@ class TtsRouter:
 
         Wraps the ordinary synthesis stream and keeps the non-empty chunks it
         yields. When the generator is exhausted cleanly - the whole phrase was
-        spoken - the joined audio is written to the cache so the next identical
+        synthesized - the joined audio is written to the cache so the next identical
         «Готово» is a file read. A cancel closes the generator (``GeneratorExit``)
         and a synthesis failure raises through it, and neither reaches the store,
-        so only a phrase actually heard in full is cached. It is also only stored
+        so only complete synthesis is cached; this does not confirm playback.
+        It is also only stored
         when the engine that spoke matches ``voice``: a mid-phrase fallback to the
         cloud must not be filed under the local voice's key, where it would be
         served back the next time the network is up.
@@ -973,7 +1009,7 @@ class TtsRouter:
             if not chunk.empty:
                 collected.append(chunk)
             yield chunk
-        if not collected or request.engine != voice.engine:
+        if not collected or request.engine != voice.engine or request.synthesis_incomplete:
             return
         cache = self._cache
         if cache is None:
@@ -1003,13 +1039,14 @@ class TtsRouter:
         started = False
         try:
             for chunk in self._chunks(primary, request, handle, sentence, params):
-                started = True
+                started = started or not chunk.empty
                 yield chunk
         except TtsError as exc:
             if secondary is None:
                 raise
             self._fall_back(exc, primary, secondary)
             if started:
+                request.synthesis_incomplete = True
                 # Audio from this sentence is already on the device. Saying it
                 # again in another voice is worse than losing its tail, so the
                 # switch takes effect from the next sentence.
@@ -1034,12 +1071,50 @@ class TtsRouter:
         Raises:
             TtsError: The engine could not be loaded, or synthesis failed.
         """
-        with self._lock:
-            engine = slot.get()
-        self._note_engine(request, handle, engine)
-        yield from engine.synthesize_stream(sentence, params.voice, params.speed, params.pitch)
-        if slot.cloud:
-            self._note_success()
+        trace = request.trace
+        with (
+            trace.span("tts_attempt", link_id=request.request_id)
+            if trace is not None
+            else nullcontext()
+        ):
+            with (
+                self._lock,
+                (
+                    trace.span("tts_model_load", link_id=request.request_id)
+                    if trace is not None
+                    else nullcontext()
+                ),
+            ):
+                engine = slot.get()
+            self._note_engine(request, handle, engine)
+            chunks = iter(
+                engine.synthesize_stream(sentence, params.voice, params.speed, params.pitch)
+            )
+            produced_audio = False
+            produced_signal = False
+            try:
+                while True:
+                    with (
+                        trace.span("tts_synthesis", link_id=request.request_id)
+                        if trace is not None
+                        else nullcontext()
+                    ):
+                        chunk = next(chunks, None)
+                    if chunk is None:
+                        break
+                    produced_audio = produced_audio or not chunk.empty
+                    produced_signal = produced_signal or any(chunk.pcm)
+                    yield chunk
+            finally:
+                close = getattr(chunks, "close", None)
+                if close is not None:
+                    close()
+            if slot.cloud:
+                self._note_success()
+            if produced_audio and produced_signal:
+                request.synthesized_fragments.append(sentence)
+            else:
+                request.synthesis_incomplete = True
 
     def _note_engine(self, request: SpeechRequest, handle: SpeechHandle, engine: TtsEngine) -> None:
         """Put the engine that is actually speaking on the request and the handle.
@@ -1102,13 +1177,30 @@ class TtsRouter:
 
     def _on_tts_finished(self, event: TtsFinished) -> None:
         """Bus path: the bridge says a phrase stopped."""
-        self._finish(event.request_id, event.reason)
+        self._finish(
+            event.request_id,
+            event.reason,
+            spoken_fragments=event.spoken_fragments,
+            playback_tail_unknown=event.playback_tail_unknown,
+        )
 
     def _on_player_finished(self, request: SpeechRequest, reason: str) -> None:
         """Observer path, used when there is no bus to carry the event."""
-        self._finish(request.request_id, reason)
+        self._finish(
+            request.request_id,
+            reason,
+            spoken_fragments=request.spoken_fragments,
+            playback_tail_unknown=request.playback_tail_unknown,
+        )
 
-    def _finish(self, request_id: str, reason: str) -> None:
+    def _finish(
+        self,
+        request_id: str,
+        reason: str,
+        *,
+        spoken_fragments: tuple[str, ...] = (),
+        playback_tail_unknown: bool = False,
+    ) -> None:
         """Resolve the handle and record the phrase. Idempotent.
 
         Called for every phrase the player finishes, including ones this router
@@ -1129,6 +1221,8 @@ class TtsRouter:
             request_id=request_id,
             reason=reason,
             at=utc_now(),
+            spoken_fragments=spoken_fragments,
+            playback_tail_unknown=playback_tail_unknown,
         )
         with self._lock:
             self._history.append(phrase)

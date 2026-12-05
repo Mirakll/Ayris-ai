@@ -205,6 +205,7 @@ def test_live_change_reaches_running_worker(
             time.sleep(0.05)
 
         pid = next(s.pid for s in manager.status() if s.name == "tts_echo")
+        assert manager.call_sync("tts_echo", "profile_root") == str(app.paths.root)
         before = manager.call_sync("tts_echo", "inherited", timeout=20.0)
         assert before["params"].get("speed") != 1.2  # есть куда меняться
 

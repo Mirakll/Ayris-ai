@@ -133,6 +133,7 @@ __all__ = [
     "display_device",
     "dpi_for_monitor",
     "enable_privilege",
+    "ensure_input_desktop",
     "enum_display_monitors",
     "enum_windows",
     "exit_windows",
@@ -748,12 +749,43 @@ def _handle(hwnd: int) -> Any:
 # --------------------------------------------------------------------------- #
 
 
+def ensure_input_desktop() -> None:
+    """Ensure the calling thread is attached to the active interactive user desktop.
+
+    When running inside background worker threads, services, or subshells where the
+    thread was assigned a non-interactive desktop, switching to the active input desktop
+    allows window enumeration, screen capture, and UI automation to see the user's screen.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = _win_function("user32", "OpenInputDesktop")
+        set_thread_desktop = _win_function("user32", "SetThreadDesktop")
+        close_desktop = _win_function("user32", "CloseDesktop")
+        if user32 is None or set_thread_desktop is None:
+            return
+        user32.restype = ctypes.c_void_p
+        user32.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+        set_thread_desktop.restype = ctypes.c_bool
+        set_thread_desktop.argtypes = [ctypes.c_void_p]
+        h_desk = user32(0, False, 0x01FF)
+        if h_desk:
+            set_thread_desktop(h_desk)
+            if close_desktop is not None:
+                close_desktop.restype = ctypes.c_bool
+                close_desktop.argtypes = [ctypes.c_void_p]
+                close_desktop(h_desk)
+    except Exception:
+        pass
+
+
 def enum_windows() -> list[int]:
     """Every top-level window, in z-order: the front-most one first.
 
     The order matters — it is what lets «переключись на браузер» pick the window
     the user saw last when several match.
     """
+    ensure_input_desktop()
     enum_proc = _require("user32", "EnumWindows")
     handles: list[int] = []
     callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -765,8 +797,47 @@ def enum_windows() -> list[int]:
 
     enum_proc.restype = ctypes.c_bool
     enum_proc.argtypes = [callback_type, ctypes.c_void_p]
-    if not enum_proc(callback_type(_collect), None) and not handles:
-        raise _last_error("EnumWindows")
+    succeeded = enum_proc(callback_type(_collect), None)
+    if handles:
+        return handles
+
+    # Save the original error before the fallback can overwrite GetLastError.
+    error = None if succeeded else _last_error("EnumWindows")
+    # Fallback to the default/input desktop also covers background shells.
+    enum_desktop = _win_function("user32", "EnumDesktopWindows")
+    open_desktop = _win_function("user32", "OpenDesktopW")
+    open_input = _win_function("user32", "OpenInputDesktop")
+    close_desktop = _win_function("user32", "CloseDesktop")
+    if enum_desktop is not None and close_desktop is not None:
+        close_desktop.restype = ctypes.c_bool
+        close_desktop.argtypes = [ctypes.c_void_p]
+        hdesk = None
+        if open_input is not None:
+            open_input.restype = ctypes.c_void_p
+            open_input.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+            hdesk = open_input(0, False, 0x01FF)
+        if not hdesk and open_desktop is not None:
+            open_desktop.restype = ctypes.c_void_p
+            open_desktop.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_ulong,
+                ctypes.c_bool,
+                ctypes.c_ulong,
+            ]
+            hdesk = open_desktop("default", 0, False, 0x01FF)
+        if hdesk:
+            try:
+                enum_desktop.restype = ctypes.c_bool
+                enum_desktop.argtypes = [ctypes.c_void_p, callback_type, ctypes.c_void_p]
+                if not enum_desktop(hdesk, callback_type(_collect), None) and not handles:
+                    error = _last_error("EnumDesktopWindows")
+                else:
+                    error = None
+            finally:
+                close_desktop(hdesk)
+
+    if error is not None:
+        raise error
     return handles
 
 

@@ -11,7 +11,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from ayris.nlu.llm.agent import AgentStep, run_agent
+from ayris.nlu.llm.agent import (
+    AgentOutcome,
+    AgentStep,
+    command_answer,
+    run_agent,
+    unresolved_failures,
+    unverified_action_claim,
+)
 from ayris.nlu.llm.base import LlmMessage, LlmResponse, LlmRole, LlmToolCall
 from ayris.nlu.llm.tools import ActionReply
 
@@ -77,8 +84,9 @@ class TestLoop:
         recorder = _Recorder(ActionReply(ok=True, spoken="Прочитала.", content="СЕКРЕТ-ТЕКСТ"))
         outcome = run_agent(_seed(), (), complete=model, execute=recorder, max_steps=5)
         assert outcome.steps[0].result == "Прочитала. СЕКРЕТ-ТЕКСТ"
+        assert outcome.steps[0].summary == "Прочитала."
         # второй вызов модели увидел более длинный диалог — результат доехал
-        assert model.seen == [1, 2]
+        assert model.seen == [1, 3]
 
     def test_stops_at_max_steps(self) -> None:
         model = _Scripted(*[_tool("ListDir", path="C:/x") for _ in range(10)])
@@ -125,3 +133,198 @@ class TestStepHooks:
         assert starts == [(1, "ListDir", {"path": "C:/x"})]
         assert [index for index, _ in steps] == [1]
         assert steps[0][1].tool == "ListDir"
+
+
+class TestCommandRecovery:
+    def test_failed_focus_skips_the_rest_of_the_batch(self) -> None:
+        model = _Scripted(
+            LlmResponse(
+                tool_calls=(
+                    LlmToolCall(name="FocusWindow", arguments={"title": "Steam"}),
+                    LlmToolCall(name="TypeText", arguments={"text": "Portal"}),
+                    LlmToolCall(name="KeyPress", arguments={"keys": "enter"}),
+                )
+            ),
+            LlmResponse(text="Окно недоступно."),
+        )
+        recorder = _Recorder(ActionReply(ok=False, spoken="Окно не получило фокус."))
+        outcome = run_agent(_seed(), (), complete=model, execute=recorder, max_steps=5)
+        assert [name for name, _ in recorder.calls] == ["FocusWindow"]
+        assert outcome.stop_reason == "answered"
+        assert len(unresolved_failures(outcome)) == 1
+
+    @pytest.mark.parametrize("recovered_hwnd", [101, 202])
+    def test_focus_recovery_tracks_the_window_not_the_search_arguments(
+        self, recovered_hwnd: int
+    ) -> None:
+        model = _Scripted(
+            _tool("FocusWindow", title="Steam"),
+            _tool("FocusWindow", process="steam.exe"),
+            _tool("TypeText", text="Portal"),
+            LlmResponse(text="Готово."),
+        )
+        replies = [
+            ActionReply(ok=False, spoken="Не получила фокус.", data={"window": {"hwnd": 101}}),
+            ActionReply(ok=True, spoken="Выбрала окно.", data={"window": {"hwnd": recovered_hwnd}}),
+            ActionReply(ok=True, spoken="Ввела текст."),
+        ]
+        called: list[str] = []
+
+        def execute(name: str, arguments: Mapping[str, object]) -> ActionReply:
+            called.append(name)
+            return replies.pop(0)
+
+        outcome = run_agent(_seed(), (), complete=model, execute=execute, max_steps=5)
+        assert ("TypeText" in called) is (recovered_hwnd == 101)
+        assert bool(unresolved_failures(outcome)) is (recovered_hwnd != 101)
+
+    def test_another_window_cannot_hide_failed_focus_with_the_same_title(self) -> None:
+        failed = AgentStep("FocusWindow", {"title": "Steam"}, False, "ошибка", window_hwnd=101)
+        recovered = AgentStep("FocusWindow", {"title": "Steam"}, True, "готово", window_hwnd=202)
+        outcome = AgentOutcome("Готово.", (failed, recovered), "answered")
+        assert unresolved_failures(outcome) == (failed,)
+
+    @pytest.mark.parametrize("tool", ["YMNext", "KeyPress"])
+    def test_successful_repeated_steps_can_be_intentional(self, tool: str) -> None:
+        model = _Scripted(*[_tool(tool) for _ in range(4)], LlmResponse(text="Готово."))
+        recorder = _Recorder()
+        outcome = run_agent(_seed(), (), complete=model, execute=recorder, max_steps=5)
+        assert outcome.stop_reason == "answered"
+        assert len(recorder.calls) == 4
+
+    @pytest.mark.parametrize("tool", ["UiClick", "RunApp", "OpenURL", "OpenTextFile"])
+    def test_repeating_the_same_launch_or_click_stops_before_the_limit(self, tool: str) -> None:
+        model = _Scripted(*[_tool(tool) for _ in range(5)])
+        recorder = _Recorder()
+        outcome = run_agent(_seed(), (), complete=model, execute=recorder, max_steps=5)
+        assert outcome.stop_reason == "stalled"
+        assert len(recorder.calls) == 2
+        assert len(model.seen) == 3
+
+    @pytest.mark.parametrize("cancel_after", ["model", "action"])
+    def test_late_cancellation_stops_before_the_next_effect(self, cancel_after: str) -> None:
+        cancelled = False
+        called: list[str] = []
+
+        def complete(history: Sequence[LlmMessage], tools: Sequence[object]) -> LlmResponse:
+            nonlocal cancelled
+            cancelled = cancel_after == "model"
+            return LlmResponse(
+                tool_calls=(
+                    LlmToolCall(name="RunApp", arguments={}),
+                    LlmToolCall(name="TypeText", arguments={"text": "текст"}),
+                )
+            )
+
+        def execute(name: str, arguments: Mapping[str, object]) -> ActionReply:
+            nonlocal cancelled
+            called.append(name)
+            cancelled = True
+            return ActionReply(ok=True, spoken="Готово.")
+
+        outcome = run_agent(
+            _seed(),
+            (),
+            complete=complete,
+            execute=execute,
+            max_steps=5,
+            cancel=lambda: cancelled,
+        )
+        assert outcome.stop_reason == "cancelled"
+        assert called == ([] if cancel_after == "model" else ["RunApp"])
+
+    def test_timeout_stops_tools_and_model_immediately(self) -> None:
+        model = _Scripted(
+            LlmResponse(
+                tool_calls=(
+                    LlmToolCall(name="RunApp", arguments={"name": "Steam"}),
+                    LlmToolCall(name="TypeText", arguments={"text": "Portal"}),
+                )
+            )
+        )
+        recorder = _Recorder(
+            ActionReply(ok=False, spoken="Приложение не ответило.", timed_out=True)
+        )
+        outcome = run_agent(_seed(), (), complete=model, execute=recorder, max_steps=5)
+        assert outcome.stop_reason == "timeout"
+        assert outcome.answer == "Приложение не ответило."
+        assert [name for name, _ in recorder.calls] == ["RunApp"]
+        assert len(model.seen) == 1
+
+
+class TestCommandAnswer:
+    @pytest.mark.parametrize(
+        "utterance,answer",
+        [
+            ("открой настройки", "Открываю настройки Bluetooth."),
+            ("можешь открыть настройки", "Хорошо, открываю настройки."),
+            ("сохрани файл как отчет.txt", "Сохранила файл."),
+            ("е", "Открываю настройки Bluetooth."),
+            ("открой настройки и объясни дальше", "Готово."),
+        ],
+    )
+    @pytest.mark.parametrize("observed", [False, True])
+    def test_success_needs_an_action(self, utterance: str, answer: str, observed: bool) -> None:
+        steps = (
+            (AgentStep("UiInspect", {}, True, "window details", "Прочитала экран."),)
+            if observed
+            else ()
+        )
+        outcome = AgentOutcome(answer, steps, "answered")
+        assert unverified_action_claim(utterance, outcome)
+        assert command_answer(utterance, outcome) == "Не удалось выполнить действие."
+
+    @pytest.mark.parametrize("lookup", ["UiInspect", "OcrScreen", "ListDir", "FindFiles"])
+    def test_search_then_action_uses_only_its_short_confirmation(self, lookup: str) -> None:
+        steps = (
+            AgentStep(lookup, {}, True, "technical listing", "Найден файл."),
+            AgentStep("MoveFile", {}, True, "C:/%D0%BF/...", "Файл перемещён."),
+        )
+        outcome = AgentOutcome("Готово. Длинное объяснение на три абзаца.", steps, "answered")
+        assert command_answer("можешь переместить мой файл", outcome) == "Файл перемещён."
+        assert not unverified_action_claim("перемести файл", outcome)
+
+    def test_a_refused_action_cannot_be_reported_as_success(self) -> None:
+        outcome = AgentOutcome(
+            "Удалила файл.",
+            (AgentStep("DeleteFile", {}, False, "permission error", "Нет доступа к этой папке."),),
+            "answered",
+        )
+        assert command_answer("удали файл", outcome) == "Нет доступа к этой папке."
+        assert unverified_action_claim("удали файл", outcome)
+
+    @pytest.mark.parametrize(
+        "utterance,answer",
+        [
+            ("расскажи историю", "Готово. Однажды..."),
+            ("переведи I opened the window", "Открыла окно."),
+            ("создай рассказ о космосе", "Создала рассказ: ..."),
+            ("как открыть настройки", "Нажмите Win+I."),
+            ("скажи какой сегодня день", "Сегодня вторник."),
+        ],
+    )
+    def test_content_and_instructions_are_preserved(self, utterance: str, answer: str) -> None:
+        outcome = AgentOutcome(answer, (), "answered")
+        assert command_answer(utterance, outcome) == answer
+
+    def test_clarification_after_the_first_action_is_kept(self) -> None:
+        outcome = AgentOutcome(
+            "Открыла. Как назвать файл?",
+            (AgentStep("RunApp", {}, True, "process 123", "Блокнот открыт."),),
+            "answered",
+        )
+        assert command_answer("открой блокнот и сохрани файл", outcome) == (
+            "Блокнот открыт. Как назвать файл?"
+        )
+
+    def test_requested_explanation_and_read_file_content_are_not_truncated(self) -> None:
+        for utterance, tool in [
+            ("открой браузер и расскажи о его возможностях", "RunApp"),
+            ("прочитай мой файл", "ReadTextFile"),
+        ]:
+            outcome = AgentOutcome(
+                "Полезный ответ на несколько предложений.",
+                (AgentStep(tool, {}, True, "content", "Краткое подтверждение."),),
+                "answered",
+            )
+            assert command_answer(utterance, outcome) == outcome.answer

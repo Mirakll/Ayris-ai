@@ -6,7 +6,7 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QCoreApplication, Qt, QThread, QUrl, Signal
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QVBoxLayout, QWidget
@@ -30,6 +30,8 @@ class _LoggingPage(QWebEnginePage):
 class ObsidianView(QWidget):
     """Hosts the Obsidian 2c HTML interface inside a QWebEngineView."""
 
+    _eval_js_signal = Signal(str)
+
     def __init__(
         self,
         window: MainWindow,
@@ -40,6 +42,7 @@ class ObsidianView(QWidget):
         self._window = window
         self._server = server
         self._ready = False
+        self._eval_js_signal.connect(self._do_run_js)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -102,8 +105,20 @@ class ObsidianView(QWidget):
         self.set_profile(profile)
 
     def run_js(self, code: str) -> None:
+        if not self._ready:
+            return
+        app = QCoreApplication.instance()
+        if app is not None and QThread.currentThread() == app.thread():
+            self._do_run_js(code)
+        else:
+            self._eval_js_signal.emit(code)
+
+    def _do_run_js(self, code: str) -> None:
         if self._ready:
-            self._page.runJavaScript(code)
+            try:
+                self._page.runJavaScript(code)
+            except Exception:
+                _log.debug("Не удалось выполнить JS в ObsidianView", exc_info=True)
 
     _run_js = run_js
 

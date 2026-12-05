@@ -55,11 +55,13 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, TypeVar
 
 from ayris.core.models import JsonObject
+from ayris.core.pipeline_trace import PipelineTrace
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime, current_scope
 from ayris.workers.protocol import (
     PROTOCOL_VERSION,
     Channel,
@@ -256,6 +258,7 @@ class WorkerBootstrap:
             imported. Used by the test suite for its fixture worker.
         protocol_version: Checked against the worker's own; a mismatch means a
             stale process survived an update.
+        profile_root: The profile resolved by the parent application.
     """
 
     name: str
@@ -273,6 +276,7 @@ class WorkerBootstrap:
     log_retention_days: int = 7
     python_path: tuple[str, ...] = ()
     protocol_version: int = PROTOCOL_VERSION
+    profile_root: Path | None = None
 
 
 # ----------------------------------------------------------------------
@@ -367,13 +371,15 @@ class WorkerContext:
         if self.stopping:
             raise WorkerCancelledError("worker is shutting down")
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
+    def emit(
+        self, kind: str, payload: JsonObject | None = None, *, scope: RequestScope | None = None
+    ) -> None:
         """Send an unsolicited event to the supervisor.
 
         Cheap, but not free — it crosses a pipe and ends up on the event bus. The
         audio worker throttles its level events rather than sending one per frame.
         """
-        self._runtime.emit(kind, payload)
+        self._runtime.emit(kind, payload, scope=scope)
 
     def logger(self, suffix: str = "") -> logging.Logger:
         """A logger whose records reach the main process's log file."""
@@ -437,9 +443,11 @@ class Worker:
         """Seconds since the worker object was created."""
         return time.monotonic() - self._started_at
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
+    def emit(
+        self, kind: str, payload: JsonObject | None = None, *, scope: RequestScope | None = None
+    ) -> None:
         """Shorthand for :meth:`WorkerContext.emit`."""
-        self.context.emit(kind, payload)
+        self.context.emit(kind, payload, scope=scope)
 
     # -- built-in methods -----------------------------------------------
 
@@ -597,8 +605,16 @@ class _WorkerRuntime:
         with self._lock:
             return self._current_id is not None and self._current_id in self._cancelled
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
-        self._send(WorkerEvent(kind=kind, payload=dict(payload) if payload else {}))
+    def emit(
+        self, kind: str, payload: JsonObject | None = None, *, scope: RequestScope | None = None
+    ) -> None:
+        self._send(
+            WorkerEvent(
+                kind=kind,
+                payload=dict(payload) if payload else {},
+                scope=current_scope() if scope is None else scope,
+            )
+        )
 
     # -- plumbing -------------------------------------------------------
 
@@ -665,7 +681,8 @@ class _WorkerRuntime:
                     self._cancelled |= self._inflight
             else:
                 with self._lock:
-                    self._cancelled.add(control.request_id)
+                    if control.request_id in self._inflight:
+                        self._cancelled.add(control.request_id)
 
     def _beat(self) -> Heartbeat:
         with self._lock:
@@ -710,12 +727,19 @@ class _WorkerRuntime:
             self._current_id = request.id
             abandoned = request.id in self._cancelled
         started = time.perf_counter()
+        trace = PipelineTrace(
+            session_id=request.scope.session_id or request.trace_id,
+            request_generation=request.scope.generation,
+            timing_enabled=bool(request.trace_id),
+        )
+        trace.mark("worker_started")
         try:
             if abandoned:
                 # Cancelled while it sat in the queue; never start it at all.
                 raise WorkerCancelledError("call cancelled before it started")
             handler = self._resolve(request.method, worker)
-            payload = handler(request.params)
+            with trace.bound(), bind_lifetime(RequestLifetime(request.scope)):
+                payload = handler(request.params)
         except Exception as exc:
             duration = (time.perf_counter() - started) * 1000.0
             if not isinstance(exc, WorkerCancelledError):
@@ -731,12 +755,23 @@ class _WorkerRuntime:
             response = Response(id=request.id, ok=True, payload=payload, duration_ms=duration)
         finally:
             with self._lock:
+                stop_requested = request.id in self._cancelled
                 self._current_id = None
                 self._cancelled.discard(request.id)
                 self._inflight.discard(request.id)
                 self._handled += 1
 
-        self._reply(request, response)
+        trace.mark("worker_finished", ok=response.ok)
+        self._reply(
+            request,
+            replace(
+                response,
+                trace_id=request.trace_id,
+                timing_marks=tuple(trace.marks),
+                scope=request.scope,
+                stop_requested=stop_requested,
+            ),
+        )
 
     def _reply(self, request: Request, response: Response) -> None:
         """Send a response, degrading to an error response if it will not pickle."""
@@ -755,6 +790,10 @@ class _WorkerRuntime:
                         "который не удалось передать.",
                     ),
                     duration_ms=response.duration_ms,
+                    trace_id=response.trace_id,
+                    timing_marks=response.timing_marks,
+                    scope=response.scope,
+                    stop_requested=response.stop_requested,
                 )
             )
 
@@ -837,6 +876,10 @@ class _WorkerRuntime:
                 sys.path.insert(0, entry)
         context = WorkerContext(self, self._bootstrap.name, self._bootstrap.kind)
         try:
+            if self._bootstrap.profile_root is not None:
+                from ayris.core.paths import init_paths
+
+                init_paths(profile=self._bootstrap.profile_root, create=False)
             worker_class = resolve_worker_class(self._bootstrap.entrypoint)
             worker = worker_class(context)
             worker.on_start()

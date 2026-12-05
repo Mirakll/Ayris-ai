@@ -70,6 +70,8 @@ class CliOptions:
     portable: bool
     no_console_log: bool
     log_level_from_cli: bool
+    aec_self_test: bool = False
+    aec_self_test_report: Path | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,6 +85,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--version",
         action="version",
         version=f"{__app_name__} {__version__}",
+    )
+    parser.add_argument(
+        "--aec-self-test",
+        action="store_true",
+        help="тихая проверка AEC DLL без GUI, профиля и аудиоустройств",
+    )
+    parser.add_argument(
+        "--aec-self-test-report",
+        type=Path,
+        metavar="JSON",
+        help="сохранить результат --aec-self-test (также для windowed exe)",
     )
     parser.add_argument(
         "--minimized",
@@ -128,6 +141,8 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
     portable = bool(namespace.portable)
     if profile is not None and portable:
         parser.error("--profile и --portable нельзя использовать одновременно")
+    if namespace.aec_self_test_report is not None and not namespace.aec_self_test:
+        parser.error("--aec-self-test-report требует --aec-self-test")
 
     # Whether the user actually passed --log-level. When they did not, the
     # setting from config wins once it is loaded; when they did, the command
@@ -142,6 +157,8 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
         portable=portable,
         no_console_log=bool(namespace.no_console_log),
         log_level_from_cli=log_level_from_cli,
+        aec_self_test=bool(namespace.aec_self_test),
+        aec_self_test_report=namespace.aec_self_test_report,
     )
 
 
@@ -480,18 +497,22 @@ def _run_application(options: CliOptions) -> int:
                 show_window_filter = ShowWindowNativeEventFilter(window, message_id)
                 app.installNativeEventFilter(show_window_filter)
 
-        def close_window() -> None:
-            window.exit()
-
+        # Teardown of Qt objects must run on the owning thread after app.exec().
         ayris.add_component(
             Component(
                 name="main_window",
                 stage=LifecycleStage.GUI,
-                stop=close_window,
+                stop=window.exit,
+                stop_timeout=0.0,
             )
         )
         ayris.add_component(
-            Component(name="system_tray", stage=LifecycleStage.GUI, stop=tray.close)
+            Component(
+                name="system_tray",
+                stage=LifecycleStage.GUI,
+                stop=tray.close,
+                stop_timeout=0.0,
+            )
         )
 
         def stop_scheduler() -> None:
@@ -552,6 +573,20 @@ def _run_application(options: CliOptions) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Process entry point. Returns the process exit code."""
     options = parse_args(argv)
+
+    if options.aec_self_test:
+        from ayris.audio.aec_self_test import run_self_test, write_report
+
+        try:
+            report = run_self_test()
+            content = write_report(report, options.aec_self_test_report)
+            if sys.stdout is not None:
+                sys.stdout.write(content)
+            return EXIT_OK if report["ok"] else EXIT_FAILURE
+        except OSError as exc:
+            if sys.stderr is not None:
+                sys.stderr.write(f"AEC self-test: {exc}\n")
+            return EXIT_FAILURE
 
     try:
         paths = _bootstrap(options)

@@ -225,6 +225,222 @@ def test_offline_piper_sliders_reach_config(app: QApplication, manager: ConfigMa
     tab.close()
 
 
+@pytest.mark.parametrize("profile", ["command", "normal", "dictation", "custom"])
+def test_endpoint_profile_selection_and_restore(
+    app: QApplication, manager: ConfigManager, profile: str
+) -> None:
+    manager.apply(
+        {"voice.audio_input.silence_ms": 1120, "voice.audio_input.max_utterance_sec": 47.0}
+    )
+    theme = ThemeManager(app)
+    tab = _make_tab(manager, theme)
+    audio = tab._sections[3]
+    audio._endpoint_combo.setCurrentIndex(audio._endpoint_combo.findData(profile))
+    tab.flush_pending()
+    assert manager.settings.voice.audio_input.endpoint_profile == profile
+    assert audio._endpoint_silence_card.isHidden() == (profile != "custom")
+    rules = manager.settings.voice.audio_input.endpoint_rules
+    assert f"Пауза {rules.silence_ms} мс" in audio._endpoint_summary.text()
+    assert f"до {rules.max_utterance_ms / 1000:g} с" in audio._endpoint_summary.text()
+    tab.dispose()
+    tab.close()
+
+    restored = _make_tab(manager, theme)
+    audio = restored._sections[3]
+    assert audio._endpoint_combo.currentData() == profile
+    assert audio._endpoint_silence.value() == 1120
+    assert audio._endpoint_max.value() == 47
+    assert audio._endpoint_max_card.isHidden() == (profile != "custom")
+    restored.dispose()
+    restored.close()
+
+
+def test_endpoint_custom_controls_and_external_change(
+    app: QApplication, manager: ConfigManager
+) -> None:
+    tab = _make_tab(manager, ThemeManager(app))
+    audio = tab._sections[3]
+    audio._endpoint_combo.setCurrentIndex(audio._endpoint_combo.findData("custom"))
+    audio._endpoint_silence.setValue(1280)
+    audio._endpoint_max.setValue(60)
+    tab.flush_pending()
+    cfg = manager.settings.voice.audio_input
+    assert cfg.endpoint_rules.silence_ms == 1280
+    assert cfg.endpoint_rules.max_utterance_ms == 60_000
+    assert "1280 мс" in audio._endpoint_summary.text()
+
+    manager.apply({"voice.audio_input.endpoint_profile": "dictation"})
+    app.processEvents()
+    assert audio._endpoint_combo.currentData() == "dictation"
+    assert audio._endpoint_silence_card.isHidden()
+    assert "1800 мс" in audio._endpoint_summary.text()
+    assert manager.settings.voice.audio_input.silence_ms == 1280
+    tab.dispose()
+    tab.close()
+
+
+def test_endpoint_status_never_confirms_unsaved_or_stale_choice(
+    app: QApplication, manager: ConfigManager
+) -> None:
+    from ayris.audio.endpoint_runtime import endpoint_values
+
+    tab = _make_tab(manager, ThemeManager(app))
+    audio = tab._sections[3]
+    previous = endpoint_values(manager.settings.voice.audio_input)
+    audio._on_endpoint_status({"saved": previous, "message": "Применяется", "can_retry": False})
+    audio._endpoint_combo.setCurrentIndex(audio._endpoint_combo.findData("dictation"))
+    assert audio._endpoint_status.text() == "Сохранение…"
+    audio._on_endpoint_status({"saved": previous, "message": "Применяется", "can_retry": False})
+    assert audio._endpoint_status.text() == "Сохранение…"
+    tab.flush_pending()
+    audio._on_endpoint_status({"saved": previous, "message": "Старый ответ", "can_retry": False})
+    assert audio._endpoint_status.text() != "Старый ответ"
+    audio._on_endpoint_status(
+        {
+            "saved": endpoint_values(manager.settings.voice.audio_input),
+            "message": "Применится после текущей реплики",
+            "can_retry": False,
+        }
+    )
+    assert "после текущей реплики" in audio._endpoint_status.text()
+    tab.dispose()
+    assert not audio._endpoint_timer.isActive()
+    tab.close()
+
+
+def test_endpoint_write_failure_is_visible_after_runtime_poll(
+    app: QApplication, manager: ConfigManager, monkeypatch
+) -> None:
+    from ayris.audio.endpoint_runtime import endpoint_status
+    from ayris.core.errors import ConfigError
+
+    tab = _make_tab(manager, ThemeManager(app))
+    audio = tab._sections[3]
+    previous = manager.settings.voice.audio_input.endpoint_profile
+
+    def fail(*_args: object) -> None:
+        raise ConfigError("disk full")
+
+    monkeypatch.setattr("ayris.core.config.save_settings", fail)
+    audio._endpoint_combo.setCurrentIndex(audio._endpoint_combo.findData("dictation"))
+    tab.flush_pending()
+    audio._on_endpoint_status(endpoint_status(manager.settings.voice.audio_input, None))
+    assert audio._endpoint_combo.currentData() == previous
+    assert "Не удалось сохранить" in audio._endpoint_status.text()
+    tab.dispose()
+    tab.close()
+
+
+def test_endpoint_retry_runs_off_gui_thread(
+    app: QApplication, manager: ConfigManager, qtbot
+) -> None:
+    import threading
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from ayris.audio.endpoint_runtime import endpoint_values
+
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+
+    def call(worker: str, method: str, params: object, **kwargs: object) -> dict[str, object]:
+        calls.append((threading.get_ident(), worker, method, params, kwargs))
+        entered.set()
+        assert release.wait(5)
+        return {
+            "running": True,
+            "actual": asdict(manager.settings.voice.audio_input.endpoint_rules),
+            "pending": None,
+        }
+
+    set_active_worker_control(SimpleNamespace(is_ready=lambda _: True, call_sync=call))
+    tab = _make_tab(manager, ThemeManager(app))
+    audio = tab._sections[3]
+    audio._endpoint_combo.setCurrentIndex(audio._endpoint_combo.findData("dictation"))
+    audio._poll_endpoint(retry=True)
+    try:
+        qtbot.waitUntil(entered.is_set, timeout=2000)
+        assert audio._endpoint_busy
+        assert calls[0][0] != threading.get_ident()
+        assert calls[0][1:4] == (
+            "audio",
+            "endpoint",
+            endpoint_values(manager.settings.voice.audio_input),
+        )
+        assert calls[0][4]["autostart"] is False
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not audio._endpoint_busy, timeout=2000)
+    assert "Сохранено и применяется" in audio._endpoint_status.text()
+    tab.dispose()
+    tab.close()
+
+
+@pytest.mark.parametrize("end_state", ["visible", "hidden", "disposed", "closed", "error"])
+def test_barge_status_polling_lifecycle(
+    app: QApplication, manager: ConfigManager, qtbot, end_state: str
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from ayris.audio.barge_in import capability
+
+    expected = capability({}, capture_ready=True, wake_ready=True, verifier_ready=True)
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+
+    def call(worker: str, method: str, params: object, **kwargs: object) -> dict[str, object]:
+        calls.append((threading.get_ident(), worker, method, params, kwargs))
+        entered.set()
+        assert release.wait(5)
+        if end_state == "error":
+            raise RuntimeError("worker stopped")
+        return {"running": True, "barge_in": expected}
+
+    set_active_worker_control(SimpleNamespace(is_ready=lambda _: True, call_sync=call))
+    tab = _make_tab(manager, ThemeManager(app))
+    audio = tab._sections[3]
+    audio._endpoint_timer.stop()
+    original = audio._barge_status.text()
+    audio._poll_barge()
+    assert not calls and not audio._barge_busy
+    tab.show()
+    try:
+        audio._poll_barge()
+        qtbot.waitUntil(entered.is_set, timeout=2000)
+        assert audio._barge_busy
+        audio._poll_barge()
+        assert len(calls) == 1
+        assert calls[0][0] != threading.get_ident()
+        assert calls[0][1:] == (
+            "audio",
+            "status",
+            {},
+            {"timeout": 2.0, "autostart": False},
+        )
+        if end_state == "hidden":
+            tab.hide()
+        elif end_state == "disposed":
+            tab.dispose()
+        elif end_state == "closed":
+            tab.close()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not audio._barge_busy, timeout=2000)
+    if end_state in {"disposed", "closed"}:
+        assert audio._barge_status.text() == original
+    elif end_state == "error":
+        assert "не удалось получить состояние" in audio._barge_status.text()
+        assert "PTT" in audio._barge_status.text()
+    else:
+        assert audio._barge_status.text() == expected["message"]
+    if end_state in {"hidden", "disposed", "closed"}:
+        audio._poll_barge()
+        assert len(calls) == 1 and not audio._barge_busy
+    tab.dispose()
+    tab.close()
+
+
 def test_expressiveness_card_follows_the_engine(app: QApplication, manager: ConfigManager) -> None:
     tab = _make_tab(manager, ThemeManager(app))
     tts = tab._sections[1]
@@ -662,10 +878,16 @@ def test_stt_cloud_endpoint_and_model_shown_and_saved_for_openai(
     tab.close()
 
 
-def test_calibration_recommendation_applied(app: QApplication, manager: ConfigManager) -> None:
+@pytest.mark.parametrize("profile", ["normal", "command", "dictation", "custom"])
+def test_calibration_recommendation_applied(
+    app: QApplication,
+    manager: ConfigManager,
+    profile: str,
+) -> None:
     from ayris.audio.calibration import Recommendation
     from ayris.audio.denoise import DenoiseMode
 
+    manager.apply({"voice.audio_input.endpoint_profile": profile})
     tab = _make_tab(manager, ThemeManager(app))
     audio = tab._sections[3]
     audio.apply_recommendation(
@@ -680,7 +902,8 @@ def test_calibration_recommendation_applied(app: QApplication, manager: ConfigMa
     settings = manager.settings.voice.audio_input
     assert settings.gain == pytest.approx(2.5)
     assert settings.vad_threshold == pytest.approx(0.6)
-    assert settings.silence_ms == 900
+    assert settings.endpoint_profile == profile
+    assert settings.silence_ms == (900 if profile == "custom" else 800)
     assert settings.denoise == "spectral"
     tab.dispose()
     tab.close()
@@ -692,6 +915,7 @@ def test_calibration_auto_applies_and_can_revert(app: QApplication, manager: Con
 
     manager.apply(
         {
+            "voice.audio_input.endpoint_profile": "custom",
             "voice.audio_input.gain": 1.0,
             "voice.audio_input.vad_threshold": 0.5,
             "voice.audio_input.noise_floor_db": -45.0,

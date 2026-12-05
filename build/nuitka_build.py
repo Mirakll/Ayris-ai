@@ -39,10 +39,14 @@ compile. Nuitka itself is imported lazily (only its presence is checked, via
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -234,7 +238,7 @@ class BuildResult:
             lines.append(portable_spec.describe_layout())
         if self.smoke_output:
             verdict = "ок" if self.smoke_ok else "ПРОВАЛ"
-            lines.append(f"Проверка --version: {verdict} — {self.smoke_output}")
+            lines.append(f"Проверка --version и --aec-self-test: {verdict} — {self.smoke_output}")
         return "\n".join(lines)
 
 
@@ -335,6 +339,91 @@ def smoke_test(exe: Path, runner: Runner) -> tuple[bool, str]:
     return ok, output
 
 
+def copy_aec_runtime(options: BuildOptions) -> None:
+    """Поставить DLL явно: include-data-dir не гарантирует включение DLL.
+
+    Проверяется каждый поставленный hash, включая лицензию. Вызов происходит
+    до отчёта размера и smoke; отсутствие или повреждение runtime роняет сборку.
+    """
+    relative = Path("resources/native/speexdsp")
+    source = options.project_root / relative
+    try:
+        manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+        expected = manifest["files"]
+        if set(expected) != {"libspeexdsp-1.dll", "LICENSE"}:
+            raise ValueError("неверный список native runtime")
+        for name, digest in expected.items():
+            if hashlib.sha256((source / name).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"не совпадает SHA256: {name}")
+        destination = options.dist_dir / relative
+        destination.mkdir(parents=True, exist_ok=True)
+        for name in (*expected, "manifest.json"):
+            shutil.copy2(source / name, destination / name)
+        for name, digest in expected.items():
+            if hashlib.sha256((destination / name).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"ошибка копирования: {name}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"Не удалось поставить SpeexDSP: {exc}") from exc
+
+    from ayris.audio.aec_webrtc import validate_runtime
+
+    relative = Path("resources/native/webrtc")
+    source = options.project_root / relative
+    try:
+        expected = validate_runtime(source)
+        destination = options.dist_dir / relative
+        destination.mkdir(parents=True, exist_ok=True)
+        for name in (*expected, "manifest.json"):
+            shutil.copy2(source / name, destination / name)
+        validate_runtime(destination)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"Не удалось поставить WebRTC AEC3: {exc}") from exc
+
+
+def aec_smoke_test(exe: Path, runner: Runner) -> tuple[bool, str]:
+    """Тихая настоящая обработка из dist, без DLL override и текущего профиля."""
+    env = {key: value for key, value in os.environ.items() if key != "AYRIS_SPEEXDSP_LIB"}
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        with tempfile.TemporaryDirectory(prefix="ayris-aec-smoke-") as temporary:
+            destination = Path(temporary) / "result.json"
+            result = runner(
+                [str(exe.resolve()), "--aec-self-test", "--aec-self-test-report", str(destination)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+                cwd=str(exe.resolve().parent),
+            )
+            if result.returncode != 0:
+                return False, f"AEC self-test: код {result.returncode}"
+            report = json.loads(destination.read_text(encoding="utf-8"))
+        expected = {
+            "speexdsp-1.2.1": "speexdsp/libspeexdsp-1.dll",
+            "webrtc-aec3-2.1-abi1": "webrtc/libayris-aec3.dll",
+        }
+        backends = report.get("backends") if isinstance(report, dict) else None
+        if (not isinstance(report, dict) or report.get("ok") is not True or not isinstance(backends, list)
+                or len(backends) != len(expected)):
+            return False, "AEC self-test: оба DSP должны пройти обработку"
+        seen = set()
+        for item in backends:
+            if not isinstance(item, dict) or not isinstance(item.get("backend"), str):
+                return False, "AEC self-test: неверный отчёт DSP"
+            backend = item.get("backend")
+            if backend not in expected or backend in seen:
+                return False, "AEC self-test: неверный набор DSP"
+            seen.add(backend)
+            native = exe.resolve().parent / "resources/native" / expected[backend]
+            if (item.get("ok") is not True or Path(item["library"]).resolve() != native
+                    or item["library_sha256"] != hashlib.sha256(native.read_bytes()).hexdigest()):
+                return False, "AEC self-test: неверный DSP результат или DLL вне dist"
+        return True, "SpeexDSP и WebRTC AEC3: синтетические эхо и double-talk пройдены"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        return False, f"AEC self-test: {exc}"
+
+
 def describe_build(options: BuildOptions) -> str:
     """A dry-run description: what will be built and the exact command line."""
     icon = (
@@ -389,6 +478,7 @@ def run_build(
         raise RuntimeError(f"Nuitka отработал, но исполняемый файл не найден: {options.exe_path}")
 
     manifest_embedded = embed_manifest(options.exe_path, MANIFEST, runner)
+    copy_aec_runtime(options)
 
     portable_paths: tuple[Path, ...] = ()
     if options.is_portable:
@@ -401,6 +491,9 @@ def run_build(
     smoke_ok, smoke_output = (True, "")
     if options.smoke_test:
         smoke_ok, smoke_output = smoke_test(options.exe_path, runner)
+        aec_ok, aec_output = aec_smoke_test(options.exe_path, runner)
+        smoke_ok = smoke_ok and aec_ok
+        smoke_output = f"{smoke_output}; {aec_output}"
 
     return BuildResult(
         variant=options.variant,
@@ -441,7 +534,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--jobs", type=int, default=None, help="число параллельных заданий Nuitka")
     parser.add_argument("--no-clean", action="store_true", help="не удалять прошлую сборку")
-    parser.add_argument("--skip-smoke-test", action="store_true", help="не запускать exe --version")
+    parser.add_argument(
+        "--skip-smoke-test",
+        action="store_true",
+        help="не запускать exe --version и --aec-self-test",
+    )
     parser.add_argument(
         "--previous-report",
         type=Path,

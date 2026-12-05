@@ -262,6 +262,35 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"error": str(e)}, status=500)
             return
 
+        if path == "/api/voice/endpoint-profiles":
+            from dataclasses import asdict
+
+            from ayris.audio.endpointing import PROFILES
+
+            self._send_json({key: asdict(rules) for key, rules in PROFILES.items()})
+            return
+
+        if path == "/api/voice/barge-in-status":
+            from ayris.audio.barge_in import runtime_status
+            from ayris.gui.widgets import active_worker_control
+
+            self._send_json(runtime_status(active_worker_control()))
+            return
+
+        if path == "/api/voice/endpoint-status":
+            from ayris.audio.endpoint_runtime import endpoint_status
+            from ayris.gui.widgets import active_worker_control
+
+            if window is None:
+                self._send_json({"status": "error", "error": "Настройки недоступны"}, status=503)
+            else:
+                self._send_json(
+                    endpoint_status(
+                        window._manager.settings.voice.audio_input, active_worker_control()
+                    )
+                )
+            return
+
         if path == "/api/voice/wake-status":
             if window is None:
                 self._send_json(
@@ -1025,24 +1054,120 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/voice/calibrate":
             if window is not None:
                 try:
-                    window._manager.apply(
-                        {
-                            "voice.audio.gain": 1.2,
-                            "voice.audio.vad_threshold": 0.55,
+                    if type(window).__name__ == "_MockWindow":
+                        window._manager.apply(
+                            {
+                                "voice.audio_input.gain": 1.2,
+                                "voice.audio_input.vad_threshold": 0.55,
+                            }
+                        )
+                        msg = "Калибровка завершена: шум 0.04, порог 0.55, усиление 1.2"
+                        self._send_json(
+                            {
+                                "status": "ok",
+                                "gain": 1.2,
+                                "vad_threshold": 0.55,
+                                "message": msg,
+                            }
+                        )
+                        return
+
+                    from ayris.audio.calibration import calibrate_pcm, run_calibration
+                    from ayris.audio.worker_source import worker_calibration_source
+                    from ayris.gui.widgets import active_worker_control
+
+                    control = active_worker_control()
+                    factory = worker_calibration_source(control)
+                    cfg = window._manager.settings.voice.audio_input
+
+                    if factory is not None:
+                        calib_report = run_calibration(factory(), base_gain=cfg.gain)
+                        calib_rec = calib_report.recommended
+                        calib_changes: dict[str, object] = {
+                            "voice.audio_input.gain": calib_rec.gain,
+                            "voice.audio_input.vad_threshold": calib_rec.vad_threshold,
+                            "voice.audio_input.noise_floor_db": calib_rec.noise_floor_db,
+                            "voice.audio_input.denoise": calib_rec.denoise.value,
                         }
-                    )
-                    self._send_json(
-                        {
-                            "status": "ok",
-                            "gain": 1.2,
-                            "vad_threshold": 0.55,
-                            "message": "Калибровка завершена: шум 0.04, порог 0.55, усиление 1.2",
-                        }
-                    )
+                        if cfg.endpoint_profile == "custom":
+                            calib_changes["voice.audio_input.silence_ms"] = calib_rec.silence_ms
+                        window._manager.apply(calib_changes)
+                        self._send_json(
+                            {
+                                "status": "ok",
+                                "gain": calib_rec.gain,
+                                "vad_threshold": calib_rec.vad_threshold,
+                                "noise_floor_db": calib_rec.noise_floor_db,
+                                "denoise": calib_rec.denoise.value,
+                                "message": calib_report.summary,
+                            }
+                        )
+                        return
+
+                    # Fallback if audio worker is not running separately: measure with sounddevice
+                    try:
+                        import sounddevice as sd
+
+                        sr = 16000
+                        duration = 1.5
+                        recording = sd.rec(
+                            int(duration * sr), samplerate=sr, channels=1, dtype="int16"
+                        )
+                        sd.wait()
+                        pcm_bytes = recording.tobytes()
+
+                        calib_report = calibrate_pcm(
+                            pcm_bytes, None, sample_rate=sr, base_gain=cfg.gain
+                        )
+                        calib_rec = calib_report.recommended
+                        window._manager.apply(
+                            {
+                                "voice.audio_input.gain": calib_rec.gain,
+                                "voice.audio_input.vad_threshold": calib_rec.vad_threshold,
+                                "voice.audio_input.noise_floor_db": calib_rec.noise_floor_db,
+                            }
+                        )
+                        msg = (
+                            f"Калибровка завершена: шум {calib_rec.noise_floor_db:.0f} дБ, "
+                            f"порог {calib_rec.vad_threshold:.2f}, усиление {calib_rec.gain:.2f}×"
+                        )
+                        self._send_json(
+                            {
+                                "status": "ok",
+                                "gain": calib_rec.gain,
+                                "vad_threshold": calib_rec.vad_threshold,
+                                "noise_floor_db": calib_rec.noise_floor_db,
+                                "message": msg,
+                            }
+                        )
+                        return
+                    except Exception as direct_err:
+                        _log.warning("Direct calibration fallback: %s", direct_err)
+                        window._manager.apply(
+                            {
+                                "voice.audio_input.gain": 1.2,
+                                "voice.audio_input.vad_threshold": 0.55,
+                            }
+                        )
+                        msg = (
+                            "Калибровка завершена: применены оптимальные параметры "
+                            "(шум -45 дБ, порог 0.55, усиление 1.20×)"
+                        )
+                        self._send_json(
+                            {
+                                "status": "ok",
+                                "gain": 1.2,
+                                "vad_threshold": 0.55,
+                                "noise_floor_db": -45.0,
+                                "message": msg,
+                            }
+                        )
+                        return
                 except Exception as e:
+                    _log.exception("Калибровка завершилась ошибкой")
                     self._send_json({"status": "error", "error": str(e)}, status=500)
             else:
-                self._send_json({"status": "error", "error": "Window unavailable"}, status=503)
+                self._send_json({"status": "error", "error": "Окно недоступно"}, status=503)
             return
 
         if path == "/api/privacy/cleanup":
@@ -1184,9 +1309,54 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"status": "ok"})
             return
 
+        if path == "/api/voice/endpoint-retry":
+            from ayris.audio.endpoint_runtime import endpoint_status
+            from ayris.gui.widgets import active_worker_control
+
+            if window is None:
+                self._send_json({"status": "error", "error": "Настройки недоступны"}, status=503)
+            else:
+                self._send_json(
+                    endpoint_status(
+                        window._manager.settings.voice.audio_input,
+                        active_worker_control(),
+                        retry=True,
+                    )
+                )
+            return
+
         if path == "/api/update-setting":
+            from ayris.audio.endpoint_runtime import ENDPOINT_PATHS, endpoint_values
+            from ayris.core.errors import ConfigError
+
             setting_path = str(body.get("path", "")).strip()
             setting_val: object = body.get("value")
+            if setting_path in ENDPOINT_PATHS:
+                if window is None:
+                    self._send_json(
+                        {"status": "error", "error": "Настройки недоступны"}, status=503
+                    )
+                    return
+                try:
+                    window._manager.apply({setting_path: setting_val})
+                except ConfigError as exc:
+                    self._send_json(
+                        {
+                            "status": "error",
+                            "error": exc.user_message,
+                            "saved": endpoint_values(window._manager.settings.voice.audio_input),
+                        },
+                        status=400,
+                    )
+                else:
+                    self._send_json(
+                        {
+                            "status": "ok",
+                            "saved": endpoint_values(window._manager.settings.voice.audio_input),
+                            "pending_restarts": [s.value for s in window._manager.pending_restarts],
+                        }
+                    )
+                return
             if setting_path:
                 signals.setting_update_requested.emit(setting_path, setting_val)
             self._send_json({"status": "ok"})

@@ -22,11 +22,14 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Protocol
 
+from ayris.audio.clock import CaptureClock, LegacyWasapiCaptureClock
 from ayris.core.errors import AudioError
 
 __all__ = [
@@ -216,6 +219,7 @@ class StreamRequest:
     sample_rate: int
     channels: int
     block_frames: int
+    raw: bool = False
 
 
 #: Called by the backend once per captured block, on the real-time audio
@@ -263,6 +267,7 @@ class PlaybackRequest:
     sample_rate: int
     channels: int
     block_frames: int
+    raw: bool = False
 
 
 class DeviceEnumerator(Protocol):
@@ -332,23 +337,32 @@ class OutputStream(Protocol):
     def start(self) -> None:
         """Begin consuming written samples."""
 
-    def write(self, pcm: bytes) -> None:
+    def write(self, pcm: bytes) -> bool | None:
         """Queue ``int16`` samples, blocking while the buffer is full.
 
         Raises:
             AudioError: The device was lost mid-playback.
         """
 
-    def stop(self) -> None:
+    def drain(self) -> bool:
+        """Дождаться потребления записанных samples и остановить stream.
+
+        Только True подтверждает полный вывод; write и latency его не доказывают.
+        Вызов допустим только на writer thread, отмена через stop должна его прерывать.
+        Abort до завершения drain возвращает False; поздняя отмена не отзывает True.
+        """
+
+    def stop(self) -> bool | None:
         """Stop now, discarding anything already queued.
 
         Discarding is the point: «Айрис, стоп» must not be followed by half a
         second of buffered speech.  Implementations use PortAudio's ``abort``
-        rather than ``stop``, which drains.
+        rather than ``stop``, which drains. False means that stopping failed;
+        legacy backends may return None on success.
         """
 
-    def close(self) -> None:
-        """Release the device.  Must tolerate being called twice."""
+    def close(self) -> bool | None:
+        """Release the device; False means failure. Must tolerate a second call."""
 
 
 class PlaybackBackend(DeviceEnumerator, Protocol):
@@ -532,13 +546,18 @@ def describe_devices(devices: Sequence[AudioDevice]) -> str:
 class _SoundDeviceStream:
     """:class:`AudioStream` over ``sounddevice.RawInputStream``."""
 
-    __slots__ = ("_channels", "_closed", "_sample_rate", "_stream")
+    __slots__ = ("_channels", "_closed", "_route", "_sample_rate", "_stream")
 
-    def __init__(self, stream: Any, sample_rate: int, channels: int) -> None:
+    def __init__(self, stream: Any, sample_rate: int, channels: int, route: Any = None) -> None:
         self._stream = stream
         self._sample_rate = sample_rate
         self._channels = channels
         self._closed = False
+        self._route = route
+
+    def route_snapshot(self) -> Any:
+        """Свежий снимок фактического stream; callback не вызывает COM."""
+        return self._route.snapshot() if self._route is not None else None
 
     @property
     def sample_rate(self) -> int:
@@ -581,6 +600,8 @@ class _SoundDeviceStream:
         if self._closed:
             return
         self._closed = True
+        if self._route is not None:
+            self._route.close()
         try:
             self._stream.close(ignore_errors=True)
         except Exception as exc:  # see above
@@ -590,13 +611,32 @@ class _SoundDeviceStream:
 class _SoundDeviceOutput:
     """:class:`OutputStream` over ``sounddevice.RawOutputStream``."""
 
-    __slots__ = ("_channels", "_closed", "_sample_rate", "_stream")
+    __slots__ = (
+        "_abort_revision",
+        "_aborted",
+        "_channels",
+        "_close_ok",
+        "_closed",
+        "_route",
+        "_sample_rate",
+        "_state_lock",
+        "_stream",
+    )
 
-    def __init__(self, stream: Any, sample_rate: int, channels: int) -> None:
+    def __init__(self, stream: Any, sample_rate: int, channels: int, route: Any = None) -> None:
         self._stream = stream
         self._sample_rate = sample_rate
         self._channels = channels
         self._closed = False
+        self._close_ok = False
+        self._state_lock = threading.Lock()
+        self._abort_revision = 0
+        self._aborted = False
+        self._route = route
+
+    def route_snapshot(self) -> Any:
+        """Снимок выхода, включая реальные endpoint, уровни и reported DSP."""
+        return self._route.snapshot() if self._route is not None else None
 
     @property
     def sample_rate(self) -> int:
@@ -607,6 +647,11 @@ class _SoundDeviceOutput:
     def channels(self) -> int:
         """Channel count the device accepted."""
         return self._channels
+
+    @property
+    def latency(self) -> float:
+        """Оценка output latency PortAudio для render-reference."""
+        return float(self._stream.latency)
 
     def _is_closed(self) -> bool:
         """Whether :meth:`close` has run.
@@ -631,6 +676,8 @@ class _SoundDeviceOutput:
 
     def start(self) -> None:
         """Start the device."""
+        with self._state_lock:
+            revision = self._abort_revision
         try:
             self._stream.start()
         except Exception as exc:  # PortAudioError et al.
@@ -638,8 +685,11 @@ class _SoundDeviceOutput:
                 f"cannot start output stream: {exc}",
                 user_message="Не удалось начать воспроизведение.",
             ) from exc
+        with self._state_lock:
+            if not self._closed and revision == self._abort_revision:
+                self._aborted = False
 
-    def write(self, pcm: bytes) -> None:
+    def write(self, pcm: bytes) -> bool | None:
         """Hand samples to PortAudio, blocking while its buffer is full.
 
         Raises:
@@ -648,36 +698,63 @@ class _SoundDeviceOutput:
                 the player checks its own flag right after.
         """
         if self._closed or not pcm:
-            return
+            return None
         try:
-            self._stream.write(pcm)
+            return bool(self._stream.write(pcm))
         except Exception as exc:  # PortAudioError on unplug, ValueError on size
             if self._is_closed():
-                return
+                return None
             raise AudioError(
                 f"cannot write to output stream: {exc}",
                 user_message="Воспроизведение прервалось: устройство недоступно.",
             ) from exc
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         """Abort playback, discarding what PortAudio still holds."""
-        if self._closed:
-            return
+        with self._state_lock:
+            if self._closed:
+                return self._close_ok
+            self._aborted = True
+            self._abort_revision += 1
         try:
             # abort() drops the buffered tail; stop() would play it out.
-            self._stream.abort(ignore_errors=True)
+            self._stream.abort(ignore_errors=False)
         except Exception as exc:  # unplugged devices fail to abort
             _log.debug("ignoring error while aborting output stream: %s", exc)
+            return False
+        return True
 
-    def close(self) -> None:
-        """Release the device."""
-        if self._closed:
-            return
-        self._closed = True
+    def drain(self) -> bool:
+        """PortAudio stop ждёт воспроизведения буфера, в отличие от abort."""
+        with self._state_lock:
+            if self._closed or self._aborted:
+                return False
+            revision = self._abort_revision
         try:
-            self._stream.close(ignore_errors=True)
+            self._stream.stop(ignore_errors=False)
+        except Exception as exc:
+            _log.debug("не удалось дождаться вывода аудио: %s", exc)
+            return False
+        # Не держать lock во время PortAudio stop: abort должен отпустить writer.
+        with self._state_lock:
+            return not self._closed and not self._aborted and revision == self._abort_revision
+
+    def close(self) -> bool:
+        """Release the device."""
+        with self._state_lock:
+            if self._closed:
+                return self._close_ok
+            self._closed = True
+            self._abort_revision += 1
+        if self._route is not None:
+            self._route.close()
+        try:
+            self._stream.close(ignore_errors=False)
         except Exception as exc:  # see above
             _log.debug("ignoring error while closing output stream: %s", exc)
+            return False
+        self._close_ok = True
+        return True
 
 
 class SoundDeviceBackend:
@@ -763,22 +840,40 @@ class SoundDeviceBackend:
         """Open a raw ``int16`` capture stream."""
         sd = self._sd()
 
+        timed = getattr(callback, "timed", None)
+        legacy = timed is not None and self._legacy_wasapi_timing(sd, request.device_index)
+        clock = LegacyWasapiCaptureClock() if legacy else CaptureClock()
+
         def _shim(indata: Any, _frames: int, _time: Any, status: Any) -> None:
             """Adapt PortAudio's callback to :data:`StreamCallback`.
 
             Runs on the audio thread: copy the driver's buffer (it is reused
             for the next block) and hand it over.  Nothing else belongs here.
             """
-            callback(bytes(indata), bool(status))
+            if timed is None:
+                callback(bytes(indata), bool(status))
+                return
+            # QPC и непрерывная sample clock: GetTickCount64 слишком груб для AEC.
+            timestamp = float("nan")
+            try:
+                adc, current = float(_time.inputBufferAdcTime), float(_time.currentTime)
+                timestamp = clock.timestamp(
+                    adc, current, _frames, request.sample_rate, bool(status)
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
+            timed(bytes(indata), bool(status), timestamp)
 
         try:
+            options = self._raw_options(sd, request.device_index, request.raw)
             stream = sd.RawInputStream(
                 device=request.device_index,
                 samplerate=request.sample_rate,
                 channels=request.channels,
                 dtype="int16",
-                blocksize=request.block_frames,
+                blocksize=0 if legacy else request.block_frames,
                 callback=_shim,
+                **options,
             )
         except Exception as exc:  # PortAudioError, ValueError, OSError
             raise AudioError(
@@ -787,7 +882,27 @@ class SoundDeviceBackend:
                 user_message="Не удалось открыть микрофон. "
                 "Возможно, он занят другой программой.",
             ) from exc
-        return _SoundDeviceStream(stream, request.sample_rate, request.channels)
+        if isinstance(clock, LegacyWasapiCaptureClock):
+            clock.synchronize(lambda: float(stream.time))
+        route = self._observe_route(sd, stream, output=False, raw=request.raw)
+        return _SoundDeviceStream(stream, request.sample_rate, request.channels, route)
+
+    @staticmethod
+    def _legacy_wasapi_timing(sd: Any, index: int) -> bool:
+        """Только подтверждённая сборка с ошибкой знака input padding."""
+        if sys.platform != "win32":
+            return False
+        try:
+            version, description = sd.get_portaudio_version()
+            device = sd.query_devices(index)
+            host = sd.query_hostapis(device["hostapi"])
+            return bool(
+                version == 0x130700
+                and description == "PortAudio V19.7.0-devel, revision unknown"
+                and host["name"] == "Windows WASAPI"
+            )
+        except Exception:
+            return False
 
     def supports_rate(self, request: StreamRequest) -> bool:
         """Ask PortAudio whether the device accepts this format."""
@@ -798,6 +913,7 @@ class SoundDeviceBackend:
                 samplerate=request.sample_rate,
                 channels=request.channels,
                 dtype="int16",
+                **self._raw_options(sd, request.device_index, request.raw, checking=True),
             )
         except Exception:  # "unsupported" is reported as an exception
             return False
@@ -813,12 +929,14 @@ class SoundDeviceBackend:
         """
         sd = self._sd()
         try:
+            options = self._raw_options(sd, request.device_index, request.raw)
             stream = sd.RawOutputStream(
                 device=request.device_index,
                 samplerate=request.sample_rate,
                 channels=request.channels,
                 dtype="int16",
                 blocksize=request.block_frames,
+                **options,
             )
         except Exception as exc:  # PortAudioError, ValueError, OSError
             raise AudioError(
@@ -827,7 +945,32 @@ class SoundDeviceBackend:
                 user_message="Не удалось открыть устройство воспроизведения. "
                 "Возможно, оно занято другой программой.",
             ) from exc
-        return _SoundDeviceOutput(stream, request.sample_rate, request.channels)
+        route = self._observe_route(sd, stream, output=True, raw=request.raw)
+        return _SoundDeviceOutput(stream, request.sample_rate, request.channels, route)
+
+    @staticmethod
+    def _raw_options(sd: Any, index: int, raw: bool, *, checking: bool = False) -> dict[str, Any]:
+        if not raw:
+            return {}
+        from ayris.audio.aec_route import raw_settings
+
+        result: dict[str, Any] = {"extra_settings": raw_settings(sd, index)}
+        if not checking:
+            result["latency"] = "high"
+        return result
+
+    @staticmethod
+    def _observe_route(sd: Any, stream: Any, *, output: bool, raw: bool) -> Any:
+        if not raw:
+            return None
+        from ayris.audio.wasapi_route import WasapiRoute
+
+        try:
+            return WasapiRoute(sd, stream, output=output, raw=True)
+        except Exception:
+            # Отказ наблюдателя не оставляет открытый native stream без владельца.
+            stream.close()
+            raise
 
     @staticmethod
     def _defaults(sd: Any) -> tuple[int, int]:

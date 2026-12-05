@@ -535,6 +535,8 @@ def build_rig(
     buffer: AudioBuffer,
     confidence: float = 0.9,
     llm: FakeLlm | None = None,
+    scheduler: ManualScheduler | None = None,
+    audio_clock: Callable[[], float] = perf_counter,
 ) -> Rig:
     """Собрать пайплайн: реальный OFFLINE-роутер со стабом, реальный матчер.
 
@@ -559,7 +561,8 @@ def build_rig(
         llm=llm,
         phrase_source=lambda: buffer,
         settings=settings,
-        scheduler=ManualScheduler(),
+        scheduler=scheduler or ManualScheduler(),
+        audio_clock=audio_clock,
         runner=inline_runner,
     )
     pipeline.attach()
@@ -625,9 +628,20 @@ def test_follow_up_keeps_listening_after_the_answer() -> None:
 
     _seg, buffer = phrase_segment()
     # commands_only() оставляет continue_listening в значении по умолчанию (включено).
-    rig = build_rig(settings=commands_only(), transcript=COMMAND_TEXT, buffer=buffer)
+    now = [100.0]
+    scheduler = ManualScheduler()
+    rig = build_rig(
+        settings=commands_only(),
+        transcript=COMMAND_TEXT,
+        buffer=buffer,
+        scheduler=scheduler,
+        audio_clock=lambda: now[0],
+    )
     try:
         drive(rig, seen[0])
+        assert rig.stages() == FULL_PASS_STAGES
+        now[0] += 0.61
+        scheduler.fire_all()
     finally:
         rig.close()
 

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "backend": "webrtc-aec3-2.1-abi1",
+  "source": {
+    "project": "aec-audio-processing 1.0.1 (bundled webrtc-audio-processing 2.1)",
+    "url": "https://pypi.org/project/aec-audio-processing/1.0.1/#files",
+    "archive": "aec_audio_processing-1.0.1.tar.gz",
+    "sha256": "f03a3ce3f45bf15a04a8504d0f692a651180ca2d3171bd9f3de0516e5f2b8360"
+  },
+  "build": {
+    "target": "x86_64-windows-gnu",
+    "zig": "0.14.1",
+    "meson": "1.8.3",
+    "ninja": "1.13.0",
+    "buildtype": "minsize",
+    "lto": true,
+    "strip": true,
+    "debug": true
+  },
+  "files": {
+    "libayris-aec3.dll": "6974362fbddb50c157ee708c5077765d6eaf1ccc5f73321b25a681d08ad0427e",
+    "LICENSE": "ee0b1c197798ef3b00c1be410a8907c004e3c57bde0de6cb44b4e3ee86822ebb",
+    "ayris_aec3.cpp": "bd16f0d9e4256b142ee1c31be19237393fd6b84fc5e0e70b58b589411253f242"
+  }
+}

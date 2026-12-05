@@ -50,6 +50,7 @@ class _Call:
     sample_rate: int
     channels: int
     sample_format: str
+    params: Any = None
 
 
 @dataclass
@@ -84,6 +85,7 @@ class _FakeCaller:
                 sample_rate=sample_rate,
                 channels=channels,
                 sample_format=sample_format,
+                params=params,
             )
         )
         if isinstance(self.reply, BaseException):
@@ -237,6 +239,13 @@ def test_phrase_source_returns_none_when_no_segment_is_available() -> None:
     caller = _FakeCaller(reply={"available": False})
 
     assert WorkerPhraseSource(caller)() is None
+
+
+def test_phrase_source_fetches_the_segment_identified_by_the_event() -> None:
+    caller = _FakeCaller(reply={"available": True, "pcm": b"\x01\x02"})
+    audio = WorkerPhraseSource(caller).for_segment(37)
+    assert audio is not None and audio.pcm == b"\x01\x02"
+    assert caller.calls[0].params == {"segment_id": 37}
 
 
 def test_phrase_source_returns_none_on_empty_or_missing_pcm() -> None:

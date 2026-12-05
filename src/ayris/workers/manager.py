@@ -45,12 +45,28 @@ import os
 import threading
 import time
 from collections import deque
-from concurrent.futures import Future
-from dataclasses import dataclass, field
+from concurrent.futures import Future, InvalidStateError
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 
-from ayris.core.events import Event, EventBus, LogLine, WorkerCrashed, WorkerRestarted
+from ayris.core.events import (
+    Event,
+    EventBus,
+    LogLine,
+    RequestStopCompleted,
+    WorkerCrashed,
+    WorkerReady,
+    WorkerRestarted,
+)
+from ayris.core.pipeline_trace import PipelineTrace, current_segment_id, current_trace
+from ayris.core.request_scope import (
+    RequestLifetime,
+    RequestScope,
+    bind_lifetime,
+    current_lifetime,
+    current_scope,
+)
 from ayris.workers.base import WorkerBootstrap, windows_dll, worker_entrypoint
 from ayris.workers.protocol import (
     Channel,
@@ -63,6 +79,7 @@ from ayris.workers.protocol import (
     Response,
     SharedAudioBlock,
     Stopped,
+    WorkerCancelledError,
     WorkerCrashError,
     WorkerError,
     WorkerEvent,
@@ -179,12 +196,31 @@ class _PendingCall:
     deadline: float
     audio: SharedAudioBlock | None = None
     generation: int = 0
+    trace: PipelineTrace | None = None
+    segment_id: int = 0
+    scope: RequestScope = field(default_factory=current_scope)
+    cancel_requested: bool = False
+    sent: bool = False
+    remove_cancel: Callable[[], None] | None = None
 
     def release(self) -> None:
         """Free the shared audio block, if this call carried one."""
+        if self.remove_cancel is not None:
+            self.remove_cancel()
+            self.remove_cancel = None
         if self.audio is not None:
             self.audio.close()
             self.audio = None
+
+    def resolve(self, payload: Any = None, *, error: BaseException | None = None) -> None:
+        """Один итог ожидания; callbacks не вызываются под lock супервизора."""
+        try:
+            if error is None:
+                self.future.set_result(payload)
+            else:
+                self.future.set_exception(error)
+        except InvalidStateError:
+            pass
 
 
 @dataclass(slots=True)
@@ -199,6 +235,10 @@ class _Handle:
     spec: WorkerSpec
     status: WorkerStatus = WorkerStatus.REGISTERED
     lock: threading.RLock = field(default_factory=threading.RLock)
+    outbound: threading.RLock = field(default_factory=threading.RLock)
+    control_queue: deque[Callable[[], None]] = field(default_factory=deque)
+    control_running: bool = False
+    cleanup_pending: set[tuple[int, RequestScope]] = field(default_factory=set)
     process: BaseProcess | None = None
     channel: Channel | None = None
     reader: threading.Thread | None = None
@@ -389,6 +429,7 @@ class WorkerManager:
         "_log_dir",
         "_monitor",
         "_mp",
+        "_profile_root",
         "_shutdown",
         "_stop",
         "_translators",
@@ -400,9 +441,11 @@ class WorkerManager:
         *,
         log_dir: Path | None = None,
         context: SpawnContext | None = None,
+        profile_root: Path | None = None,
     ) -> None:
         self._bus = bus
         self._log_dir = log_dir
+        self._profile_root = profile_root
         self._mp: SpawnContext = (
             context if context is not None else multiprocessing.get_context("spawn")
         )
@@ -532,7 +575,13 @@ class WorkerManager:
             time.sleep(0.02)
         raise WorkerStartError(f"worker {name!r} did not become ready")
 
-    def _spawn(self, handle: _Handle, *, timeout: float | None = None) -> None:
+    def _spawn(
+        self,
+        handle: _Handle,
+        *,
+        timeout: float | None = None,
+        expected_generation: int | None = None,
+    ) -> None:
         """Create the process, hook up the channel and wait for :class:`Ready`."""
         spec = handle.spec
         parent_end, child_end = self._mp.Pipe(duplex=True)
@@ -550,6 +599,7 @@ class WorkerManager:
             log_retention_days=spec.log_retention_days,
             python_path=spec.python_path,
             protocol_version=spec.protocol_version,
+            profile_root=self._profile_root,
         )
         # daemon=True is a fourth layer of orphan protection: multiprocessing
         # terminates daemonic children when the parent interpreter exits normally.
@@ -561,11 +611,20 @@ class WorkerManager:
         )
 
         with handle.lock:
+            if (
+                handle.status.is_live
+                or handle.stopping
+                or (handle.process is not None and handle.process.is_alive())
+                or (expected_generation is not None and handle.generation != expected_generation)
+            ):
+                parent_end.close()
+                child_end.close()
+                raise WorkerStartError(f"worker {spec.name!r} changed while starting")
             handle.generation += 1
             generation = handle.generation
             handle.status = WorkerStatus.STARTING
             handle.stopping = False
-            handle.ready.clear()
+            handle.ready = threading.Event()
             handle.start_error = None
             handle.error = ""
             handle.methods = ()
@@ -577,8 +636,9 @@ class WorkerManager:
             parent_end.close()
             child_end.close()
             with handle.lock:
-                handle.status = WorkerStatus.FAILED
-                handle.error = str(exc)
+                if handle.generation == generation and handle.status is WorkerStatus.STARTING:
+                    handle.status = WorkerStatus.FAILED
+                    handle.error = str(exc)
             raise WorkerStartError(f"cannot spawn worker {spec.name!r}: {exc}") from exc
         finally:
             # The parent's copy of the child's end must go, or the child's death
@@ -596,24 +656,47 @@ class WorkerManager:
             daemon=True,
         )
         with handle.lock:
-            handle.process = process
-            handle.channel = channel
-            handle.reader = reader
+            current = (
+                handle.generation == generation
+                and handle.status is WorkerStatus.STARTING
+                and not handle.stopping
+            )
+            if current:
+                handle.process = process
+                handle.channel = channel
+                handle.reader = reader
+        if not current:
+            self._terminate_process(process)
+            channel.close()
+            raise WorkerStartError(f"worker {spec.name!r} start was superseded")
         reader.start()
 
-        self._await_ready(handle, process, timeout or spec.start_timeout)
+        self._await_ready(handle, process, timeout or spec.start_timeout, generation=generation)
 
-    def _await_ready(self, handle: _Handle, process: BaseProcess, timeout: float) -> None:
+    def _await_ready(
+        self, handle: _Handle, process: BaseProcess, timeout: float, *, generation: int
+    ) -> None:
         """Block until the worker reports ready, dies, or runs out of time."""
         deadline = time.monotonic() + timeout
+        with handle.lock:
+            if handle.generation != generation or handle.process is not process:
+                raise WorkerStartError(f"worker {handle.spec.name!r} start was superseded")
+            ready = handle.ready
         while time.monotonic() < deadline:
-            if handle.ready.wait(0.05):
+            if ready.wait(0.05):
                 break
             if not process.is_alive():
                 break
 
         failure: ErrorInfo | None = None
         with handle.lock:
+            if (
+                handle.generation != generation
+                or handle.process is not process
+                or handle.stopping
+                or handle.status is WorkerStatus.STOPPED
+            ):
+                raise WorkerStartError(f"worker {handle.spec.name!r} start was superseded")
             if handle.status is WorkerStatus.READY:
                 _log.info("воркер %s запущен (pid %s)", handle.spec.name, handle.pid)
                 return
@@ -621,7 +704,7 @@ class WorkerManager:
             handle.status = WorkerStatus.FAILED
             handle.error = failure.message if failure else "worker did not report ready"
 
-        self._terminate(handle)
+        self._terminate(handle, generation=generation)
         if failure is not None:
             if failure.traceback:
                 _log.debug("трассировка запуска %s:\n%s", handle.spec.name, failure.traceback)
@@ -643,67 +726,114 @@ class WorkerManager:
         handle = self._handles.get(name)
         if handle is None:
             return
+        self._stop_handle(handle, timeout=timeout)
+
+    def _stop_handle(
+        self,
+        handle: _Handle,
+        *,
+        timeout: float | None = None,
+        expected_generation: int | None = None,
+    ) -> int | None:
+        """Вернуть остановленное поколение; сменившийся процесс не трогать."""
+        name = handle.spec.name
         with handle.lock:
-            if handle.process is None or not handle.status.is_live:
+            if expected_generation is not None and handle.generation != expected_generation:
+                return None
+            if handle.process is None:
+                if handle.status is WorkerStatus.STARTING:
+                    handle.generation += 1
+                    handle.ready.set()
                 handle.status = (
                     WorkerStatus.FAILED
                     if handle.status is WorkerStatus.FAILED
                     else WorkerStatus.STOPPED
                 )
                 handle.restart_at = None
-                return
+                return handle.generation
             handle.stopping = True
             handle.status = WorkerStatus.STOPPING
             handle.restart_at = None
             process = handle.process
+            generation = handle.generation
 
-        self._send(handle, Control(kind=ControlKind.STOP))
+        self._send(handle, Control(kind=ControlKind.STOP), generation=generation)
         process.join(timeout if timeout is not None else handle.spec.stop_timeout)
         if process.is_alive():
             _log.warning("воркер %s не остановился сам, завершаем принудительно", name)
-            self._terminate(handle)
+            if not self._terminate(handle, generation=generation):
+                return None
         else:
-            self._close_channel(handle)
+            self._close_channel(handle, generation=generation)
 
-        self._fail_pending(handle, lambda: WorkerUnavailableError(f"worker {name!r} stopped"))
+        self._fail_pending(
+            handle,
+            lambda: WorkerUnavailableError(f"worker {name!r} stopped"),
+            generation=generation,
+        )
         with handle.lock:
+            if handle.generation != generation:
+                return None
             handle.status = WorkerStatus.STOPPED
             handle.process = None
             handle.stopping = False
             handle.methods = ()
         _log.info("воркер %s остановлен", name)
+        return generation
 
     def restart(self, name: str, *, reason: str = "") -> None:
         """Stop and start a worker, keeping its registration and its spec."""
         handle = self._require(name)
-        self.stop(name)
         with handle.lock:
+            generation = handle.generation
+        stopped_generation = self._stop_handle(handle, expected_generation=generation)
+        if stopped_generation is None:
+            return
+        generation = stopped_generation
+        with handle.lock:
+            if handle.generation != generation or handle.status not in {
+                WorkerStatus.STOPPED,
+                WorkerStatus.FAILED,
+            }:
+                return
             handle.status = WorkerStatus.REGISTERED
             handle.restarts += 1
             attempt = handle.restarts
-        self._spawn(handle)
+        self._spawn(handle, expected_generation=generation)
         self._bus.publish(
             WorkerRestarted(worker=name, attempt=attempt, reason=reason or "по запросу")
         )
 
-    def _terminate(self, handle: _Handle) -> None:
+    def _terminate(self, handle: _Handle, *, generation: int | None = None) -> bool:
         """Terminate, then kill, then close everything. Never raises."""
         with handle.lock:
+            if generation is not None and handle.generation != generation:
+                return False
+            generation = handle.generation
             process = handle.process
-        if process is not None and process.is_alive():
+        if process is not None and not self._terminate_process(process):
+            return False
+        self._close_channel(handle, generation=generation)
+        return True
+
+    @staticmethod
+    def _terminate_process(process: BaseProcess) -> bool:
+        if process.is_alive():
             with contextlib.suppress(OSError, ValueError, AttributeError):
                 process.terminate()
             process.join(TERMINATE_GRACE)
-        if process is not None and process.is_alive():
+        if process.is_alive():
             killer = getattr(process, "kill", None)
             if killer is not None:
                 with contextlib.suppress(OSError, ValueError, AttributeError):
                     killer()
                 process.join(TERMINATE_GRACE)
-        self._close_channel(handle)
+        return not process.is_alive()
 
-    def _close_channel(self, handle: _Handle) -> None:
+    def _close_channel(self, handle: _Handle, *, generation: int | None = None) -> None:
         with handle.lock:
+            if generation is not None and handle.generation != generation:
+                return
             channel = handle.channel
             reader = handle.reader
             handle.channel = None
@@ -729,6 +859,7 @@ class WorkerManager:
         channels: int = 1,
         sample_format: str = "int16",
         autostart: bool = True,
+        worker_generation: int | None = None,
     ) -> Future[Any]:
         """Invoke ``method`` on ``worker`` and return a future for its result.
 
@@ -759,6 +890,10 @@ class WorkerManager:
         """
         handle = self._require(worker)
         future: Future[Any] = Future()
+        lifetime = current_lifetime()
+        if lifetime is not None and lifetime.cancelled:
+            future.set_exception(WorkerCancelledError("реплика уже отменена"))
+            return future
 
         if handle.status is not WorkerStatus.READY:
             if not autostart:
@@ -787,6 +922,9 @@ class WorkerManager:
             call_params = block.chunk.to_params(call_params)
 
         request_id = next(self._ids)
+        trace = current_trace()
+        if trace is not None and worker in {"stt", "llm", "tts"}:
+            call_params.setdefault("request_id", trace.session_id)
         limit = timeout if timeout is not None else handle.spec.call_timeout
         pending = _PendingCall(
             id=request_id,
@@ -796,14 +934,66 @@ class WorkerManager:
             deadline=time.monotonic() + limit,
             audio=block,
             generation=handle.generation,
+            trace=trace,
+            segment_id=current_segment_id(),
         )
-        with handle.lock:
-            handle.pending[request_id] = pending
         future.set_running_or_notify_cancel()
+        with handle.lock:
+            pending.generation = handle.generation
+            available = handle.status is WorkerStatus.READY and (
+                worker_generation is None or worker_generation == handle.generation
+            )
+            if available:
+                handle.pending[request_id] = pending
+        if not available:
+            pending.release()
+            pending.resolve(error=WorkerUnavailableError(f"worker {worker!r} changed generation"))
+            return future
 
-        if not self._send(handle, Request(id=request_id, method=method, params=call_params)):
-            self._settle(
-                handle, request_id, WorkerCrashError(f"worker {worker!r} is not reachable")
+        if lifetime is not None:
+            remove = lifetime.on_cancel(lambda: self.cancel(worker, request_id))
+            with handle.lock:
+                registered = handle.pending.get(request_id) is pending
+                if registered:
+                    pending.remove_cancel = remove
+            if not registered:
+                remove()
+
+        if trace is not None:
+            trace.mark(
+                "rpc_submitted",
+                rpc_id=request_id,
+                generation=handle.generation,
+                lane=worker if worker in {"audio", "stt", "llm", "tts"} else "",
+            )
+        request = Request(
+            id=request_id,
+            method=method,
+            params=call_params,
+            trace_id=trace.session_id if trace is not None else "",
+            scope=pending.scope,
+        )
+        # Отмена до отправки удаляет pending. После начала send CANCEL ждёт
+        # тот же outbound lock и поэтому не может обогнать Request.
+        with handle.outbound:
+            with handle.lock:
+                send = handle.pending.get(request_id) is pending
+                if send:
+                    pending.sent = True
+            sent = send and self._send(handle, request, generation=pending.generation)
+        if send and not sent:
+            # Ошибка send не доказывает, что воркер не получил PCM. Сначала
+            # прекращаем ожидание, владение освобождаем лишь после ответа/смерти.
+            with handle.lock:
+                if handle.pending.get(request_id) is pending:
+                    pending.cancel_requested = True
+                    pending.deadline = float("inf")
+            pending.resolve(error=WorkerCrashError(f"worker {worker!r} is not reachable"))
+            self._worker_died(
+                handle,
+                exit_code=None,
+                reason="ошибка канала",
+                generation=pending.generation,
             )
         return future
 
@@ -838,7 +1028,131 @@ class WorkerManager:
         handle = self._handles.get(worker)
         if handle is None:
             return
-        self._send(handle, Control(kind=ControlKind.CANCEL, request_id=request_id))
+        with handle.lock:
+            calls = tuple(
+                call
+                for call in handle.pending.values()
+                if (request_id is None or call.id == request_id) and not call.cancel_requested
+            )
+            for call in calls:
+                call.cancel_requested = True
+                call.deadline = float("inf")
+                if not call.sent:
+                    handle.pending.pop(call.id, None)
+        for call in calls:
+            call.resolve(error=WorkerCancelledError("ожидание RPC отменено"))
+            self._stop_call(handle, call)
+
+    def _stop_call(self, handle: _Handle, call: _PendingCall) -> None:
+        if not call.sent:
+            call.release()
+            self._bus.publish(
+                RequestStopCompleted(
+                    worker=call.worker, rpc_id=call.id, scope=call.scope, outcome="cancelled"
+                )
+            )
+            return
+        self._queue_control(handle, lambda: self._send_cancel(handle, call))
+
+    def _queue_control(self, handle: _Handle, callback: Callable[[], None]) -> None:
+        """Доставлять отмену по порядку, не ожидая pipe в GUI-потоке."""
+        with handle.lock:
+            handle.control_queue.append(callback)
+            if handle.control_running:
+                return
+            handle.control_running = True
+        threading.Thread(
+            target=self._drain_controls,
+            args=(handle,),
+            name=f"ayris-{handle.spec.name}-control",
+            daemon=True,
+        ).start()
+
+    def _drain_controls(self, handle: _Handle) -> None:
+        while True:
+            with handle.lock:
+                if not handle.control_queue:
+                    handle.control_running = False
+                    return
+                callback = handle.control_queue.popleft()
+            try:
+                callback()
+            except Exception:
+                _log.exception("не удалось доставить управление воркеру %s", handle.spec.name)
+
+    def _send_cancel(self, handle: _Handle, call: _PendingCall) -> None:
+        with handle.outbound:
+            with handle.lock:
+                if handle.pending.get(call.id) is not call:
+                    return
+            self._send(
+                handle,
+                Control(kind=ControlKind.CANCEL, request_id=call.id),
+                generation=call.generation,
+            )
+
+    def cancel_future(self, worker: str, future: Future[Any]) -> None:
+        """Остановить конкретный RPC, даже если следующая реплика уже отправлена."""
+        handle = self._handles.get(worker)
+        if handle is None:
+            return
+        with handle.lock:
+            ids = [call.id for call in handle.pending.values() if call.future is future]
+        for request_id in ids:
+            self.cancel(worker, request_id)
+
+    def cancel_scope(self, scope: RequestScope) -> None:
+        with self._lock:
+            handles = tuple(self._handles.values())
+        for handle in handles:
+            with handle.lock:
+                ids = [
+                    call.id
+                    for call in handle.pending.values()
+                    if call.scope == scope and call.method != "cleanup_scope"
+                ]
+                generation = handle.generation
+            for request_id in ids:
+                self.cancel(handle.spec.name, request_id)
+            self._cleanup_scope(handle, scope, generation)
+
+    def _cleanup_scope(self, handle: _Handle, scope: RequestScope, generation: int) -> None:
+        # Завершённый RPC мог оставить поток/PCM. Maintenance не наследует
+        # отменённую lifetime и никогда не запускает новый процесс.
+        key = (generation, scope)
+        with handle.lock:
+            if (
+                handle.generation != generation
+                or handle.status is not WorkerStatus.READY
+                or "cleanup_scope" not in handle.methods
+                or key in handle.cleanup_pending
+            ):
+                return
+            handle.cleanup_pending.add(key)
+        self._queue_control(handle, lambda: self._send_cleanup_scope(handle, scope, generation))
+
+    def _send_cleanup_scope(self, handle: _Handle, scope: RequestScope, generation: int) -> None:
+        def finished(_future: Future[Any] | None = None) -> None:
+            with handle.lock:
+                handle.cleanup_pending.discard((generation, scope))
+
+        with bind_lifetime(RequestLifetime(scope)):
+            try:
+                future = self.call(
+                    handle.spec.name,
+                    "cleanup_scope",
+                    {},
+                    autostart=False,
+                    worker_generation=generation,
+                )
+            except WorkerError:
+                finished()
+                _log.debug("очистка %s уже завершившегося воркера пропущена", handle.spec.name)
+            except Exception:
+                finished()
+                raise
+            else:
+                future.add_done_callback(finished)
 
     def cancel_all(self) -> None:
         """Cancel everything in flight everywhere. The stop word ends up here."""
@@ -846,11 +1160,18 @@ class WorkerManager:
             handles = tuple(self._handles.values())
         for handle in handles:
             if handle.status is WorkerStatus.READY:
-                self._send(handle, Control(kind=ControlKind.CANCEL))
+                with handle.lock:
+                    generation = handle.generation
+                self.cancel(handle.spec.name)
+                self._cleanup_scope(handle, RequestScope(), generation)
 
-    def _send(self, handle: _Handle, message: Request | Control) -> bool:
+    def _send(
+        self, handle: _Handle, message: Request | Control, *, generation: int | None = None
+    ) -> bool:
         """Write to a worker, reporting a dead channel rather than raising."""
         with handle.lock:
+            if generation is not None and generation != handle.generation:
+                return False
             channel = handle.channel
         if channel is None:
             return False
@@ -858,36 +1179,40 @@ class WorkerManager:
             channel.send(message)
         except (OSError, EOFError):
             return False
-        except Exception as exc:
+        except Exception:
             _log.exception("не удалось отправить сообщение воркеру %s", handle.spec.name)
-            if isinstance(message, Request):
-                self._settle(
-                    handle,
-                    message.id,
-                    WorkerError(f"cannot send {message.method} to {handle.spec.name}: {exc}"),
-                )
             return False
         return True
 
-    def _settle(self, handle: _Handle, request_id: int, error: BaseException) -> None:
-        """Fail one pending call and release whatever it was holding."""
-        with handle.lock:
-            pending = handle.pending.pop(request_id, None)
-        if pending is None:
-            return
-        pending.release()
-        if not pending.future.done():
-            pending.future.set_exception(error)
-
-    def _fail_pending(self, handle: _Handle, error: Callable[[], BaseException]) -> int:
+    def _fail_pending(
+        self, handle: _Handle, error: Callable[[], BaseException], *, generation: int | None = None
+    ) -> int:
         """Fail every pending call on a worker. Returns how many there were."""
         with handle.lock:
-            pending = tuple(handle.pending.values())
-            handle.pending.clear()
+            pending = tuple(
+                call
+                for call in handle.pending.values()
+                if generation is None or call.generation == generation
+            )
+            for call in pending:
+                handle.pending.pop(call.id, None)
         for call in pending:
             call.release()
+            self._bus.publish(
+                RequestStopCompleted(
+                    worker=call.worker, rpc_id=call.id, scope=call.scope, outcome="worker_lost"
+                )
+            )
             if not call.future.done():
-                call.future.set_exception(error())
+                if call.trace is not None:
+                    call.trace.mark(
+                        "rpc_failed",
+                        rpc_id=call.id,
+                        generation=call.generation,
+                        ok=False,
+                        lane=call.worker if call.worker in {"audio", "stt", "llm", "tts"} else "",
+                    )
+                call.resolve(error=error())
         return len(pending)
 
     # ------------------------------------------------------------------
@@ -910,7 +1235,9 @@ class WorkerManager:
                 _log.exception("ошибка обработки сообщения воркера %s", handle.spec.name)
         # Unblock a start that is still waiting: a channel that closed before the
         # ready message means the worker died on its way up.
-        handle.ready.set()
+        with handle.lock:
+            if handle.generation == generation:
+                handle.ready.set()
 
     def _on_message(
         self,
@@ -918,35 +1245,54 @@ class WorkerManager:
         message: Request | Response | WorkerEvent | Heartbeat | Ready | Stopped | Control,
         generation: int,
     ) -> None:
+        with handle.lock:
+            if handle.generation != generation:
+                return
         if isinstance(message, Heartbeat):
             with handle.lock:
+                if handle.generation != generation:
+                    return
                 handle.last_beat = time.monotonic()
                 handle.handled = message.handled
             return
         if isinstance(message, Response):
-            self._on_response(handle, message)
+            self._on_response(handle, message, generation=generation)
             return
         if isinstance(message, Ready):
             with handle.lock:
-                if handle.generation != generation:
+                if (
+                    handle.generation != generation
+                    or handle.stopping
+                    or handle.status is not WorkerStatus.STARTING
+                ):
                     return
                 handle.methods = message.methods
                 handle.last_beat = time.monotonic()
                 handle.status = WorkerStatus.READY
-            handle.ready.set()
+                handle.ready.set()
+            self._bus.publish(WorkerReady(worker=handle.spec.name))
             return
         if isinstance(message, WorkerEvent):
-            self._on_event(handle, message)
+            self._on_event(handle, message, generation=generation)
             return
         if isinstance(message, Stopped):
             _log.debug("воркер %s сообщил об остановке: %s", handle.spec.name, message.reason)
             with handle.lock:
+                if handle.generation != generation:
+                    return
                 handle.stopping = True
             return
         _log.warning("супервизор получил неожиданное сообщение %s", type(message).__name__)
 
-    def _on_response(self, handle: _Handle, response: Response) -> None:
+    def _on_response(
+        self, handle: _Handle, response: Response, *, generation: int | None = None
+    ) -> None:
         with handle.lock:
+            if generation is not None and handle.generation != generation:
+                return
+            expected = handle.pending.get(response.id)
+            if expected is not None and expected.scope != response.scope:
+                return
             pending = handle.pending.pop(response.id, None)
         if pending is None:
             # A late answer to a call the monitor already timed out. Dropping it
@@ -954,10 +1300,49 @@ class WorkerManager:
             _log.debug("поздний ответ %d от воркера %s", response.id, handle.spec.name)
             return
         pending.release()
+        if pending.cancel_requested or response.stop_requested:
+            self._bus.publish(
+                RequestStopCompleted(
+                    worker=pending.worker,
+                    rpc_id=pending.id,
+                    scope=pending.scope,
+                    outcome=(
+                        "completed"
+                        if response.ok
+                        else (
+                            "cancelled"
+                            if response.error is not None
+                            and response.error.error_type == "WorkerCancelledError"
+                            else "failed"
+                        )
+                    ),
+                )
+            )
         if pending.future.done():
             return
+        trace = pending.trace
+        if trace is not None and response.trace_id == trace.session_id:
+            lane = pending.worker if pending.worker in {"audio", "stt", "llm", "tts"} else ""
+            trace.merge_worker(
+                response.timing_marks,
+                lane=lane,
+                rpc_id=response.id,
+                generation=pending.generation,
+                segment_id=pending.segment_id,
+            )
+            trace.mark(
+                "rpc_received",
+                lane=lane,
+                rpc_id=response.id,
+                generation=pending.generation,
+                ok=response.ok,
+                segment_id=pending.segment_id,
+            )
         if response.ok:
-            pending.future.set_result(response.payload)
+            if pending.cancel_requested:
+                pending.resolve(error=WorkerCancelledError("ответ отменённой реплики"))
+            else:
+                pending.resolve(response.payload)
             return
         error = response.error or ErrorInfo(
             error_type="WorkerError",
@@ -966,9 +1351,11 @@ class WorkerManager:
         )
         if error.traceback:
             _log.debug("трассировка из воркера %s:\n%s", handle.spec.name, error.traceback)
-        pending.future.set_exception(error.to_exception())
+        pending.resolve(error=error.to_exception())
 
-    def _on_event(self, handle: _Handle, event: WorkerEvent) -> None:
+    def _on_event(
+        self, handle: _Handle, event: WorkerEvent, *, generation: int | None = None
+    ) -> None:
         """Turn a worker event into a bus event, a log record, or nothing."""
         name = handle.spec.name
         if event.kind == "log":
@@ -976,13 +1363,15 @@ class WorkerManager:
             return
         if event.kind == "start_failed":
             with handle.lock:
+                if generation is not None and handle.generation != generation:
+                    return
                 handle.start_error = ErrorInfo(
                     error_type=str(event.payload.get("error_type", "WorkerStartError")),
                     message=str(event.payload.get("message", "")),
                     user_message=str(event.payload.get("user_message", "")),
                     traceback=str(event.payload.get("traceback", "")),
                 )
-            handle.ready.set()
+                handle.ready.set()
             return
         translator = self._translators.get(name)
         if translator is None:
@@ -990,6 +1379,10 @@ class WorkerManager:
             return
         translated = translator(event.kind, event.payload)
         if translated is not None:
+            with handle.lock:
+                if generation is not None and handle.generation != generation:
+                    return
+            translated = replace(translated, scope=event.scope)
             self._bus.publish(translated)
 
     def _forward_log(self, worker: str, payload: JsonObject) -> None:
@@ -1034,14 +1427,21 @@ class WorkerManager:
         self._monitor.start()
 
     def _monitor_loop(self) -> None:
+        previous_tick = time.monotonic()
+        resumed_at = previous_tick
         while not self._stop.wait(MONITOR_TICK):
             now = time.monotonic()
+            # Native model loading can suspend the supervisor's Python threads.
+            # Give the reader a heartbeat interval to drain the pipe on resume.
+            if now - previous_tick > 5 * MONITOR_TICK:
+                resumed_at = now
+            previous_tick = now
             with self._lock:
                 handles = tuple(self._handles.values())
             for handle in handles:
                 try:
                     self._expire_calls(handle, now)
-                    self._check_health(handle, now)
+                    self._check_health(handle, now, resumed_at)
                     self._maybe_restart(handle, now)
                 except Exception:
                     _log.exception("сбой наблюдения за воркером %s", handle.spec.name)
@@ -1056,19 +1456,29 @@ class WorkerManager:
         with handle.lock:
             expired = [call for call in handle.pending.values() if call.deadline <= now]
             for call in expired:
-                handle.pending.pop(call.id, None)
+                # Отмена ожидания не доказывает остановку обработчика. Владение
+                # shared memory сохраняется до ответа или потери процесса.
+                call.deadline = float("inf")
+                call.cancel_requested = True
+                if not call.sent:
+                    handle.pending.pop(call.id, None)
         for call in expired:
-            call.release()
-            if not call.future.done():
-                call.future.set_exception(
-                    WorkerTimeoutError(
-                        f"{call.worker}.{call.method} did not answer in time",
-                    )
+            call.resolve(
+                error=WorkerTimeoutError(f"{call.worker}.{call.method} did not answer in time")
+            )
+            if call.trace is not None:
+                call.trace.mark(
+                    "rpc_failed",
+                    rpc_id=call.id,
+                    generation=call.generation,
+                    ok=False,
+                    lane=call.worker if call.worker in {"audio", "stt", "llm", "tts"} else "",
+                    segment_id=call.segment_id,
                 )
-            self._send(handle, Control(kind=ControlKind.CANCEL, request_id=call.id))
+            self._stop_call(handle, call)
             _log.warning("вызов %s.%s не уложился в таймаут", call.worker, call.method)
 
-    def _check_health(self, handle: _Handle, now: float) -> None:
+    def _check_health(self, handle: _Handle, now: float, resumed_at: float) -> None:
         """Notice a worker that died or stopped answering its heartbeat."""
         with handle.lock:
             if handle.stopping or handle.status not in {
@@ -1078,29 +1488,42 @@ class WorkerManager:
                 return
             process = handle.process
             last_beat = handle.last_beat
+            generation = handle.generation
             ready = handle.status is WorkerStatus.READY
             timeout = handle.spec.heartbeat_timeout
+            interval = handle.spec.heartbeat_interval
 
         if process is None:
             return
         if not process.is_alive():
-            self._worker_died(handle, exit_code=process.exitcode, reason="процесс завершился")
+            self._worker_died(
+                handle,
+                exit_code=process.exitcode,
+                reason="процесс завершился",
+                generation=generation,
+            )
             return
-        if ready and last_beat and now - last_beat > timeout:
+        if ready and last_beat and now - last_beat > timeout and now - resumed_at >= interval:
             _log.warning(
                 "воркер %s молчит %.1f с, считаем зависшим",
                 handle.spec.name,
                 now - last_beat,
             )
-            self._terminate(handle)
-            self._worker_died(handle, exit_code=process.exitcode, reason="нет отклика")
+            self._worker_died(
+                handle, exit_code=process.exitcode, reason="нет отклика", generation=generation
+            )
 
-    def _worker_died(self, handle: _Handle, *, exit_code: int | None, reason: str) -> None:
+    def _worker_died(
+        self, handle: _Handle, *, exit_code: int | None, reason: str, generation: int | None = None
+    ) -> None:
         """Common path for a crash, a hang and an unrequested exit."""
         name = handle.spec.name
         spec = handle.spec
         now = time.monotonic()
         with handle.lock:
+            if generation is not None and handle.generation != generation:
+                return
+            generation = handle.generation
             if handle.status in {WorkerStatus.RESTARTING, WorkerStatus.STOPPED}:
                 return
             handle.restart_history.append(now)
@@ -1112,15 +1535,25 @@ class WorkerManager:
             handle.restarts += 1
             handle.error = reason
             handle.status = WorkerStatus.RESTARTING
+            handle.stopping = True
 
+        if not self._terminate(handle, generation=generation):
+            # Без подтверждения смерти PCM принадлежит ещё живому процессу.
+            with handle.lock:
+                if handle.generation == generation:
+                    handle.status = WorkerStatus.FAILED
+            return
         lost = self._fail_pending(
             handle,
             lambda: WorkerCrashError(f"worker {name!r} died: {reason}"),
+            generation=generation,
         )
-        self._terminate(handle)
         with handle.lock:
+            if handle.generation != generation:
+                return
             handle.process = None
             handle.methods = ()
+            handle.stopping = False
         _log.error(
             "воркер %s аварийно завершился (%s, код %s), потеряно вызовов: %d",
             name,
@@ -1128,12 +1561,17 @@ class WorkerManager:
             exit_code,
             lost,
         )
+        with handle.lock:
+            if handle.generation != generation:
+                return
         self._bus.publish(
             WorkerCrashed(worker=name, exit_code=exit_code, error=reason, restarts=attempt)
         )
 
         if attempt > spec.max_restarts:
             with handle.lock:
+                if handle.generation != generation:
+                    return
                 handle.status = WorkerStatus.FAILED
                 handle.restart_at = None
             _log.error(
@@ -1146,6 +1584,8 @@ class WorkerManager:
 
         delay = min(spec.restart_delay * (2 ** (attempt - 1)), spec.max_restart_delay)
         with handle.lock:
+            if handle.generation != generation:
+                return
             handle.restart_at = now + delay
             handle.restart_reason = reason
         _log.info("воркер %s будет перезапущен через %.1f с (попытка %d)", name, delay, attempt)
@@ -1153,7 +1593,8 @@ class WorkerManager:
     def _maybe_restart(self, handle: _Handle, now: float) -> None:
         """Perform a restart that came due."""
         with handle.lock:
-            if handle.status is not WorkerStatus.RESTARTING:
+            status = handle.status
+            if status is not WorkerStatus.RESTARTING:
                 return
             due = handle.restart_at
             if due is None or now < due:
@@ -1162,9 +1603,10 @@ class WorkerManager:
             attempt = len(handle.restart_history)
             reason = handle.restart_reason
             name = handle.spec.name
+            generation = handle.generation
 
         try:
-            self._spawn(handle)
+            self._spawn(handle, expected_generation=generation)
         except WorkerStartError as exc:
             _log.error("перезапуск воркера %s не удался: %s", name, exc)
             delay = min(
@@ -1172,6 +1614,8 @@ class WorkerManager:
                 handle.spec.max_restart_delay,
             )
             with handle.lock:
+                if handle.generation != generation + 1 or handle.status is not WorkerStatus.FAILED:
+                    return
                 if attempt >= handle.spec.max_restarts:
                     handle.status = WorkerStatus.FAILED
                     handle.error = str(exc)
@@ -1179,6 +1623,9 @@ class WorkerManager:
                     handle.status = WorkerStatus.RESTARTING
                     handle.restart_at = time.monotonic() + delay
             return
+        with handle.lock:
+            if handle.generation != generation + 1 or handle.status is not WorkerStatus.READY:
+                return
         self._bus.publish(WorkerRestarted(worker=name, attempt=attempt, reason=reason))
         _log.info("воркер %s перезапущен (попытка %d)", name, attempt)
 
@@ -1239,7 +1686,12 @@ class WorkerManager:
         restarted = 0
         for name in self.names:
             handle = self._handles[name]
-            if handle.spec.restart_scope != scope:
+            h_scope = handle.spec.restart_scope
+            matches = h_scope == scope or (
+                getattr(scope, "value", str(scope)) == "wake"
+                and getattr(h_scope, "value", str(h_scope)) == "audio"
+            )
+            if not matches:
                 continue
             if handle.status is WorkerStatus.READY:
                 with contextlib.suppress(WorkerError):
@@ -1297,6 +1749,15 @@ class WorkerManager:
         """Whether a worker is up and answering, without raising for unknown ones."""
         handle = self._handles.get(name)
         return handle is not None and handle.status is WorkerStatus.READY
+
+    def worker_generation(self, name: str) -> int | None:
+        """Подтверждённая READY-инкарнация для ограниченного транспорта PCM."""
+        with self._lock:
+            handle = self._handles.get(name)
+        if handle is None:
+            return None
+        with handle.lock:
+            return handle.generation if handle.status is WorkerStatus.READY else None
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Stop every worker and release the job object. Idempotent.
@@ -1359,10 +1820,10 @@ def install_workers(app: AyrisApp) -> WorkerManager:
     # and a worker child must not drag the whole lifecycle module into its process.
     from ayris.core.app import Component, LifecycleStage
     from ayris.core.config import RestartScope
-    from ayris.core.events import ConfigChanged
+    from ayris.core.events import CancelRequested, ConfigChanged
     from ayris.workers.registry import event_translator, plan_workers
 
-    manager = WorkerManager(app.bus, log_dir=app.paths.logs_dir)
+    manager = WorkerManager(app.bus, log_dir=app.paths.logs_dir, profile_root=app.paths.root)
 
     def _log_configure(name: str, future: Future[Any]) -> None:
         exc = future.exception()
@@ -1405,6 +1866,14 @@ def install_workers(app: AyrisApp) -> WorkerManager:
 
     unsub_config = app.bus.subscribe(ConfigChanged, _on_settings_changed, weak=False)
 
+    def _on_cancel(event: CancelRequested) -> None:
+        if event.scope.active:
+            manager.cancel_scope(event.scope)
+        else:
+            manager.cancel_all()
+
+    unsub_cancel = app.bus.subscribe(CancelRequested, _on_cancel, weak=False)
+
     def _bring_up() -> None:
         """Build the plan and start the autostart workers. Runs off the caller."""
         try:
@@ -1437,6 +1906,7 @@ def install_workers(app: AyrisApp) -> WorkerManager:
 
     def stop() -> None:
         unsub_config()
+        unsub_cancel()
         manager.shutdown()
 
     app.add_component(

@@ -26,6 +26,7 @@ stays testable anywhere.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sys
@@ -40,6 +41,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
+from ayris.audio.aec import AecSettings, EchoCanceller
 from ayris.audio.devices import (
     AudioBackend,
     AudioDevice,
@@ -62,6 +64,7 @@ __all__ = [
     "CaptureSettings",
     "CaptureState",
     "CaptureStats",
+    "CapturedFrame",
     "Resampler",
     "apply_gain",
     "downmix",
@@ -157,6 +160,7 @@ class CaptureSettings:
     mute_stops_stream: bool = False
     device_poll_sec: float = 1.5
     limiter: bool = True
+    raw: bool = False
 
     @property
     def frame_samples(self) -> int:
@@ -180,6 +184,8 @@ class CaptureStats:
     overflows: int = 0
     buffered_ms: int = 0
     level: AudioLevel = field(default_factory=AudioLevel)
+    input_level: AudioLevel = field(default_factory=AudioLevel)
+    input_silence_ms: int = 0
 
 
 def _ignore_level(_level: AudioLevel) -> None:
@@ -199,6 +205,21 @@ def _ignore_frames(_pcm: bytes) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class CapturedFrame:
+    """Нормализованный блок и его время до AEC holdback."""
+
+    pcm: bytes
+    timestamp: float
+    received_at: float
+    generation: int
+    revision: int
+    position: int
+    sample_rate: int = TARGET_SAMPLE_RATE
+    discontinuity: bool = False
+    aec_trustworthy: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class CaptureCallbacks:
     """Where the pipeline reports to.
 
@@ -215,6 +236,8 @@ class CaptureCallbacks:
     on_devices: Callable[[DeviceChange], None] = _ignore_devices
     #: Every normalised block, for VAD and wake word (tasks 08 and 09).
     on_frames: Callable[[bytes], None] = _ignore_frames
+    #: Worker uses metadata to reject old held frames after a gate/context change.
+    on_timed_frames: Callable[[CapturedFrame], None] | None = None
 
 
 # ------------------------------------------------------------------------ dsp
@@ -403,6 +426,15 @@ class Resampler:
         self._tail = array("h")
         self._phase = 0.0
 
+    @property
+    def next_offset(self) -> float:
+        """Время первого следующего output sample относительно нового input block."""
+        if self.passthrough:
+            return 0.0
+        if self._factor:
+            return -len(self._carry) / self._source_rate
+        return (self._phase - len(self._tail)) / self._source_rate
+
     def process(self, pcm: bytes | bytearray | memoryview) -> bytes:
         """Resample one block."""
         if self.passthrough:
@@ -466,13 +498,15 @@ def write_wav(path: Path, pcm: bytes, sample_rate: int = TARGET_SAMPLE_RATE) -> 
 class _WavRecorder:
     """Incremental WAV writer used for the debug dump."""
 
-    __slots__ = ("_frames", "_handle", "_path", "_sample_rate")
+    __slots__ = ("_blocks", "_frames", "_handle", "_path", "_sample_rate", "_untimed_frames")
 
     def __init__(self, path: Path, sample_rate: int) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._path = path
         self._sample_rate = sample_rate
         self._frames = 0
+        self._untimed_frames = 0
+        self._blocks: list[dict[str, int | float | bool | None]] = []
         self._handle = wave.open(str(path), "wb")  # noqa: SIM115 - closed by ``close``
         self._handle.setnchannels(1)
         self._handle.setsampwidth(SAMPLE_WIDTH)
@@ -488,14 +522,48 @@ class _WavRecorder:
         """How much audio has been written so far."""
         return self._frames * 1000 // self._sample_rate
 
-    def write(self, pcm: bytes) -> None:
+    def write(
+        self,
+        pcm: bytes,
+        *,
+        timestamp: float | None = None,
+        generation: int = 0,
+        revision: int = 0,
+        discontinuity: bool = False,
+    ) -> None:
         """Append a block."""
+        count = len(pcm) // SAMPLE_WIDTH
+        if not count:
+            return
         self._handle.writeframes(pcm)
-        self._frames += len(pcm) // SAMPLE_WIDTH
+        timed = timestamp is not None and math.isfinite(timestamp)
+        if not timed:
+            self._untimed_frames += count
+        self._blocks.append(
+            {
+                "offset_frames": self._frames,
+                "frames": count,
+                "timestamp": timestamp if timed else None,
+                "generation": generation,
+                "revision": revision,
+                "discontinuity": discontinuity,
+            }
+        )
+        self._frames += count
 
     def close(self) -> Path:
         """Finish the file and return its path."""
         self._handle.close()
+        timing = {
+            "clock": "perf_counter",
+            "sample_rate": self._sample_rate,
+            "frames": self._frames,
+            "untimed_frames": self._untimed_frames,
+            "blocks": self._blocks,
+        }
+        self._path.with_suffix(".timing.json").write_text(
+            json.dumps(timing, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+        )
         return self._path
 
 
@@ -546,6 +614,36 @@ class _StreamState:
     device: AudioDevice
     channels: int
     resampler: Resampler = field(default_factory=lambda: Resampler(1, 1))
+    revision: int = -1
+    input_end: float = 0.0
+    pending: bytes = b""
+    pending_time: float = 0.0
+    pending_received: float = 0.0
+    pending_discontinuity: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedBlock:
+    pcm: bytes
+    timestamp: float
+    received_at: float
+    generation: int
+    revision: int
+    discontinuity: bool
+
+
+class _InputCallback:
+    """Совместим с двухаргументными backend/fakes; timestamps опциональны."""
+
+    def __init__(self, capture: AudioCapture, generation: int) -> None:
+        self.capture = capture
+        self.generation = generation
+
+    def __call__(self, pcm: bytes, overflowed: bool) -> None:
+        self.timed(pcm, overflowed, float("nan"))
+
+    def timed(self, pcm: bytes, overflowed: bool, timestamp: float) -> None:
+        self.capture._on_block(pcm, overflowed, timestamp, self.generation)
 
 
 class AudioCapture:
@@ -564,11 +662,18 @@ class AudioCapture:
 
     __slots__ = (
         "_accumulator",
+        "_aec",
         "_backend",
         "_blocks",
         "_callbacks",
         "_devices",
+        "_discontinuity",
         "_dropped",
+        "_generation",
+        "_input_accumulator",
+        "_input_recorder",
+        "_input_silent_frames",
+        "_last_input_level",
         "_last_level",
         "_lock",
         "_max_blocks",
@@ -578,6 +683,7 @@ class AudioCapture:
         "_pending",
         "_processor",
         "_recorder",
+        "_revision",
         "_ring",
         "_seen_blocks",
         "_settings",
@@ -593,10 +699,14 @@ class AudioCapture:
         *,
         backend: AudioBackend | None = None,
         callbacks: CaptureCallbacks | None = None,
+        aec: EchoCanceller | None = None,
     ) -> None:
         self._settings = settings or CaptureSettings()
         self._backend: AudioBackend = backend if backend is not None else SoundDeviceBackend()
         self._callbacks = callbacks or CaptureCallbacks()
+        self._aec = aec
+        self._generation = self._revision = 0
+        self._discontinuity = False
         self._ring = RingBuffer(
             seconds=self._settings.buffer_seconds,
             sample_rate=self._settings.sample_rate,
@@ -605,7 +715,7 @@ class AudioCapture:
         # the processing thread, short enough that recovery does not replay
         # stale audio.
         self._max_blocks = max(8, 2000 // max(1, self._settings.frame_ms))
-        self._blocks: deque[bytes] = deque()
+        self._blocks: deque[_CapturedBlock] = deque()
         self._lock = threading.RLock()
         self._pending = threading.Event()
         self._stopping = threading.Event()
@@ -615,8 +725,12 @@ class AudioCapture:
         self._monitor: threading.Thread | None = None
         self._muted = False
         self._recorder: _WavRecorder | None = None
+        self._input_recorder: _WavRecorder | None = None
         self._devices: tuple[AudioDevice, ...] = ()
         self._accumulator = _LevelAccumulator()
+        self._input_accumulator = _LevelAccumulator()
+        self._input_silent_frames = 0
+        self._last_input_level = AudioLevel()
         self._last_level = AudioLevel()
         self._dropped = 0
         self._overflows = 0
@@ -624,6 +738,24 @@ class AudioCapture:
         self._watchdog = -1
 
     # ----------------------------------------------------------------- state
+
+    @property
+    def generation(self) -> int:
+        """Номер физического stream; читается без lock в detection callback."""
+        return self._generation
+
+    def accepts(self, frame: CapturedFrame) -> bool:
+        """Отсечь уже выданный блок после смены stream/config, без capture lock.
+
+        Detection вызывает это под своим lock. Брать здесь capture lock нельзя:
+        уведомления устройства могут идти в обратном порядке.
+        """
+        return frame.generation == self._generation and frame.revision == self._revision
+
+    @property
+    def detection_ready(self) -> bool:
+        """Snapshot без lock: detection уже держит lock противоположного порядка."""
+        return self._state is CaptureState.RUNNING and not self._muted
 
     @property
     def state(self) -> CaptureState:
@@ -639,9 +771,8 @@ class AudioCapture:
 
     @property
     def settings(self) -> CaptureSettings:
-        """Configuration in force."""
-        with self._lock:
-            return self._settings
+        """Immutable snapshot; detection callbacks must not take capture's lock."""
+        return self._settings
 
     @property
     def device(self) -> AudioDevice | None:
@@ -677,6 +808,8 @@ class AudioCapture:
                 overflows=self._overflows,
                 buffered_ms=self._ring.available_ms,
                 level=self._last_level,
+                input_level=self._last_input_level,
+                input_silence_ms=self._input_silent_frames * 1000 // self._settings.sample_rate,
             )
 
     # --------------------------------------------------------------- control
@@ -760,6 +893,11 @@ class AudioCapture:
             if self._muted == muted:
                 return
             self._muted = muted
+            self._revision += 1
+            self._blocks.clear()
+            self._discontinuity = True
+            if self._aec is not None:
+                self._aec.reset("capture_mute_changed")
             if not self._settings.mute_stops_stream or self._state is not CaptureState.RUNNING:
                 return
             if muted:
@@ -804,9 +942,14 @@ class AudioCapture:
         with self._lock:
             self._settings = replace(self._settings, gain=gain)
 
-    def configure(self, settings: CaptureSettings) -> None:
+    def configure(self, settings: CaptureSettings, *, aec: AecSettings | None = None) -> None:
         """Apply a new configuration, re-opening the stream only if needed."""
         with self._lock:
+            self._revision += 1
+            self._blocks.clear()
+            self._discontinuity = True
+            if aec is not None and self._aec is not None:
+                self._aec.configure(aec)
             previous = self._settings
             self._settings = settings
             if settings.buffer_seconds != previous.buffer_seconds or (
@@ -821,6 +964,7 @@ class AudioCapture:
                 settings.device != previous.device
                 or settings.sample_rate != previous.sample_rate
                 or settings.frame_ms != previous.frame_ms
+                or settings.raw != previous.raw
             )
             if reopen and self._state is CaptureState.RUNNING:
                 self._close()
@@ -885,31 +1029,53 @@ class AudioCapture:
         pcm = self._ring.read_last(ms=ms) if ms is not None else self._ring.snapshot()
         return write_wav(path, pcm, self._settings.sample_rate)
 
-    def start_recording(self, path: Path, *, pre_roll_ms: int | None = None) -> Path:
+    def start_recording(
+        self, path: Path, *, pre_roll_ms: int | None = None, input_path: Path | None = None
+    ) -> Path:
         """Record everything captured from now on into a WAV file.
 
         Args:
             path: Destination file.
             pre_roll_ms: Audio from the ring buffer to prepend, so a recording
                 started by hand still contains the phrase that prompted it.
+            input_path: Optional paired mono WAV before AEC and gain, with the
+                same sample times. Pairing requires zero pre-roll.
 
         Returns:
             The path being written.
         """
+        if input_path is not None and (pre_roll_ms or input_path.resolve() == path.resolve()):
+            raise AudioError("Paired recordings require distinct paths and zero pre-roll")
         with self._lock:
             self.stop_recording()
             recorder = _WavRecorder(path, self._settings.sample_rate)
+            try:
+                input_recorder = (
+                    _WavRecorder(input_path, self._settings.sample_rate)
+                    if input_path is not None
+                    else None
+                )
+            except Exception:
+                recorder.close()
+                raise
             if pre_roll_ms:
                 recorder.write(self._ring.read_last(ms=pre_roll_ms))
             self._recorder = recorder
+            self._input_recorder = input_recorder
             return recorder.path
 
     def stop_recording(self) -> Path | None:
         """Finish the WAV file started by :meth:`start_recording`."""
         with self._lock:
             recorder = self._recorder
+            input_recorder = self._input_recorder
             self._recorder = None
-        return recorder.close() if recorder is not None else None
+            self._input_recorder = None
+        try:
+            return recorder.close() if recorder is not None else None
+        finally:
+            if input_recorder is not None:
+                input_recorder.close()
 
     @property
     def recording(self) -> Path | None:
@@ -947,7 +1113,7 @@ class AudioCapture:
             self._backend,
             settings.device,
             direction=DeviceDirection.INPUT,
-            fallback=fallback,
+            fallback=fallback and not settings.raw,
         )
         rate, channels = self._negotiate(device, settings)
         request = StreamRequest(
@@ -955,9 +1121,18 @@ class AudioCapture:
             sample_rate=rate,
             channels=channels,
             block_frames=max(1, rate * settings.frame_ms // 1000),
+            raw=settings.raw,
         )
         self._blocks.clear()
-        stream = self._backend.open_input_stream(request, self._on_block)
+        self._generation += 1
+        self._discontinuity = True
+        self._input_silent_frames = 0
+        self._input_accumulator = _LevelAccumulator()
+        self._last_input_level = AudioLevel()
+        if self._aec is not None:
+            self._aec.reset("capture_open")
+        callback = _InputCallback(self, self._generation)
+        stream = self._backend.open_input_stream(request, callback)
         state = _StreamState(
             stream=stream,
             device=device,
@@ -998,12 +1173,15 @@ class AudioCapture:
             (native, 1),
             (native, channels),
         ]
+        if settings.raw:
+            candidates = [(native, min(channels, 2))]
         for rate, count in candidates:
             request = StreamRequest(
                 device_index=device.index,
                 sample_rate=rate,
                 channels=count,
                 block_frames=max(1, rate * settings.frame_ms // 1000),
+                raw=settings.raw,
             )
             if self._backend.supports_rate(request):
                 if rate != settings.sample_rate or count != 1:
@@ -1023,12 +1201,22 @@ class AudioCapture:
         """Close the open stream, if any.  Lock held."""
         state = self._stream
         self._stream = None
+        self._generation += 1
+        self._blocks.clear()
+        if self._aec is not None:
+            self._aec.reset("capture_close")
         if state is None:
             return
         state.stream.stop()
         state.stream.close()
 
-    def _on_block(self, pcm: bytes, overflowed: bool) -> None:
+    def _on_block(
+        self,
+        pcm: bytes,
+        overflowed: bool,
+        timestamp: float = float("nan"),
+        generation: int | None = None,
+    ) -> None:
         """Receive one block from the device.
 
         Runs on PortAudio's real-time thread.  Everything in here is O(1) and
@@ -1036,12 +1224,25 @@ class AudioCapture:
         GIL, and the counters have a single writer.  No logging, no allocation
         beyond the block itself, no IPC - see the module docstring.
         """
+        if generation is not None and generation != self._generation:
+            return
         if overflowed:
             self._overflows += 1
         if len(self._blocks) >= self._max_blocks:
             self._dropped += 1
+            self._discontinuity = True
             return
-        self._blocks.append(pcm)
+        self._blocks.append(
+            _CapturedBlock(
+                pcm,
+                timestamp,
+                time.perf_counter(),
+                self._generation,
+                self._revision,
+                overflowed or self._discontinuity,
+            )
+        )
+        self._discontinuity = False
         self._seen_blocks += 1
         self._pending.set()
 
@@ -1049,7 +1250,7 @@ class AudioCapture:
         """Drain captured blocks and publish levels."""
         interval = max(0.005, self._settings.level_interval_ms / 1000.0)
         while not self._stopping.is_set():
-            self._pending.wait(interval)
+            self._pending.wait(min(interval, 0.01) if self._blocks else interval)
             self._pending.clear()
             try:
                 self._drain()
@@ -1059,40 +1260,130 @@ class AudioCapture:
 
     def _drain(self) -> None:
         """Process every queued block."""
+        if self._aec is not None and self.muted:
+            self._aec.drain_render()
         while True:
+            try:
+                raw = self._blocks[0]
+            except IndexError:
+                return
+            holdback = self._aec.holdback_seconds if self._aec is not None else 0.0
+            if holdback and time.perf_counter() < raw.received_at + holdback:
+                return
             try:
                 raw = self._blocks.popleft()
             except IndexError:
                 return
             self._handle_block(raw)
 
-    def _handle_block(self, raw: bytes) -> None:
+    def _handle_block(self, raw: _CapturedBlock) -> None:
         """Normalise one device block and hand it to the consumers."""
         with self._lock:
             stream = self._stream
             settings = self._settings
             muted = self._muted
             recorder = self._recorder
-        if stream is None:
+            input_recorder = self._input_recorder
+        if stream is None or raw.generation != self._generation or raw.revision != self._revision:
             return
 
-        mono = downmix(raw, stream.channels)
+        reset_input = raw.discontinuity or stream.revision != raw.revision
+        if stream.input_end:
+            reset_input |= math.isfinite(raw.timestamp) != math.isfinite(stream.input_end)
+        if stream.input_end and math.isfinite(raw.timestamp):
+            reset_input |= abs(raw.timestamp - stream.input_end) > 0.002
+        if reset_input:
+            stream.resampler.reset()
+            stream.pending = b""
+        discontinuity = reset_input or stream.pending_discontinuity
+        stream.revision = raw.revision
+        timestamp = raw.timestamp + stream.resampler.next_offset
+        received_at = raw.received_at
+        stream.input_end = raw.timestamp + len(raw.pcm) / (
+            stream.stream.sample_rate * stream.channels * SAMPLE_WIDTH
+        )
+        mono = downmix(raw.pcm, stream.channels)
         pcm = stream.resampler.process(mono)
+        if stream.pending:
+            pcm = stream.pending + pcm
+            timestamp = stream.pending_time
+            received_at = stream.pending_received
+            stream.pending = b""
+        if self._aec is not None and self._aec.holdback_seconds:
+            # 44.1 кГц и произвольные callback sizes не кратны 160 samples.
+            # Carry принадлежит capture stream/revision, не DSP: ни потерь,
+            # ни сдвига timestamp, ни постоянного сброса AEC на коротком хвосте.
+            complete = len(pcm) // 320 * 320
+            stream.pending = pcm[complete:]
+            stream.pending_time = timestamp + complete / 32000
+            stream.pending_received = raw.received_at if complete else received_at
+            pcm = pcm[:complete]
         if not pcm:
+            stream.pending_discontinuity = discontinuity
             return
+        stream.pending_discontinuity = False
+        aec_trustworthy = False
+        input_pcm = bytes(len(pcm)) if muted else pcm
+        input_level = pcm_level(input_pcm)
         if muted:
             pcm = bytes(len(pcm))
             level = AudioLevel()
         else:
+            if self._aec is not None:
+                snapshot = getattr(stream.stream, "route_snapshot", None)
+                self._aec.set_capture_route(snapshot() if snapshot is not None else None)
+                processed = self._aec.process_frame(pcm, timestamp, discontinuity)
+                pcm = processed.pcm
+                aec_trustworthy = processed.trustworthy
             pcm = apply_gain(pcm, settings.gain, limiter=settings.limiter)
             level = pcm_level(pcm)
 
-        self._ring.write(pcm)
-        if recorder is not None:
-            recorder.write(pcm)
         with self._lock:
+            if stream is not self._stream or raw.revision != self._revision:
+                return
+            self._ring.write(pcm)
+            position = self._ring.position
+            if recorder is not None and recorder is self._recorder:
+                recorder.write(
+                    pcm,
+                    timestamp=timestamp,
+                    generation=raw.generation,
+                    revision=raw.revision,
+                    discontinuity=discontinuity,
+                )
             self._accumulator.add(level, len(pcm) // SAMPLE_WIDTH)
-        self._callbacks.on_frames(pcm)
+            self._input_accumulator.add(input_level, len(pcm) // SAMPLE_WIDTH)
+            self._input_silent_frames = (
+                self._input_silent_frames + len(pcm) // SAMPLE_WIDTH
+                if not muted and input_level.peak <= 1 / _FULL_SCALE
+                else 0
+            )
+            if input_recorder is not None and input_recorder is self._input_recorder:
+                input_recorder.write(
+                    input_pcm,
+                    timestamp=timestamp,
+                    generation=raw.generation,
+                    revision=raw.revision,
+                    discontinuity=discontinuity,
+                )
+        # Не держать capture lock: worker берёт detect lock, а control может
+        # держать detect lock, обращаясь к capture. Проверка generation у worker.
+        if self._callbacks.on_timed_frames is not None:
+            self._callbacks.on_timed_frames(
+                CapturedFrame(
+                    pcm,
+                    timestamp,
+                    received_at,
+                    raw.generation,
+                    raw.revision,
+                    position,
+                    settings.sample_rate,
+                    discontinuity=discontinuity,
+                    aec_trustworthy=aec_trustworthy,
+                )
+            )
+        else:
+            self._callbacks.on_frames(pcm)
 
     def _publish_level(self) -> None:
         """Emit the aggregated level, at most once per interval."""
@@ -1105,6 +1396,7 @@ class AudioCapture:
                 return
             self._accumulator.deadline = now + interval
             level = self._accumulator.take()
+            self._last_input_level = self._input_accumulator.take()
             if level == self._last_level and level.rms == 0.0 and level.peak == 0.0:
                 # Do not spam the bus with silence once the meter has settled.
                 return

@@ -35,6 +35,7 @@ import pytest
 from ayris.nlu.normalize import (
     DEFAULT_ADDRESS_FORMS,
     FILLER_WORDS,
+    TEXT_ADDRESS_FORMS,
     NormalizedText,
     fold_letters,
     fold_yo,
@@ -89,6 +90,14 @@ class TestAddress:
 
     def test_custom_address_forms(self) -> None:
         assert normalize("компьютер, стоп", address_forms=("компьютер",)).text == "стоп"
+
+    def test_stt_alias_does_not_expand_acoustic_address_forms(self) -> None:
+        assert "айрид" not in DEFAULT_ADDRESS_FORMS
+        assert normalize("айрид открой браузер").text == "айрид открой браузер"
+        assert (
+            normalize("айрид открой браузер", address_forms=TEXT_ADDRESS_FORMS).text
+            == "открой браузер"
+        )
 
     def test_strip_address_is_a_noop_without_a_form(self) -> None:
         assert strip_address(("открой", "браузер")) == ("открой", "браузер")

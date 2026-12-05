@@ -25,6 +25,7 @@ from ayris.core.events import (
     OnlineStatusChanged,
 )
 from ayris.core.models import JsonObject
+from ayris.core.request_scope import RequestScope
 from ayris.core.secrets import SecretsStore, reset_secrets
 from ayris.nlu.llm import catalog
 from ayris.nlu.llm.base import (
@@ -262,7 +263,9 @@ class FakeContext:
     def check_cancelled(self) -> None:
         return None
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
+    def emit(
+        self, kind: str, payload: JsonObject | None = None, *, scope: RequestScope | None = None
+    ) -> None:
         self.events.append((kind, dict(payload or {})))
 
     def logger(self, suffix: str = "") -> Any:
@@ -914,7 +917,50 @@ class TestWorkerStreaming:
         assert [s["text"] for s in sentences] == ["Привет всем.", "Как дела сегодня."]
         assert sentences[-1]["final"] is True
         assert reply["usage"]["prompt_tokens"] == 11
+        assert reply["model"] == "gw"
+        assert reply["usage"]["model"] == "gw"
         worker.on_stop()
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite"),
+            ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
+        ],
+    )
+    def test_stream_records_model_selected_during_request(self, before: str, after: str) -> None:
+        class SwitchingClient(ScriptedDeltaClient):
+            model = before
+
+            def stream(
+                self,
+                messages: Sequence[LlmMessage],
+                tools: Sequence[LlmTool] = (),
+                *,
+                temperature: float | None = None,
+                max_tokens: int | None = None,
+                cancel: Callable[[], bool] | None = None,
+            ) -> Iterator[LlmDelta]:
+                self.model = after
+                yield from super().stream(
+                    messages, tools, temperature=temperature, max_tokens=max_tokens, cancel=cancel
+                )
+
+        client = SwitchingClient(
+            [
+                LlmTextDelta(text="Готово."),
+                LlmUsageDelta(usage=LlmUsage(prompt_tokens=11, completion_tokens=5)),
+                LlmDoneDelta(finish_reason=FinishReason.STOP),
+            ]
+        )
+        worker = make_worker({"provider": "gemini", "model": before}, client=client)
+        try:
+            reply = worker.chat({"messages": [{"role": "user", "content": "проверка"}]})
+            assert reply["model"] == after
+            assert reply["usage"]["model"] == after
+            assert ctx(worker).events_of("usage")[-1]["model"] == after
+        finally:
+            worker.on_stop()
 
     def test_cancelled_stream_skips_the_tail(self) -> None:
         deltas: list[LlmDelta] = [

@@ -76,6 +76,7 @@ from ayris.core.events import (
     MacroStarted,
 )
 from ayris.core.models import ExecutionResult, VariableScope
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -273,6 +274,53 @@ def engines(registry: FakeRegistry, bus: EventBus) -> Iterator[Callable[..., Mac
 def engine(engines) -> MacroEngine:
     """The ordinary engine: real threads, the test's bus, everything else at its default."""
     return engines()
+
+
+class TestRequestOwnership:
+    def test_parent_cancel_stops_only_its_macro(self, engines, registry, bus) -> None:
+        release = threading.Event()
+        registry.hold["Held"] = release
+        engine = engines()
+        parent = RequestLifetime(RequestScope("A", 1))
+        other = RequestLifetime(RequestScope("B", 2))
+        with bind_lifetime(parent):
+            first = engine.start(command(block("Held"), block("Never"), name="A"), request_id="A")
+        try:
+            assert registry.started.wait(GIVE_UP_S)
+            with bind_lifetime(other):
+                report = engine.run(command(block("Other"), name="B"), request_id="B")
+            assert report.ok
+            parent.cancel()
+            bus.publish(CancelRequested(reason="повторная отмена A", scope=parent.scope))
+            assert first.lifetime.cancelled
+            assert not other.cancelled
+            release.set()
+            first.wait(GIVE_UP_S)
+            assert first.report is not None
+            assert first.report.outcome is RunOutcome.CANCELLED
+            assert "Never" not in registry.names
+            assert "Other" in registry.names
+        finally:
+            release.set()
+
+    @pytest.mark.parametrize("wait", [False, True])
+    def test_nested_command_inherits_scope(self, wait: bool, engines, heard) -> None:
+        table = {"Вложенная": command(block("Inner"), name="Вложенная")}
+        engine = engines(library=table.get)
+        scope = RequestScope("nested", 9)
+        with bind_lifetime(RequestLifetime(scope)):
+            report = engine.run(
+                command(
+                    block("CallCommand", command="Вложенная", wait=wait),
+                    name="Внешняя",
+                ),
+                request_id=scope.session_id,
+            )
+        assert report.ok
+        engine.shutdown()
+        started = heard.of(MacroStarted)
+        assert [event.command for event in started] == ["Внешняя", "Вложенная"]
+        assert all(event.scope == scope for event in started)
 
 
 class TestSectionTwentyTwoExamples:

@@ -60,6 +60,7 @@ from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import Table
 from tomlkit.toml_document import TOMLDocument
 
+from ayris.audio.endpointing import EndpointProfile, EndpointRules, endpoint_rules
 from ayris.core.errors import ConfigError
 from ayris.core.paths import get_paths
 from ayris.utils.logger import LogLevel, get_logger
@@ -531,7 +532,10 @@ class TtsConfig(ConfigSection):
     )
     interrupt_on_speech: bool = Field(
         default=True,
-        description="Прерывать озвучку, если пользователь начал говорить",
+        description=(
+            "Совместимость старых настроек: голосовое прерывание временно отключено "
+            "для защиты от эха; озвучку можно прервать кнопкой разговора"
+        ),
     )
     cache_size_mb: int = Field(
         default=64,
@@ -688,21 +692,56 @@ class AudioInputConfig(ConfigSection):
         le=3,
         description="Агрессивность WebRTC VAD: 0 — мягко, 3 — жёстко",
     )
+    endpoint_profile: EndpointProfile = Field(
+        default="normal",
+        description="Окончание реплики: короткая команда, обычная речь, диктовка или свои пороги",
+    )
     silence_ms: int = Field(
         default=800,
         ge=200,
         le=5000,
-        description="Тишина такой длины считается концом фразы",
+        description="Пауза конца фразы для профиля «Свой», мс",
     )
     max_utterance_sec: float = Field(
         default=30.0,
         ge=2.0,
         le=120.0,
-        description="Максимальная длина одной фразы",
+        description="Максимальная длина фразы для профиля «Свой», с",
     )
     denoise: Literal["off", "rnnoise", "spectral"] = Field(
         default="rnnoise",
         description="Шумоподавление на входе",
+        json_schema_extra=_restart(RestartScope.AUDIO),
+    )
+    aec: Literal["off", "speex", "webrtc"] = Field(
+        default="off",
+        description="Экспериментальная эхокомпенсация собственного TTS и музыки",
+        json_schema_extra=_restart(RestartScope.AUDIO),
+    )
+    driver_aec: Literal["unknown", "off", "on"] = Field(
+        default="unknown",
+        description="AEC устройства: программная AEC работает только при подтверждённом off",
+        json_schema_extra=_restart(RestartScope.AUDIO),
+    )
+    aec_filter_ms: int = Field(
+        default=256,
+        ge=64,
+        le=512,
+        description="Длина адаптивного фильтра AEC, мс",
+        json_schema_extra=_restart(RestartScope.AUDIO),
+    )
+    aec_alignment_ms: int = Field(
+        default=60,
+        ge=0,
+        le=120,
+        description="Запас совмещения оценки времени вывода с захватом, мс",
+        json_schema_extra=_restart(RestartScope.AUDIO),
+    )
+    aec_holdback_ms: int = Field(
+        default=100,
+        ge=20,
+        le=200,
+        description="Ожидание эталона вывода перед обработкой микрофона, мс",
         json_schema_extra=_restart(RestartScope.AUDIO),
     )
     noise_floor_db: float = Field(
@@ -711,6 +750,37 @@ class AudioInputConfig(ConfigSection):
         le=0.0,
         description="Уровень шума комнаты, определяется калибровкой микрофона",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_endpoint_profile(cls, value: Any) -> Any:
+        if (
+            isinstance(value, dict)
+            and "endpoint_profile" not in value
+            and (
+                value.get("silence_ms", 800) != 800 or value.get("max_utterance_sec", 30.0) != 30.0
+            )
+        ):
+            return {**value, "endpoint_profile": "custom"}
+        return value
+
+    @property
+    def endpoint_rules(self) -> EndpointRules:
+        return endpoint_rules(
+            self.endpoint_profile,
+            silence_ms=self.silence_ms,
+            max_utterance_sec=self.max_utterance_sec,
+        )
+
+    @model_validator(mode="after")
+    def _aec_timing(self) -> AudioInputConfig:
+        if self.aec != "off" and self.sample_rate != 16000:
+            raise ValueError("Программная AEC требует 16000 Гц на входе обработки")
+        if self.aec_filter_ms < self.aec_alignment_ms + 32:
+            raise ValueError("Фильтр AEC должен превышать запас совмещения минимум на 32 мс")
+        if self.aec_holdback_ms < self.aec_alignment_ms + 20:
+            raise ValueError("Ожидание эталона AEC должно превышать совмещение минимум на 20 мс")
+        return self
 
 
 class VoiceConfig(ConfigSection):
@@ -802,7 +872,8 @@ class AiConfig(ConfigSection):
         description=(
             "Адрес сервера моделей: локального (Ollama, LM Studio) или, для "
             "провайдера «custom», базовый URL любого OpenAI-совместимого API "
-            "(например https://openrouter.ai/api/v1)"
+            "(например https://openrouter.ai/api/v1). Для Gemini можно указать "
+            "известный шлюз Ayris, пустое поле оставляет прямой адрес Google"
         ),
         json_schema_extra=_restart(RestartScope.LLM),
     )
@@ -1502,6 +1573,11 @@ class MediaActionsConfig(ConfigSection):
         default="ru.yandex.desktop.music",
         max_length=200,
         description="Идентификатор плеера в Windows; пусто — любой играющий",
+    )
+    token: str = Field(
+        default="",
+        max_length=500,
+        description="OAuth-токен Яндекс Музыки для прямого API-воспроизведения",
     )
     player_name: str = Field(
         default="Яндекс Музыка",
@@ -2857,8 +2933,8 @@ class ConfigManager:
         """
         with self._lock:
             target = settings if settings is not None else self._settings
-            self._settings = target
             save_settings(target, self._path)
+            self._settings = target
             self._remember_state()
 
     def apply(self, values: Mapping[str, Any]) -> ConfigChanged:
@@ -2893,9 +2969,9 @@ class ConfigManager:
             if not change:
                 return change
 
+            save_settings(candidate, self._path)
             self._settings = candidate
             self._pending.update(change.restart_scopes)
-            save_settings(candidate, self._path)
             self._remember_state()
 
         _log.info("Settings changed: %s", change.summary())

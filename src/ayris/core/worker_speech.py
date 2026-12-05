@@ -183,9 +183,16 @@ class WorkerPhraseSource:
         Never raises: a failure here must not take down the event handler that
         drives the whole voice loop.
         """
+        return self.for_segment(0)
+
+    def for_segment(self, segment_id: int) -> AudioBuffer | None:
+        """Fetch the PCM belonging to this event, never a newer utterance."""
         try:
             reply = self._manager.call_sync(
-                WorkerKind.AUDIO.value, "segment", timeout=_PHRASE_TIMEOUT_SEC
+                WorkerKind.AUDIO.value,
+                "segment",
+                {"segment_id": segment_id} if segment_id else {},
+                timeout=_PHRASE_TIMEOUT_SEC,
             )
         except (WorkerError, FutureTimeoutError) as exc:
             _log.warning("аудио-воркер не отдал фразу: %s", exc)

@@ -191,6 +191,8 @@ class WakeDetection:
             than one.  openWakeWord runs all its models on every frame, and
             dropping the rest would hide a variant with a low threshold behind a
             louder-scoring neighbour.
+        word_end_lag: Задержка финального Vosk-результата относительно конца
+            имени. Независимая проверка привязывается к слову, debounce — к кадру.
     """
 
     phrase: str
@@ -198,6 +200,8 @@ class WakeDetection:
     timestamp: float = 0.0
     engine: str = ""
     scores: Mapping[str, float] = field(default_factory=dict)
+    generation: int = 0
+    word_end_lag: float = 0.0
 
     def all_scores(self) -> Mapping[str, float]:
         """:attr:`scores` if the engine filled it, otherwise the winner alone."""

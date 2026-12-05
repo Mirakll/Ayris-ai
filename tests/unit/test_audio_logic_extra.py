@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import types
 from array import array
 from datetime import UTC, datetime, timedelta, timezone
@@ -328,12 +329,14 @@ class _FakeRawStream:
         self._active = active
         self._fail = fail
         self.on_write: Callable[[], None] | None = None
+        self.on_stop: Callable[[], None] | None = None
         self.started = 0
         self.stopped = 0
         self.aborted = 0
         self.closed = 0
         self.close_ignore_errors: bool | None = None
         self.abort_ignore_errors: bool | None = None
+        self.stop_ignore_errors: bool | None = None
         self.writes: list[bytes] = []
 
     @property
@@ -347,8 +350,11 @@ class _FakeRawStream:
         if "start" in self._fail:
             raise RuntimeError("не запускается")
 
-    def stop(self) -> None:
+    def stop(self, *, ignore_errors: bool = False) -> None:
         self.stopped += 1
+        self.stop_ignore_errors = ignore_errors
+        if self.on_stop is not None:
+            self.on_stop()
         if "stop" in self._fail:
             raise RuntimeError("не останавливается")
 
@@ -464,7 +470,7 @@ class TestSoundDeviceStream:
 
 
 class TestSoundDeviceOutput:
-    """Обёртка воспроизведения: запись, пропуск закрытого потока, abort."""
+    """Обёртка воспроизведения: запись, drain, пропуск закрытого потока, abort."""
 
     def test_it_exposes_the_negotiated_format(self) -> None:
         out = _SoundDeviceOutput(_FakeRawStream(), 48000, 2)
@@ -523,9 +529,9 @@ class TestSoundDeviceOutput:
 
     def test_stop_aborts_the_buffer(self) -> None:
         raw = _FakeRawStream()
-        _SoundDeviceOutput(raw, 48000, 2).stop()
+        assert _SoundDeviceOutput(raw, 48000, 2).stop() is True
         assert raw.aborted == 1
-        assert raw.abort_ignore_errors is True
+        assert raw.abort_ignore_errors is False
 
     def test_stop_is_a_noop_after_close(self) -> None:
         raw = _FakeRawStream()
@@ -536,20 +542,97 @@ class TestSoundDeviceOutput:
 
     def test_stop_swallows_a_device_error(self) -> None:
         raw = _FakeRawStream(fail=frozenset({"abort"}))
-        _SoundDeviceOutput(raw, 48000, 2).stop()
+        assert _SoundDeviceOutput(raw, 48000, 2).stop() is False
         assert raw.aborted == 1
 
-    def test_close_is_idempotent_and_ignores_errors(self) -> None:
+    def test_drain_plays_out_the_buffer_without_aborting_it(self) -> None:
+        raw = _FakeRawStream()
+        assert _SoundDeviceOutput(raw, 48000, 2).drain() is True
+        assert raw.stopped == 1
+        assert raw.stop_ignore_errors is False
+        assert raw.aborted == 0
+
+    def test_drain_reports_a_device_error(self) -> None:
+        raw = _FakeRawStream(fail=frozenset({"stop"}))
+        assert _SoundDeviceOutput(raw, 48000, 2).drain() is False
+        assert raw.stopped == 1
+        assert raw.aborted == 0
+
+    def test_drain_cannot_confirm_a_closed_stream(self) -> None:
         raw = _FakeRawStream()
         out = _SoundDeviceOutput(raw, 48000, 2)
         out.close()
-        out.close()
+        assert out.drain() is False
+        assert raw.stopped == 0
+
+    def test_close_during_drain_cannot_confirm_the_buffer(self) -> None:
+        raw = _FakeRawStream()
+        out = _SoundDeviceOutput(raw, 48000, 2)
+        raw.on_stop = out.close
+        assert out.drain() is False
+        assert raw.stopped == 1
         assert raw.closed == 1
-        assert raw.close_ignore_errors is True
+
+    @pytest.mark.parametrize("abort_fails", [False, True])
+    def test_abort_during_drain_cannot_confirm_the_buffer(self, abort_fails: bool) -> None:
+        raw = _FakeRawStream(fail=frozenset({"abort"}) if abort_fails else frozenset())
+        out = _SoundDeviceOutput(raw, 48000, 2)
+        raw.on_stop = out.stop
+        assert out.drain() is False
+        assert raw.stopped == 1
+        assert raw.aborted == 1
+
+    def test_abort_from_another_thread_releases_drain(self, monkeypatch) -> None:
+        raw = _FakeRawStream()
+        out = _SoundDeviceOutput(raw, 48000, 2)
+        entered, released = threading.Event(), threading.Event()
+        results: list[bool] = []
+
+        def wait_for_abort() -> None:
+            entered.set()
+            assert released.wait(3), "abort заблокирован незавершённым drain"
+
+        def abort(*, ignore_errors: bool) -> None:
+            assert not ignore_errors
+            released.set()
+
+        raw.on_stop = wait_for_abort
+        monkeypatch.setattr(raw, "abort", abort)
+        writer = threading.Thread(target=lambda: results.append(out.drain()))
+        writer.start()
+        try:
+            assert entered.wait(3)
+            assert out.stop() is True
+        finally:
+            released.set()
+            writer.join(3)
+        assert not writer.is_alive()
+        assert results == [False]
+
+    def test_abort_before_drain_requires_a_successful_restart(self) -> None:
+        raw = _FakeRawStream()
+        out = _SoundDeviceOutput(raw, 48000, 2)
+        assert out.stop() is True
+        assert out.drain() is False
+        assert raw.stopped == 0
+        out.start()
+        assert out.drain() is True
+        assert raw.stopped == 1
+
+    def test_close_is_idempotent_and_reports_success(self) -> None:
+        raw = _FakeRawStream()
+        out = _SoundDeviceOutput(raw, 48000, 2)
+        assert out.close() is True
+        assert out.close() is True
+        assert raw.closed == 1
+        assert raw.close_ignore_errors is False
 
     def test_close_swallows_a_device_error(self) -> None:
         raw = _FakeRawStream(fail=frozenset({"close"}))
-        _SoundDeviceOutput(raw, 48000, 2).close()
+        out = _SoundDeviceOutput(raw, 48000, 2)
+        assert out.close() is False
+        assert out.close() is False
+        assert out.stop() is False
         assert raw.closed == 1
 
 
@@ -750,6 +833,74 @@ class TestSoundDeviceBackend:
         with pytest.raises(AudioError, match="cannot open device 3"):
             backend.open_input_stream(request, _ignore_callback)
 
+    @pytest.mark.parametrize(
+        "host,version,description,platform,expected",
+        [
+            (
+                "Windows WASAPI",
+                0x130700,
+                "PortAudio V19.7.0-devel, revision unknown",
+                "win32",
+                True,
+            ),
+            ("MME", 0x130700, "PortAudio V19.7.0-devel, revision unknown", "win32", False),
+            ("Windows WASAPI", 0x130800, "PortAudio V19.8.0", "win32", False),
+            ("Windows WASAPI", 0x130700, "custom patched build", "win32", False),
+            (
+                "Windows WASAPI",
+                0x130700,
+                "PortAudio V19.7.0-devel, revision unknown",
+                "linux",
+                False,
+            ),
+        ],
+    )
+    def test_legacy_clock_requires_exact_host_and_runtime(
+        self, monkeypatch, host, version, description, platform, expected
+    ) -> None:
+        fake = types.SimpleNamespace(
+            get_portaudio_version=lambda: (version, description),
+            query_devices=lambda _index: {"hostapi": 2},
+            query_hostapis=lambda _index: {"name": host},
+        )
+        monkeypatch.setattr("ayris.audio.devices.sys.platform", platform)
+        assert SoundDeviceBackend._legacy_wasapi_timing(fake, 0) is expected
+
+    @pytest.mark.parametrize("timed", [True, False])
+    def test_only_legacy_timed_capture_uses_native_blocks(self, monkeypatch, timed) -> None:
+        sd = _FakeSd()
+        opened = []
+        raw = _FakeRawStream()
+        raw.time = 50.0
+
+        def open_stream(**kwargs: Any) -> _FakeRawStream:
+            opened.append(kwargs)
+            return raw
+
+        sd.RawInputStream = open_stream
+        monkeypatch.setattr(SoundDeviceBackend, "_legacy_wasapi_timing", lambda *_args: True)
+        monkeypatch.setattr("ayris.audio.clock.perf_counter", lambda: 100.0)
+        frames = []
+        sink = (
+            types.SimpleNamespace(timed=lambda *args: frames.append(args))
+            if timed
+            else _ignore_callback
+        )
+        request = StreamRequest(device_index=0, sample_rate=48000, channels=2, block_frames=960)
+        _backend_with(monkeypatch, sd).open_input_stream(request, sink)
+        assert opened[0]["blocksize"] == (0 if timed else 960)
+        opened[0]["callback"](
+            bytes(480 * 2 * 2),
+            480,
+            types.SimpleNamespace(inputBufferAdcTime=50.01, currentTime=50.0),
+            False,
+        )
+        if timed:
+            assert frames[0][2] == pytest.approx(99.99)
+
+    def test_unknown_legacy_runtime_preserves_normal_clock_policy(self) -> None:
+        assert SoundDeviceBackend._legacy_wasapi_timing(types.SimpleNamespace(), 0) is False
+
     def test_supports_rate_is_true_when_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         sd = _FakeSd()
         backend = _backend_with(monkeypatch, sd)
@@ -916,11 +1067,19 @@ class TestPlayerConverterCache:
         stream = _Stream(
             stream=_FakeOutStream(48000, 1), device_id="d", sample_rate=48000, channels=1
         )
-        first = stream.converter_for(AudioChunk(_tone(20, 22050), sample_rate=22050))
-        second = stream.converter_for(AudioChunk(_tone(20, 22050), sample_rate=22050))
-        assert first is not None
-        assert first is second  # тот же ресемплер — без щелчка на границе
-        assert stream.converter_for(AudioChunk(_tone(20, 48000), sample_rate=48000)) is None
+        pcm = _tone(40, 22050)
+        boundary = len(pcm) // 2
+        first = stream.convert(AudioChunk(pcm[:boundary], sample_rate=22050))
+        converters = stream.converters
+        second = stream.convert(AudioChunk(pcm[boundary:], sample_rate=22050))
+        assert stream.converters is converters
+        uninterrupted = _Stream(
+            stream=_FakeOutStream(48000, 1), device_id="d", sample_rate=48000, channels=1
+        )
+        assert first + second == uninterrupted.convert(AudioChunk(pcm, sample_rate=22050))
+        native = _tone(20, 48000)
+        assert stream.convert(AudioChunk(native, sample_rate=48000)) == native
+        assert stream.converters == ()
 
 
 class TestPlayerFinishAndDrop:
@@ -1025,7 +1184,18 @@ class TestPlayerMixing:
         assert reasons == [PlaybackReason.COMPLETED]
         assert player._mix_voices == []
 
-    def test_a_channel_mismatch_fails_the_mix_request(self) -> None:
+    def test_a_stereo_mix_request_is_downmixed_to_mono(self) -> None:
+        player = TtsPlayer(_FakeOutBackend())
+        stream = self._stream(_FakeOutStream(48000, 1))
+        stereo = AudioChunk(
+            array("h", [1000, 3000, -3000, 1000]).tobytes(), sample_rate=48000, channels=2
+        )
+        player._mixed.append(SpeechRequest(request_id="c", mix=True, chunks=(stereo,)))
+        player._activate_mix_voices(stream, allow_deferred=True)
+        assert len(player._mix_voices) == 1
+        assert player._mix_voices[0].pcm == array("h", [2000, -1000]).tobytes()
+
+    def test_an_unsupported_channel_count_fails_the_mix_request(self) -> None:
         reasons: list[str] = []
 
         def note(reason: str) -> None:
@@ -1033,8 +1203,8 @@ class TestPlayerMixing:
 
         player = TtsPlayer(_FakeOutBackend())
         stream = self._stream(_FakeOutStream(48000, 1))
-        stereo = AudioChunk(b"\x00\x00\x00\x00", sample_rate=48000, channels=2)
-        request = SpeechRequest(request_id="c", mix=True, chunks=(stereo,), on_finished=note)
+        surround = AudioChunk(bytes(6), sample_rate=48000, channels=3)
+        request = SpeechRequest(request_id="c", mix=True, chunks=(surround,), on_finished=note)
         player._mixed.append(request)
         player._activate_mix_voices(stream, allow_deferred=True)
         assert reasons == [PlaybackReason.ERROR]
@@ -1136,6 +1306,72 @@ class TestPlayerMixing:
         )
         player._drain_mix_voices()  # выходит без потока, не падая
         assert len(player._mix_voices) == 1
+
+
+class TestPlayerOutputGate:
+    """Закрытие микрофона подтверждается до звука, включая хвост микса."""
+
+    def test_output_gate_covers_first_write_and_the_entire_mixed_tail(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[object] = []
+        out = _FakeOutStream(48000, 1)
+        player = TtsPlayer(_FakeOutBackend())
+        player._stream = _Stream(stream=out, device_id="d", sample_rate=48000, channels=1)
+        player._running = True
+        player.set_output_observer(lambda active: events.append(("output", active)))
+        events.clear()  # Регистрация сначала сообщает исходное состояние.
+
+        def write() -> None:
+            assert player._output_active
+            events.append("write")
+
+        out.on_write = write
+        player._mixed.append(
+            SpeechRequest(
+                request_id="tail",
+                mix=True,
+                defer_while_speaking=False,
+                chunks=(AudioChunk(_tone(90, 48000), sample_rate=48000),),
+            )
+        )
+        request = SpeechRequest(chunks=(AudioChunk(_tone(20, 48000), sample_rate=48000),))
+        requests = iter((request, None))
+        monkeypatch.setattr(TtsPlayer, "_next_request", lambda _self: next(requests))
+        player._run()
+        assert events[0] == ("output", True)
+        assert events[-1] == ("output", False)
+        assert events[1:-1] == ["write"] * 5
+        assert len(out.writes) == 5
+        assert not player._mix_voices
+
+    def test_failed_output_ack_produces_no_audio_and_releases_gate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[bool] = []
+        results: list[str] = []
+        out = _FakeOutStream(48000, 1)
+        player = TtsPlayer(_FakeOutBackend())
+        player._stream = _Stream(stream=out, device_id="d", sample_rate=48000, channels=1)
+
+        def gate(active: bool) -> None:
+            events.append(active)
+            if active:
+                raise AudioError("нет подтверждения аудиопроцесса")
+
+        player.set_output_observer(gate)
+        events.clear()
+        request = SpeechRequest(
+            chunks=(AudioChunk(_tone(20, 48000), sample_rate=48000),),
+            on_finished=results.append,
+        )
+        requests = iter((request, None))
+        monkeypatch.setattr(TtsPlayer, "_next_request", lambda _self: next(requests))
+        player._run()
+        assert out.writes == []
+        assert events == [True, False]
+        assert results == [PlaybackReason.ERROR]
+        assert not player._output_active
 
 
 class TestPlayerSerialPlayback:

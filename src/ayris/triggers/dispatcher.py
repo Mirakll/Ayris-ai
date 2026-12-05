@@ -5,21 +5,31 @@ from __future__ import annotations
 import fnmatch
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ayris.actions.macros.context import TriggerSource
 from ayris.actions.macros.serializer import command_from_rows
-from ayris.core.events import CommandsChanged, EventBus, HotkeyTriggered, IntentMatched
-from ayris.core.models import Trigger, TriggerType, from_db_timestamp
+from ayris.core.events import (
+    CommandCompleted,
+    CommandsChanged,
+    EventBus,
+    HotkeyTriggered,
+    IntentMatched,
+)
+from ayris.core.models import ExecutionResult, Trigger, TriggerType, from_db_timestamp
+from ayris.core.pipeline_trace import find_trace
 from ayris.core.profile import ProfileSwitched
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime
 from ayris.triggers.debounce import Debouncer, RateLimiter
 from ayris.triggers.schedule import ScheduleEntry, TriggerSchedule
 from ayris.triggers.system_events import SystemEvent, SystemEventMonitor
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from ayris.actions.macros.engine import MacroEngine
+    from ayris.actions.macros.engine import MacroEngine, MacroRun
+    from ayris.actions.macros.report import ExecutionReport
     from ayris.actions.macros.schema import CommandModel
     from ayris.core.app import AyrisApp
     from ayris.core.pipeline_states import Scheduler
@@ -151,13 +161,53 @@ class TriggerDispatcher:
         self._bus.publish(CommandsChanged(command_id=trigger.command_id))
 
     def _on_voice(self, event: IntentMatched) -> None:
-        if event.command_id is not None and self._has(event.command_id, TriggerType.VOICE):
-            self._launch(
-                event.command_id,
-                TriggerSource.VOICE,
-                slots=event.slots,
-                request_id=event.request_id,
+        trace = find_trace(event.request_id)
+        lifetime = trace.lifetime if trace is not None else RequestLifetime(event.scope)
+
+        def complete(result: str, detail: str = "", error: str = "") -> None:
+            self._bus.publish(
+                CommandCompleted(
+                    request_id=event.request_id,
+                    scope=event.scope,
+                    result=ExecutionResult(result),
+                    detail=detail,
+                    error=error,
+                )
             )
+
+        if lifetime.cancelled or (event.scope.active and trace is None):
+            complete("cancelled")
+            return
+        if event.command_id is None or not self._has(event.command_id, TriggerType.VOICE):
+            complete("denied", "Команда недоступна.")
+            return
+        try:
+            with bind_lifetime(lifetime):
+                run = self._launch(
+                    event.command_id,
+                    TriggerSource.VOICE,
+                    slots=event.slots,
+                    request_id=event.request_id,
+                )
+        except Exception as exc:
+            _log.exception("не удалось запустить голосовую команду")
+            complete("error", "Не удалось выполнить команду.", str(exc))
+            return
+        if run is None:
+            complete("denied", "Команда сейчас недоступна.")
+        elif run.future is not None:
+
+            def finished(future: Future[ExecutionReport]) -> None:
+                try:
+                    report = future.result()
+                except Exception as exc:
+                    complete("error", "Не удалось выполнить команду.", str(exc))
+                else:
+                    complete(report.execution.value, report.message_ru)
+
+            run.future.add_done_callback(finished)
+        elif run.report is not None:
+            complete(run.report.execution.value, run.report.message_ru)
 
     def _on_hotkey(self, event: HotkeyTriggered) -> None:
         if self._has(event.command_id, TriggerType.HOTKEY):
@@ -194,10 +244,19 @@ class TriggerDispatcher:
         *,
         slots: Mapping[str, Any] | None = None,
         request_id: str = "",
-    ) -> None:
+    ) -> MacroRun | None:
         command = self._commands.get(command_id)
         if command is not None and self._rate.accept(command_id):
-            self._engine.start(command, slots=slots, trigger=source, request_id=request_id)
+            # Таймеры и хоткеи не наследуют контекст доставляющего события потока.
+            if source is TriggerSource.VOICE:
+                return self._engine.start(
+                    command, slots=slots, trigger=source, request_id=request_id
+                )
+            with bind_lifetime(RequestLifetime(RequestScope())):
+                return self._engine.start(
+                    command, slots=slots, trigger=source, request_id=request_id
+                )
+        return None
 
     def _has(self, command_id: int, trigger_type: TriggerType) -> bool:
         return trigger_type in self._by_command.get(command_id, ())

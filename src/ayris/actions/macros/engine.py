@@ -78,6 +78,8 @@ from ayris.core.events import (
     MacroSkipped,
     MacroStarted,
 )
+from ayris.core.pipeline_trace import PipelineTrace, find_trace
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime, current_lifetime
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -204,6 +206,8 @@ class MacroRun:
     report: ExecutionReport | None = None
     reason: str = ""
     admitted: bool = False
+    lifetime: RequestLifetime = field(default_factory=RequestLifetime)
+    remove_parent_cancel: Callable[[], None] | None = None
 
     @property
     def running(self) -> bool:
@@ -220,6 +224,7 @@ class MacroRun:
         if not self.cancel.is_set():
             self.reason = reason
         self.cancel.set()
+        self.lifetime.cancel()
 
     def wait(self, timeout: float | None = None) -> ExecutionReport:
         """The report, waiting for the run to finish if it has not.
@@ -361,7 +366,7 @@ class _Runner:
             MacroLimitError: the run has executed as many blocks as it is allowed to.
             MacroTimeoutError: the run has used up its whole budget.
         """
-        if self._run.cancel.is_set():
+        if self._run.cancel.is_set() or self._run.lifetime.cancelled:
             raise MacroCancelledError(self._run.reason)
         if self._builder.count >= self._limits.max_steps:
             raise MacroLimitError("steps", self._limits.max_steps)
@@ -454,12 +459,16 @@ class _Runner:
             )
         params = self._context.fill(block.params)
         if self._debug is None:
-            result = self._engine.registry.execute(
-                block.type,
-                params,
-                request_id=self._run.request_id,
-                command_id=self._run.command_id,
-            )
+            try:
+                result = self._engine.registry.execute(
+                    block.type,
+                    params,
+                    request_id=self._run.request_id,
+                    command_id=self._run.command_id,
+                )
+            except Exception:
+                self._guard()
+                raise
         else:
             result = self._debug.execute_action(self, block, path, params)
         self._context.set_result(result.value, action=result)
@@ -538,6 +547,7 @@ class _Runner:
             trigger=TriggerSource.CALL,
             request_id=self._run.request_id,
             cancel=self._run.cancel,
+            lifetime=self._run.lifetime,
             admitted=True,
         )
         context = self._context.child(nested, slots=args, variables=target.variables)
@@ -754,6 +764,13 @@ class MacroEngine:
             trigger=trigger,
             request_id=request_id,
         )
+        parent = current_lifetime()
+        if parent is None:
+            trace = find_trace(request_id)
+            parent = trace.lifetime if trace is not None else None
+        if parent is not None:
+            run.lifetime = RequestLifetime(parent.scope)
+            run.remove_parent_cancel = parent.on_cancel(lambda: run.stop("реплика отменена"))
         if not command.enabled:
             return self._refuse(run, command, RunOutcome.DISABLED, "Команда выключена.")
         try:
@@ -815,21 +832,40 @@ class MacroEngine:
         """
         with self._lock:
             self._active[run.run_id] = run
+        trace = find_trace(run.request_id)
+        if trace is not None:
+            trace.mark("macro_enqueued", link_id=run.run_id)
         try:
-            run.future = self._pool.submit(self._task, run, command)
+            run.future = self._pool.submit(self._task, run, command, trace)
         except RuntimeError as exc:
             self._leave(run)
             raise MacroEngineStoppedError(f"pool refused {command.name!r}: {exc}") from exc
         return run
 
-    def _task(self, run: MacroRun, command: CommandModel) -> ExecutionReport:
+    def _task(
+        self, run: MacroRun, command: CommandModel, trace: PipelineTrace | None = None
+    ) -> ExecutionReport:
         """The pool thread's whole job: pass the gate, run the command, leave the gate."""
         context = run.context
         if context is None:  # pragma: no cover - start fills it in before submitting
             raise MacroEngineStoppedError(f"run {run.run_id} has no context")
         try:
             self._admit(run)
-            return self.perform(run, command, context)
+            if trace is None:
+                with bind_lifetime(run.lifetime):
+                    return self.perform(run, command, context)
+            trace.mark("macro_dequeued", link_id=run.run_id)
+            attempt = trace.next_attempt("macro")
+            trace.mark("macro_start", attempt=attempt, link_id=run.run_id)
+            ok = False
+            try:
+                with trace.bound(), bind_lifetime(run.lifetime):
+                    report = self.perform(run, command, context)
+                ok = report.ok
+                trace.mark("macro_result", link_id=run.run_id, ok=ok)
+                return report
+            finally:
+                trace.mark("macro_end", attempt=attempt, link_id=run.run_id, ok=ok)
         finally:
             self._leave(run)
 
@@ -870,7 +906,8 @@ class MacroEngine:
                 request_id=run.request_id,
             )
         )
-        self._play_sounds(command, SoundStage.ON_START, owner=run.run_id)
+        if not run.cancelled:
+            self._play_sounds(command, SoundStage.ON_START, owner=run.run_id)
         report = self._walk(run, command, context, builder, limits or self._limits, debug)
         context.store.flush()
         _log.info(
@@ -886,7 +923,8 @@ class MacroEngine:
         # a subscriber that redraws on the event would be a redraw behind.
         self._publish(_ended_event(report))
         stage = SoundStage.ON_SUCCESS if report.ok else SoundStage.ON_ERROR
-        self._play_sounds(command, stage, owner=run.run_id)
+        if not run.cancelled:
+            self._play_sounds(command, stage, owner=run.run_id)
         run.report = report
         return report
 
@@ -982,6 +1020,9 @@ class MacroEngine:
         )
         run.reason = reason
         run.report = builder.finish(outcome, message_ru=reason)
+        if run.remove_parent_cancel is not None:
+            run.remove_parent_cancel()
+            run.remove_parent_cancel = None
         _log.info("макрос «%s» не запущен: %s", command.name, reason)
         self._publish(
             MacroSkipped(
@@ -997,6 +1038,9 @@ class MacroEngine:
 
     def _leave(self, run: MacroRun) -> None:
         """Take a finished run off the gate and wake whoever is waiting behind it."""
+        if run.remove_parent_cancel is not None:
+            run.remove_parent_cancel()
+            run.remove_parent_cancel = None
         with self._lock:
             self._active.pop(run.run_id, None)
             self._lock.notify_all()
@@ -1120,7 +1164,14 @@ class MacroEngine:
         except Exception:
             _log.exception("подписчик упал на событии %s", type(event).__name__)
 
-    def cancel(self, run_id: str = "", *, command: str = "", reason: str = "") -> int:
+    def cancel(
+        self,
+        run_id: str = "",
+        *,
+        command: str = "",
+        reason: str = "",
+        scope: RequestScope = RequestScope(),
+    ) -> int:
         """Ask the matching runs to stop, and say how many were asked.
 
         Asking, not stopping: a run notices at its next block, or wakes out of its
@@ -1131,7 +1182,9 @@ class MacroEngine:
             targets = [
                 run
                 for run in self._active.values()
-                if (not run_id or run.run_id == run_id) and (not command or run.command == command)
+                if (not run_id or run.run_id == run_id)
+                and (not command or run.command == command)
+                and (not scope.active or run.lifetime.scope == scope)
             ]
         for run in targets:
             run.stop(reason)
@@ -1156,7 +1209,7 @@ class MacroEngine:
 
     def _on_cancel(self, event: CancelRequested) -> None:
         """The stop word and the cancel hotkey reach the engine here, through the bus."""
-        self.cancel(reason=event.reason or "по запросу")
+        self.cancel(reason=event.reason or "по запросу", scope=event.scope)
 
     def shutdown(self, *, wait: bool = True, reason: str = "выход") -> None:
         """Stop taking runs, ask the running ones to stop, and let the pool go.

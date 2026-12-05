@@ -771,6 +771,40 @@ class TestVariableRepository:
 
 
 class TestHistoryRepository:
+    def test_response_update_preserves_action_and_row_owner(self, repos: Repositories) -> None:
+        entry = repos.history.add(
+            HistoryEntry(
+                stt_raw="открой блокнот",
+                result=ExecutionResult.OK,
+                params={"session_id": "old", "slots": {"app": "блокнот"}},
+            )
+        )
+        assert entry.id is not None
+        assert repos.history.update_response(
+            entry.id,
+            "old",
+            {
+                "session_id": "new",
+                "response_interrupted": True,
+                "spoken_fragments": ["Блокнот открыт."],
+                "playback_tail_unknown": True,
+            },
+        )
+        stored = repos.history.get(entry.id)
+        assert stored is not None
+        assert stored.result is ExecutionResult.OK
+        assert stored.ts == entry.ts and stored.stt_raw == entry.stt_raw
+        assert stored.params == {
+            "session_id": "old",
+            "slots": {"app": "блокнот"},
+            "response_interrupted": True,
+            "spoken_fragments": ["Блокнот открыт."],
+            "playback_tail_unknown": True,
+        }
+        assert not repos.history.update_response(entry.id, "new", {"slots": {}})
+        assert not repos.history.update_response(entry.id + 1, "old", {"slots": {}})
+        assert repos.history.get(entry.id) == stored
+
     def test_add_stamps_the_time(self, repos: Repositories) -> None:
         entry = repos.history.add(HistoryEntry(stt_raw="привет"))
 

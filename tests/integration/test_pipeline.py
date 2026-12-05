@@ -52,7 +52,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 
@@ -64,18 +64,26 @@ from ayris.core.events import (
     ActionFinished,
     ActionStarted,
     AssistantReplied,
+    AudioInputReady,
+    BargeInDetected,
     CancelRequested,
+    CommandCompleted,
+    ConfirmationWaiting,
     Event,
     EventBus,
     IntentMatched,
+    MicToggled,
     ModeChanged,
+    MusicCommandDetected,
     PipelineStateChanged,
     SpeechEnded,
     SpeechStarted,
     TranscriptReady,
+    TtsFinished,
+    TtsStarted,
     WakeWordDetected,
 )
-from ayris.core.models import ExecutionResult, HistoryEntry
+from ayris.core.models import ExecutionResult, HistoryEntry, JsonObject
 from ayris.core.pipeline import (
     _MAX_FALSE_ONSET_REARMS,
     ACTION_FAILED_MESSAGE,
@@ -84,6 +92,7 @@ from ayris.core.pipeline import (
     NOT_HEARD_MESSAGE,
     NOT_MATCHED_MESSAGE,
     NOTHING_SAID_MESSAGE,
+    SOURCE_BARGE_IN,
     SOURCE_FOLLOWUP,
     SOURCE_PTT,
     SOURCE_TEXT,
@@ -93,13 +102,22 @@ from ayris.core.pipeline import (
     NluMode,
     Pipeline,
     PipelineResult,
+    Runner,
     inline_runner,
     mode_from_config,
 )
-from ayris.core.pipeline_states import ManualScheduler, PipelineState, PipelineTimeouts
+from ayris.core.pipeline_states import (
+    AudioInputState,
+    AudioOutputState,
+    ManualScheduler,
+    PipelineState,
+    PipelineTimeouts,
+)
 from ayris.core.pipeline_trace import Stage, TraceRecord
+from ayris.core.power_events import SystemResumed, SystemSuspending
+from ayris.core.request_scope import RequestScope
 from ayris.core.state import AssistantState, StateMachine
-from ayris.nlu.context import DialogContext
+from ayris.nlu.context import DialogContext, PendingKind, PendingRequest
 from ayris.nlu.followup import CANCEL_REASON
 from ayris.nlu.llm.base import (
     NOT_CONFIGURED_MESSAGE,
@@ -336,8 +354,16 @@ class FakeHistory:
     def add(self, entry: HistoryEntry) -> HistoryEntry:
         if self.error:
             raise RuntimeError(self.error)
+        entry = replace(entry, id=len(self.rows) + 1)
         self.rows.append(entry)
         return entry
+
+    def update_response(self, entry_id: int, session_id: str, params: JsonObject) -> bool:
+        for index, row in enumerate(self.rows):
+            if row.id == entry_id and row.params.get("session_id") == session_id:
+                self.rows[index] = replace(row, params={**row.params, **params})
+                return True
+        return False
 
     @property
     def last(self) -> HistoryEntry:
@@ -414,6 +440,16 @@ def ai_only() -> Settings:
     return settings_with(ai={"free_chat": True})
 
 
+@dataclass
+class AudioClock:
+    """Акустическое время движется только явно, чтение часов его не меняет."""
+
+    now: float = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 @dataclass(slots=True)
 class Rig:
     """Собранный пайплайн со всеми подставными узлами и записанными событиями."""
@@ -427,6 +463,8 @@ class Rig:
     history: FakeHistory
     scheduler: ManualScheduler
     clock: Clock
+    audio_clock: AudioClock = field(default_factory=AudioClock)
+    audio_contexts: list[JsonObject] = field(default_factory=list)
     states: list[PipelineStateChanged] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
     cancels: list[CancelRequested] = field(default_factory=list)
@@ -455,14 +493,24 @@ class Rig:
         """Сообщить, что фраза закончилась, как это делает сегментатор."""
         self.bus.publish(SpeechEnded(duration_ms=duration_ms, reason=reason))
 
+    def input_ready(self) -> None:
+        """Аудиопроцесс применил последний контекст и получил чистый кадр."""
+        context = next(c for c in reversed(self.audio_contexts) if "generation" in c)
+        self.bus.publish(AudioInputReady(generation=int(str(context["generation"]))))
+
     def voice_command(self, phrase: str = WAKE_PHRASE) -> None:
-        """Полный голосовой проход: слово активации, фраза, конец фразы."""
+        """Отдельная команда после паузы: активация, чистый онсет, конец речи."""
+        self.audio_clock.now += 1.0
         self.wake(phrase)
+        if self.pipeline._audio_control is not None:
+            self.input_ready()
+        self.bus.publish(SpeechStarted())
         self.spoke()
 
 
 def build(
     *,
+    bus: EventBus | None = None,
     settings: Settings | None = None,
     stt: FakeStt | None = None,
     tts: FakeTts | None = None,
@@ -474,6 +522,7 @@ def build(
     matcher: Matcher | None = None,
     phrases: FakePhrases | None = None,
     timeouts: PipelineTimeouts | None = None,
+    runner: Runner = inline_runner,
 ) -> Rig:
     """Пайплайн на подставных узлах, подставных часах и ручном планировщике.
 
@@ -481,7 +530,7 @@ def build(
     ``None`` для них — это осмысленная конфигурация («модель не настроена»,
     «контекст не подключён»), и половина тестов проверяет именно её.
     """
-    bus = EventBus()
+    bus = bus if bus is not None else EventBus()
     rig = Rig(
         bus=bus,
         pipeline=Pipeline(bus),  # переопределяется ниже, см. комментарий
@@ -499,6 +548,7 @@ def build(
     # Пайплайн создаётся после подписок, чтобы ни одно событие сборки не
     # проскочило мимо записи; поле в Rig перезаписывается, потому что dataclass
     # нужен раньше — на него ссылаются подставные узлы.
+    rig.pipeline.close()
     rig.pipeline = Pipeline(
         bus,
         state=state,
@@ -513,8 +563,10 @@ def build(
         settings=settings,
         timeouts=timeouts,
         scheduler=rig.scheduler,
-        runner=inline_runner,
+        runner=runner,
         clock=rig.clock,
+        audio_clock=rig.audio_clock,
+        audio_control=rig.audio_contexts.append,
     )
     return rig
 
@@ -531,8 +583,347 @@ def pipeline_of(rig: Rig, **parts: object) -> Pipeline:
         runner=inline_runner,
         scheduler=rig.scheduler,
         clock=rig.clock,
+        audio_clock=rig.audio_clock,
         **parts,  # type: ignore[arg-type]
     )
+
+
+class TestUtteranceHandoff:
+    """Целость PCM проверяется через публичные события и настоящий источник RPC."""
+
+    @pytest.mark.parametrize("stage", ["listening", "recording", "handoff"])
+    def test_mute_discards_incomplete_utterance_and_its_continuation(self, stage: str) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.wake()
+        rig.input_ready()
+        if stage != "listening":
+            rig.bus.publish(SpeechStarted())
+        if stage == "handoff":
+            rig.bus.publish(SpeechEnded(segment_id=1, handoff_pending=True))
+        rig.bus.publish(MicToggled(enabled=False))
+        rig.bus.publish(MicToggled(enabled=True))
+        rig.bus.publish(SpeechStarted())
+        rig.bus.publish(SpeechEnded(segment_id=2))
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert len(rig.cancels) == 1
+        assert rig.stt.heard == []
+        assert rig.actions.calls == 0
+        rig.voice_command()
+        assert len(rig.stt.heard) == 1
+        assert rig.actions.calls == 1
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            MicToggled(enabled=False),
+            SpeechEnded(reason="flush"),
+            SpeechEnded(reason="max_length"),
+        ],
+    )
+    def test_capture_interruption_after_complete_pcm_does_not_cancel_processing(
+        self, event: Event
+    ) -> None:
+        queued: list[Callable[[], None]] = []
+        rig = build(runner=queued.append)
+        rig.stt.before = lambda: rig.bus.publish(event)
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert rig.pipeline.state is PipelineState.TRANSCRIBING
+        queued.pop(0)()
+        assert not queued
+        assert len(rig.stt.heard) == 1
+        assert rig.actions.calls == 1
+        assert rig.cancels == []
+
+    @pytest.mark.parametrize(
+        "text,confidence", [("айрис", 0.9), ("", 0.9), ("а", 0.9), (PHRASE, 0.05)]
+    )
+    @pytest.mark.parametrize("interruption", ["mute", "flush", "max_length"])
+    def test_interrupted_continuation_is_not_retried_after_name_stt(
+        self,
+        text: str,
+        confidence: float,
+        interruption: str,
+    ) -> None:
+        queued: list[Callable[[], None]] = []
+        rig = build(
+            stt=FakeStt(text=text, confidence=confidence),
+            settings=settings_with(
+                voice={"wake": {"continue_listening": False}, "stt": {"min_confidence": 0.4}}
+            ),
+            runner=queued.append,
+        )
+
+        def interrupt() -> None:
+            assert rig.pipeline.state is PipelineState.TRANSCRIBING
+            if len(rig.stt.heard) > 1:
+                rig.stt.text = PHRASE
+                rig.stt.confidence = 0.9
+                return
+            rig.bus.publish(SpeechStarted())
+            rig.bus.publish(SpeechEnded(segment_id=2))
+            rig.bus.publish(SpeechStarted())
+            if interruption == "mute":
+                rig.bus.publish(MicToggled(enabled=False))
+                rig.bus.publish(MicToggled(enabled=True))
+            else:
+                rig.bus.publish(SpeechEnded(segment_id=3, reason=interruption))
+            # Поздний endpoint из уже отменённого захвата тоже не продолжает запрос.
+            rig.bus.publish(SpeechStarted())
+            rig.bus.publish(SpeechEnded(segment_id=4))
+
+        rig.stt.before = interrupt
+        rig.pipeline.attach()
+        rig.voice_command()
+        # STT начинается после возврата из dispatch SpeechEnded: события внутри
+        # transcribe доставляются до его результата, как при работе в потоке.
+        queued.pop(0)()
+        assert not queued
+        assert len(rig.stt.heard) == 1
+        assert rig.actions.calls == 0
+        assert len(rig.cancels) == 1
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.stt.before = None
+        rig.stt.text, rig.stt.confidence = PHRASE, 0.9
+        rig.voice_command()
+        queued.pop(0)()
+        assert not queued
+        assert len(rig.stt.heard) == 2
+        assert rig.actions.calls == 1
+
+    @pytest.mark.parametrize("text,actions", [("айрис", 0), (PHRASE, 1)])
+    def test_lost_continuation_pcm_preserves_only_a_complete_command(
+        self,
+        text: str,
+        actions: int,
+    ) -> None:
+        queued: list[Callable[[], None]] = []
+        rig = build(stt=FakeStt(text=text), runner=queued.append)
+
+        def lose_continuation() -> None:
+            assert rig.pipeline.state is PipelineState.TRANSCRIBING
+            rig.phrases.buffer = None
+            rig.bus.publish(SpeechStarted())
+            rig.bus.publish(SpeechEnded(segment_id=2))
+
+        rig.stt.before = lose_continuation
+        rig.pipeline.attach()
+        rig.voice_command()
+        queued.pop(0)()
+        assert not queued
+        assert len(rig.stt.heard) == 1
+        assert rig.actions.calls == actions
+        assert len(rig.cancels) == 1 - actions
+
+    @pytest.mark.parametrize("offset", [-1600, 0, 1600])
+    def test_overlap_gap_and_duplicate_are_resolved_once(self, offset: int) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.wake()
+        rig.input_ready()
+        first = speech()
+        second = AudioBuffer(b"\x02\x00" * first.frames)
+        start = first.frames + offset
+        first_end = SpeechEnded(
+            segment_id=1,
+            start_position=0,
+            end_position=first.frames,
+            handoff_pending=True,
+            handoff_replay=True,
+        )
+        rig.phrases.buffer = first
+        rig.bus.publish(first_end)
+        rig.bus.publish(first_end)
+        assert rig.phrases.calls == 1
+        assert rig.stt.heard == []
+        rig.phrases.buffer = second
+        rig.bus.publish(
+            SpeechEnded(
+                segment_id=2,
+                start_position=start,
+                end_position=start + second.frames,
+                handoff_replay=True,
+            )
+        )
+        expected = first.pcm + bytes(max(0, offset) * 2) + second.pcm[max(0, -offset) * 2 :]
+        assert [a.pcm for a in rig.stt.heard] == [expected]
+        assert rig.actions.calls == 1
+        assert rig.phrases.calls == 2
+
+    def test_real_worker_phrase_source_carries_the_current_request_scope(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ayris.audio.segmenter import EndReason, SpeechSegment
+        from ayris.core.request_scope import current_scope
+        from ayris.core.worker_speech import WorkerCaller, WorkerPhraseSource
+        from ayris.workers.audio_worker import AudioWorker
+
+        rig = build()
+        rig.pipeline.attach()
+        rig.wake()
+        rig.input_ready()
+        scope = rig.pipeline.scope
+        audio = speech()
+        worker = AudioWorker(
+            SimpleNamespace(
+                params={},
+                logger=lambda: logging.getLogger("scoped-pcm-test"),
+                emit=lambda *_args, **_kwargs: None,
+            )
+        )
+        worker._input_scope = scope
+        worker._on_speech_ended(
+            SpeechSegment(
+                audio.pcm,
+                audio.sample_rate,
+                0,
+                0,
+                SEGMENT_MS,
+                EndReason.SILENCE,
+            )
+        )
+        caller = Mock(spec=WorkerCaller)
+        scopes = []
+
+        def fetch(kind: str, method: str, params: JsonObject, **_kwargs: object) -> JsonObject:
+            assert (kind, method) == ("audio", "segment")
+            scopes.append(current_scope())
+            return worker.segment(params)
+
+        caller.call_sync.side_effect = fetch
+        rig.pipeline._phrase_source = WorkerPhraseSource(caller)
+        rig.bus.publish(SpeechEnded(segment_id=1, scope=scope))
+        assert scopes == [scope]
+        assert [a.pcm for a in rig.stt.heard] == [audio.pcm]
+        assert rig.actions.calls == 1
+        assert worker._segments == {}
+        assert not current_scope().active
+
+    def test_retry_waits_for_the_continuation_still_being_spoken(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        activation, first, second = speech(400), speech(700), speech(900)
+        rig.phrases.buffer = activation
+        work: list[Callable[[], None]] = []
+        rig.pipeline._runner = work.append
+
+        def transcribe(audio: AudioBuffer) -> TranscriptResult:
+            rig.stt.heard.append(audio)
+            if audio is activation:
+                rig.phrases.buffer = first
+                rig.bus.publish(SpeechStarted())
+                rig.bus.publish(SpeechEnded(segment_id=2))
+                rig.bus.publish(SpeechStarted())
+                return TranscriptResult(text="Айрис", confidence=0.95, engine="mock")
+            return TranscriptResult(text=PHRASE, confidence=0.95, engine="mock")
+
+        monkeypatch.setattr(rig.stt, "transcribe", transcribe)
+        rig.voice_command()
+        # STT работает отдельно от доставки endpoint: вложенный publish у шины
+        # ставится в очередь до возврата обработчика исходного SpeechEnded.
+        work.pop(0)()
+        assert rig.stt.heard == [activation]
+        assert rig.actions.calls == 0
+        rig.phrases.buffer = second
+        rig.bus.publish(SpeechEnded(segment_id=3))
+        work.pop(0)()
+        assert [a.pcm for a in rig.stt.heard] == [activation.pcm, first.pcm + second.pcm]
+        assert rig.actions.calls == 1
+
+    def test_inline_stt_runs_without_holding_the_pipeline_lock(self) -> None:
+        rig = build()
+        acquired = threading.Event()
+
+        def check_lock() -> None:
+            def acquire() -> None:
+                with rig.pipeline._lock:
+                    acquired.set()
+
+            thread = threading.Thread(target=acquire, daemon=True)
+            thread.start()
+            assert acquired.wait(2), "STT выполняется под pipeline lock"
+            thread.join(2)
+
+        rig.stt.before = check_lock
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert acquired.is_set()
+        assert rig.actions.calls == 1
+
+    @pytest.mark.parametrize("reason", ["flush", "max_length"])
+    def test_incomplete_recording_never_reaches_stt_or_actions(self, reason: str) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.wake()
+        rig.input_ready()
+        rig.bus.publish(SpeechStarted())
+        rig.spoke(reason=reason)
+        assert rig.stt.heard == []
+        assert rig.actions.calls == 0
+        assert rig.tts.said == []
+        assert rig.pipeline.state is PipelineState.IDLE
+
+    def test_partial_is_visible_but_never_runs_an_action(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig = build()
+        monkeypatch.setattr(
+            rig.stt,
+            "transcribe",
+            lambda _audio: TranscriptResult(
+                text=PHRASE,
+                confidence=1.0,
+                engine="streaming",
+                partial=True,
+            ),
+        )
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert [(e.text, e.is_final) for e in rig.events if isinstance(e, TranscriptReady)] == [
+            (PHRASE, False),
+        ]
+        assert rig.actions.calls == 0
+        assert rig.tts.said == []
+        assert rig.pipeline.state is PipelineState.IDLE
+
+    def test_first_endpoint_keeps_its_limit_when_settings_change(self) -> None:
+        rig = build(
+            settings=settings_with(voice={"audio_input": {"endpoint_profile": "dictation"}})
+        )
+        rig.pipeline.attach()
+        rig.wake()
+        rig.input_ready()
+        rig.phrases.buffer = speech(16_000)
+        rig.bus.publish(SpeechEnded(segment_id=1, max_utterance_ms=120_000, handoff_pending=True))
+        rig.pipeline.apply_settings(
+            settings_with(voice={"audio_input": {"endpoint_profile": "command"}})
+        )
+        rig.phrases.buffer = speech(1000)
+        rig.bus.publish(SpeechEnded(segment_id=2, max_utterance_ms=15_000))
+        assert [a.duration_ms for a in rig.stt.heard] == [17_000]
+        assert rig.actions.calls == 1
+
+    def test_repeated_onsets_and_profile_changes_do_not_extend_the_active_deadline(self) -> None:
+        rig = build(settings=Settings())
+        rig.pipeline.attach()
+        rig.wake()
+        rig.input_ready()
+        rig.bus.publish(SpeechStarted(recording_timeout_sec=31.2, endpoint_profile="normal"))
+        active = tuple(h for h in rig.scheduler._pending if not h.cancelled)
+        rig.pipeline.apply_settings(
+            settings_with(voice={"audio_input": {"endpoint_profile": "dictation"}})
+        )
+        rig.bus.publish(SpeechStarted(recording_timeout_sec=121.8, endpoint_profile="dictation"))
+        assert tuple(h for h in rig.scheduler._pending if not h.cancelled) == active
+        rig.scheduler.fire_all()
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.stt.heard == []
+        assert rig.actions.calls == 0
 
 
 class Collect(logging.Handler):
@@ -634,6 +1025,79 @@ class TestVoicePass:
 
         assert rig.tts.said == ["Готово."]
         assert rig.tts.handles[0].waited
+
+    @pytest.mark.parametrize("address", ["айрид", "Айрид!"])
+    def test_verified_wake_with_misheard_stt_address_keeps_the_command(self, address: str) -> None:
+        raw = f"{address} {PHRASE}"
+        rig = build(stt=FakeStt(text=raw))
+        rig.pipeline.attach()
+
+        rig.voice_command()
+
+        assert rig.actions.calls == 1
+        assert rig.actions.last.phrase == PHRASE
+        assert rig.actions.last.slots == {"value": 50}
+        assert rig.trace().stt_raw == raw
+        assert rig.trace().ok
+        assert rig.tts.said == ["Готово."]
+        assert [e.text for e in rig.events if isinstance(e, TranscriptReady)] == [PHRASE]
+
+    @pytest.mark.parametrize(
+        "address,raw,command",
+        [
+            ("айрис", "айриспроверка два", "проверка два"),
+            ("айрис", "Айрискакая сегодня погода", "какая сегодня погода"),
+            ("айрис", "привет Айрис50 процентов", "50 процентов"),
+            ("аирис", "айирис проверка два", "проверка два"),
+        ],
+    )
+    def test_confirmed_wake_separates_the_name_from_the_command(
+        self, address: str, raw: str, command: str
+    ) -> None:
+        llm = FakeLlm()
+        rig = build(settings=ai_only(), stt=FakeStt(text=raw), llm=llm)
+        rig.pipeline.attach()
+
+        rig.voice_command(address)
+
+        assert llm.asked == command
+        assert rig.trace().stt_raw == raw
+        assert rig.trace().ok
+        assert [e.text for e in rig.events if isinstance(e, TranscriptReady)] == [command]
+
+    @pytest.mark.parametrize("entry", ["text", "ptt", "source", "unconfirmed"])
+    @pytest.mark.parametrize(
+        "raw", ["айриспроверка два", "айирис проверка два", "арис лежит на столе", "алис поёт"]
+    )
+    def test_text_is_preserved_without_a_confirmed_wake(self, entry: str, raw: str) -> None:
+        llm = FakeLlm()
+        rig = build(settings=ai_only(), stt=FakeStt(text=raw), llm=llm)
+        rig.pipeline.attach()
+
+        if entry == "text":
+            rig.pipeline.run_text(raw)
+        else:
+            if entry == "unconfirmed":
+                rig.bus.publish(WakeWordDetected(phrase=WAKE_PHRASE))
+            else:
+                rig.pipeline.activate(source=SOURCE_PTT if entry == "ptt" else WAKE_PHRASE)
+            rig.pipeline.submit_audio(speech())
+
+        assert llm.asked == raw
+        assert rig.trace().ok
+        if entry != "text":
+            assert rig.trace().stt_raw == raw
+
+    def test_confirmed_wake_does_not_strip_a_different_word_prefix(self) -> None:
+        raw = "ириска лежит на столе"
+        llm = FakeLlm()
+        rig = build(settings=ai_only(), stt=FakeStt(text=raw), llm=llm)
+        rig.pipeline.attach()
+
+        rig.voice_command()
+
+        assert llm.asked == raw
+        assert rig.trace().stt_raw == raw
 
     def test_segment_reaches_recognition(self) -> None:
         rig = build()
@@ -761,6 +1225,34 @@ class TestTextEntry:
             ExecutionResult.OK,
         ]
         assert rig.pipeline.state is PipelineState.IDLE
+
+    def test_expired_queued_text_cannot_cancel_a_new_voice_request(self) -> None:
+        rig = build()
+        voice = rig.pipeline.activate(source=SOURCE_PTT)
+        previous_stages = rig.stages()
+
+        result = rig.pipeline.run_text(PHRASE, start_allowed=lambda: False)
+
+        assert result.outcome is ExecutionResult.CANCELLED
+        assert result.session_id == "" and result.trace is None
+        assert rig.pipeline.state is PipelineState.LISTENING
+        assert rig.stages() == previous_stages
+        assert rig.cancels == [] and rig.tts.said == [] and rig.actions.calls == 0
+        assert rig.pipeline.submit_audio(speech(), session_id=voice) == voice
+        assert rig.tts.said == ["Готово."]
+
+    def test_current_queued_text_uses_normal_request_and_cancellation(self) -> None:
+        rig = build()
+        voice = rig.pipeline.activate(source=SOURCE_PTT)
+
+        result = rig.pipeline.run_text(PHRASE, start_allowed=lambda: True)
+
+        assert result.ok and result.session_id != voice
+        assert rig.tts.said == ["Готово."]
+        assert [trace.outcome for trace in rig.pipeline.traces()] == [
+            ExecutionResult.CANCELLED,
+            ExecutionResult.OK,
+        ]
 
 
 class TestModes:
@@ -946,28 +1438,33 @@ class TestSegment:
         assert rig.actions.calls == 1
         assert rig.pipeline.state is PipelineState.IDLE
 
-    def test_constant_noise_eventually_gives_up(self) -> None:
+    @pytest.mark.parametrize("phrase", [WAKE_PHRASE, PTT_PHRASE])
+    def test_constant_noise_eventually_gives_up(self, phrase: str) -> None:
         """Шум не крутит сессию вечно: после предела переоткрытий окно
         закрывается — тихо для слова активации, с фразой для PTT."""
         rig = build()
         rig.pipeline.attach()
 
-        rig.wake()
+        rig.wake(phrase)
         for _ in range(_MAX_FALSE_ONSET_REARMS + 1):
             rig.spoke(duration_ms=90, reason="too_short")
 
-        assert rig.tts.said == [NOT_HEARD_MESSAGE]
+        assert rig.tts.said == ([NOT_HEARD_MESSAGE] if phrase == PTT_PHRASE else [])
         assert rig.pipeline.state is PipelineState.IDLE
         assert rig.trace().error == "too_short"
 
-    def test_missing_buffer_ends_the_session(self) -> None:
+    @pytest.mark.parametrize("phrase", [WAKE_PHRASE, PTT_PHRASE])
+    def test_missing_buffer_ends_the_session(self, phrase: str) -> None:
         rig = build(phrases=FakePhrases.empty())
         rig.pipeline.attach()
 
-        rig.voice_command()
+        rig.voice_command(phrase)
 
-        assert rig.tts.said == [NOT_HEARD_MESSAGE]
-        assert rig.trace().error == "empty segment"
+        assert rig.tts.said == []
+        assert rig.stt.heard == []
+        assert rig.actions.calls == 0
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.trace().error == "неполный PCM реплики"
 
     def test_audio_without_a_session_is_dropped(self) -> None:
         rig = build()
@@ -1005,6 +1502,539 @@ class TestSegment:
         rig.pipeline.submit_audio(speech())
 
         assert rig.actions.calls == 1
+
+
+class TestVoiceMusicRegressions:
+    """Живые границы: эхо, быстрое продолжение и фоновые команды плеера."""
+
+    @staticmethod
+    def dialogue() -> Rig:
+        rig = build(settings=settings_with(voice={"wake": {"continue_listening": True}}))
+        rig.pipeline.attach()
+        return rig
+
+    @staticmethod
+    def music_event(rig: Rig, **changes: object) -> MusicCommandDetected:
+        context = next(c for c in reversed(rig.audio_contexts) if "generation" in c)
+        values = {"phrase": "дальше", "confidence": 0.95, "generation": context["generation"]}
+        values.update(changes)
+        return MusicCommandDetected(**values)
+
+    def test_echo_that_ends_after_cooldown_does_not_become_a_followup(self) -> None:
+        rig = self.dialogue()
+        rig.tts.on_wait = lambda: rig.bus.publish(SpeechStarted())
+        rig.voice_command()
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.LISTENING
+
+        rig.audio_clock.now += 2.0
+        rig.spoke()  # Начало этой фразы пришлось на собственную озвучку.
+        assert len(rig.stt.heard) == 1
+        assert rig.actions.calls == 1
+        assert rig.pipeline.state is PipelineState.LISTENING
+
+        rig.tts.on_wait = None
+        rig.bus.publish(SpeechStarted())
+        rig.spoke()
+        assert rig.actions.calls == 2
+
+    def test_a_preview_finishing_while_detached_releases_the_gate(self) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.bus.publish(TtsStarted(text="Айрис", request_id="preview"))
+        rig.pipeline.detach()
+        rig.bus.publish(TtsFinished(request_id="preview"))
+        rig.pipeline.attach()
+        rig.wake()
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.audio_clock.now += 0.7
+        rig.wake()
+        assert rig.pipeline.state is PipelineState.LISTENING
+
+    def test_overlapping_output_requests_keep_input_closed(self) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.bus.publish(TtsStarted(text="ответ", request_id="answer"))
+        rig.bus.publish(TtsStarted(text="образец", request_id="preview"))
+        rig.bus.publish(TtsFinished(request_id="answer"))
+        rig.audio_clock.now += 2.0
+        rig.wake()
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.bus.publish(TtsFinished(request_id="preview"))
+        rig.voice_command()
+        assert rig.actions.calls == 1
+
+    def test_capture_gate_is_confirmed_before_say(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = build()
+        original = rig.tts.say
+
+        def say(text: str) -> Handle:
+            assert rig.audio_contexts[-1] == {"wait": True}
+            assert next(c for c in reversed(rig.audio_contexts) if "tts" in c)["tts"] is True
+            return original(text)
+
+        monkeypatch.setattr(rig.tts, "say", say)
+        rig.pipeline.run_text(PHRASE)
+        assert rig.tts.said
+        assert rig.audio_contexts[-1]["tts"] is False
+
+    def test_failed_capture_ack_suppresses_audio_and_allows_the_next_answer(self) -> None:
+        rig = self.dialogue()
+
+        def reject_wait(params: JsonObject) -> None:
+            if params.get("wait"):
+                raise RuntimeError("audio worker failed")
+            rig.audio_contexts.append(params)
+
+        rig.pipeline._audio_control = reject_wait
+        rig.voice_command()
+        assert rig.tts.said == []
+        assert rig.actions.calls == 1
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.audio_contexts[-1]["tts"] is False
+
+        rig.pipeline._audio_control = rig.audio_contexts.append
+        rig.voice_command()
+        assert len(rig.tts.said) == 1
+        assert rig.actions.calls == 2
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.LISTENING
+
+    def test_late_pcm_from_a_cancelled_session_cannot_enter_a_new_one(self) -> None:
+        rig = build()
+        rig.pipeline.activate(source=SOURCE_PTT)
+        previous_id = rig.pipeline.session_id
+        rig.pipeline.cancel()
+        rig.pipeline.activate(source=SOURCE_PTT)
+        new_id = rig.pipeline.session_id
+        assert previous_id != new_id
+        rig.pipeline.submit_audio(speech(), session_id=previous_id)
+        assert rig.stt.heard == []
+        assert rig.pipeline.session_id == new_id
+        assert rig.pipeline.state is PipelineState.LISTENING
+        rig.pipeline.submit_audio(speech(), session_id=new_id)
+        assert rig.actions.calls == 1
+
+    def test_session_changed_while_fetching_pcm_does_not_inherit_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.wake()
+        old_id = rig.pipeline.session_id
+
+        def fetch(_self: Pipeline, _event: SpeechEnded) -> AudioBuffer:
+            rig.pipeline.cancel()
+            rig.pipeline.activate(source=SOURCE_PTT)
+            return speech()
+
+        monkeypatch.setattr(Pipeline, "_phrase_audio", fetch)
+        rig.spoke()
+        assert rig.pipeline.session_id not in ("", old_id)
+        assert rig.stt.heard == []
+        assert rig.actions.calls == 0
+
+    @pytest.mark.parametrize("playing", [False, True])
+    def test_music_context_distinguishes_playback_from_paused_shortcuts(
+        self, playing: bool
+    ) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.pipeline.music_state_changed(
+            {"playing": playing, "paused": not playing, "track_id": "test"}
+        )
+        assert rig.audio_contexts[-1]["music"] is True
+        assert rig.audio_contexts[-1]["music_playing"] is playing
+
+        rig.wake()
+        assert rig.pipeline.state is PipelineState.LISTENING
+        assert rig.audio_contexts[-1]["music"] is False
+        assert rig.audio_contexts[-1]["music_playing"] is playing
+
+    def test_onset_before_wake_preserves_the_entire_command(self) -> None:
+        rig = build(stt=FakeStt(text="айрис громкость 50"))
+        rig.pipeline.attach()
+        rig.bus.publish(SpeechStarted())
+        rig.wake()
+        assert rig.pipeline.state is PipelineState.RECORDING
+        assert rig.scheduler.pending != (6.0,)
+        rig.spoke()
+        assert rig.stt.heard == [rig.phrases.buffer]
+        assert rig.actions.calls == 1
+
+    @pytest.mark.parametrize("during_transcription", [False, True])
+    def test_verified_wake_replays_name_and_command_by_segment_id(
+        self, monkeypatch: pytest.MonkeyPatch, during_transcription: bool
+    ) -> None:
+        """Задержка подтверждения имени не теряет следующую за ним команду."""
+        from unittest.mock import Mock
+
+        from ayris.core.worker_speech import WorkerCaller, WorkerPhraseSource
+        from ayris.workers.audio_worker import translate_audio_event
+
+        name, command = speech(400), speech()
+        segments = {41: name, 42: command}
+        fetched: list[int] = []
+
+        def fetch(worker: str, method: str, params: JsonObject, **kwargs: object) -> JsonObject:
+            assert (worker, method) == ("audio", "segment")
+            segment_id = int(str(params["segment_id"]))
+            fetched.append(segment_id)
+            audio = segments.pop(segment_id)
+            return {"available": True, "pcm": audio.pcm, "sample_rate": audio.sample_rate}
+
+        caller = Mock(spec=WorkerCaller)
+        caller.call_sync.side_effect = fetch
+        rig = build()
+        rig.pipeline.close()
+        rig.pipeline = pipeline_of(
+            rig,
+            settings=settings_with(voice={"wake": {"continue_listening": False}}),
+            stt=rig.stt,
+            tts=rig.tts,
+            actions=rig.actions,
+            matcher=library(),
+            history=rig.history,
+            phrase_source=WorkerPhraseSource(caller),
+        )
+
+        def deliver(segment_id: int) -> None:
+            event = translate_audio_event(
+                "speech_ended",
+                {
+                    "segment_id": segment_id,
+                    "duration_ms": 400 if segment_id == 41 else SEGMENT_MS,
+                    "reason": "silence",
+                    "after_wake": True,
+                },
+            )
+            assert isinstance(event, SpeechEnded)
+            rig.bus.publish(event)
+
+        def recognize(audio: AudioBuffer) -> TranscriptResult:
+            rig.stt.heard.append(audio)
+            if audio == name and during_transcription:
+                deliver(42)
+            return TranscriptResult(
+                text="Айрис" if audio == name else PHRASE,
+                confidence=0.95,
+                engine="mock",
+                duration_ms=audio.duration_ms,
+            )
+
+        monkeypatch.setattr(rig.stt, "transcribe", recognize)
+        rig.pipeline.attach()
+        try:
+            deliver(41)
+            deliver(42)
+            assert fetched == []  # До подтверждения обращения речь не уходит в STT.
+            event = translate_audio_event("wake_word", {"phrase": "айрис", "score": 0.9})
+            assert isinstance(event, WakeWordDetected)
+            rig.bus.publish(event)
+            session_id = rig.pipeline.session_id
+            deliver(41)
+            if not during_transcription:
+                assert rig.pipeline.state is PipelineState.LISTENING
+                assert rig.tts.said == []
+                deliver(42)
+            assert fetched == [41, 42]
+            assert rig.stt.heard == [name, command]
+            assert rig.actions.calls == 1
+            assert rig.tts.said == ["Готово."]
+            assert rig.pipeline.state is PipelineState.IDLE
+            assert len(rig.pipeline.traces()) == 1
+            assert rig.trace().session_id == session_id
+            assert rig.trace().ok
+        finally:
+            rig.pipeline.close()
+
+    @pytest.mark.parametrize(
+        "text,confidence",
+        [
+            ("Айрис", 0.95),
+            ("", 0.0),
+            ("шум", 0.2),
+            ("е", 0.95),
+            ("е", 0.0),
+            ("...", 0.95),
+            ("?!", 0.95),
+            ("Айрис, е", 0.95),
+        ],
+    )
+    def test_split_activation_waits_silently_for_the_command(
+        self, text: str, confidence: float
+    ) -> None:
+        llm = FakeLlm("Открываю настройки Bluetooth.")
+        rig = build(
+            settings=settings_with(
+                voice={"wake": {"continue_listening": False}, "stt": {"min_confidence": 0.8}}
+            ),
+            stt=FakeStt(text=text, confidence=confidence),
+            llm=llm,
+        )
+        rig.pipeline.attach()
+        rig.voice_command()
+        session_id = rig.pipeline.session_id
+        assert session_id
+        assert rig.pipeline.state is PipelineState.LISTENING
+        assert rig.pipeline.traces() == ()
+        assert rig.history.rows == []
+        assert rig.tts.said == []
+        assert rig.scheduler.pending == (6.0,)
+        assert not any(isinstance(event, TranscriptReady) for event in rig.events)
+        assert llm.prompts == []
+
+        rig.stt.text, rig.stt.confidence = PHRASE, 0.95
+        rig.bus.publish(SpeechStarted())
+        rig.spoke()
+        assert rig.actions.calls == 1
+        assert len(rig.pipeline.traces()) == 1
+        assert rig.trace().session_id == session_id
+        assert rig.trace().ok
+
+    @pytest.mark.parametrize("text", ["Айрис", "", "е", "?!"])
+    def test_repeated_empty_activations_are_bounded(self, text: str) -> None:
+        rig = build(stt=FakeStt(text=text))
+        rig.pipeline.attach()
+        rig.wake()
+        for _ in range(_MAX_FALSE_ONSET_REARMS + 1):
+            rig.bus.publish(SpeechStarted())
+            rig.spoke()
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.tts.said == []
+        assert len(rig.pipeline.traces()) == 1
+        assert rig.trace().outcome is ExecutionResult.ERROR
+        assert rig.scheduler.pending == ()
+
+    @pytest.mark.parametrize("text", ["7", "да"])
+    def test_short_valid_answers_reach_understanding(self, text: str) -> None:
+        rig = build(stt=FakeStt(text=text))
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert [e.text for e in rig.events if isinstance(e, TranscriptReady)] == [text]
+
+    def test_one_letter_answer_to_a_pending_question_is_kept(self) -> None:
+        context = DialogContext()
+        context.set_pending(
+            PendingRequest(
+                kind=PendingKind.SLOT,
+                question="Какую букву?",
+                command_id=7,
+                slot="letter",
+                slot_type="str",
+            )
+        )
+        rig = build(stt=FakeStt(text="е"), context=context)
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert [e.text for e in rig.events if isinstance(e, TranscriptReady)] == ["е"]
+        assert rig.actions.calls == 1
+        assert rig.actions.seen[-1].slots == {"letter": "е"}
+        assert context.pending() is None
+
+    @pytest.mark.parametrize("typed", [False, True])
+    def test_a_deliberate_one_letter_input_is_not_discarded(self, typed: bool) -> None:
+        llm = FakeLlm("Буква е.")
+        rig = build(settings=ai_only(), stt=FakeStt(text="е"), llm=llm)
+        if typed:
+            rig.pipeline.run_text("е")
+        else:
+            rig.pipeline.activate(source=SOURCE_PTT)
+            rig.pipeline.submit_audio(speech())
+        assert llm.asked == "е"
+        assert rig.tts.said == ["Буква е."]
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "айрит",
+            "айрист",
+            "айрыс",
+            "айрет",
+            "айри",
+            "Ayris",
+            "Айрис!",
+            "айлис",
+            "хайрис",
+            "хайлис",
+            "айлиса",
+        ],
+    )
+    def test_typed_address_is_an_activation_not_an_app_name(self, address: str) -> None:
+        llm = FakeLlm()
+        rig = build(settings=ai_only(), llm=llm)
+        result = rig.pipeline.run_text(address)
+        assert result.ok
+        assert result.spoken == "Я здесь, слушаю."
+        assert rig.actions.calls == 0
+        assert llm.prompts == []
+
+    @pytest.mark.parametrize("ends_during_stt", [False, True])
+    def test_command_spoken_while_wake_word_is_transcribed_is_kept(
+        self, monkeypatch: pytest.MonkeyPatch, ends_during_stt: bool
+    ) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        activation, command = speech(300), speech(1200)
+        rig.phrases.buffer = activation
+
+        def transcribe(audio: AudioBuffer) -> TranscriptResult:
+            rig.stt.heard.append(audio)
+            if audio is activation:
+                rig.phrases.buffer = command
+                rig.bus.publish(SpeechStarted())
+                if ends_during_stt:
+                    rig.spoke()
+                return TranscriptResult(text="Айрис", confidence=0.95, engine="fake")
+            return TranscriptResult(text=PHRASE, confidence=0.95, engine="fake")
+
+        monkeypatch.setattr(rig.stt, "transcribe", transcribe)
+        rig.voice_command()
+        if not ends_during_stt:
+            assert rig.pipeline.state is PipelineState.RECORDING
+            rig.spoke()
+        assert rig.stt.heard == [activation, command]
+        assert rig.actions.calls == 1
+        assert len(rig.pipeline.traces()) == 1
+
+    def test_starting_music_closes_an_existing_followup(self) -> None:
+        rig = self.dialogue()
+        rig.voice_command()
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.LISTENING
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.audio_clock.now += 2.0
+        rig.bus.publish(SpeechStarted())
+        rig.spoke()
+        assert rig.actions.calls == 1
+
+    def test_music_request_never_opens_a_followup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from ayris.actions.media.ym_player import MusicCommandResult
+
+        monkeypatch.setattr(
+            "ayris.actions.media.ym_player.execute_music_command",
+            lambda _text, **_kw: MusicCommandResult(
+                True, "Включаю музыку.", True, "", ExecutionResult.OK
+            ),
+        )
+        rig = self.dialogue()
+        rig.stt.text = "включи музыку"
+        rig.voice_command()
+        assert rig.tts.said == ["Включаю музыку."]
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == ()
+        assert rig.trace().intent == "media"
+
+    @pytest.mark.parametrize("rejected", [False, True])
+    def test_false_wake_during_music_silently_restores_shortcuts(
+        self, monkeypatch: pytest.MonkeyPatch, rejected: bool
+    ) -> None:
+        calls = []
+        monkeypatch.setattr(
+            "ayris.actions.media.ym_player.handle_music_command",
+            lambda text, **kw: calls.append((text, kw)) or (True, "Следующий трек.", False, ""),
+        )
+        llm = FakeLlm()
+        rig = build(settings=settings_with(voice={"wake": {"continue_listening": True}}), llm=llm)
+        rig.pipeline.attach()
+        rig.stt.text = ""
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
+        rig.wake()
+        for _ in range(_MAX_FALSE_ONSET_REARMS + 1):
+            rig.bus.publish(SpeechStarted())
+            if rejected:
+                rig.spoke(duration_ms=90, reason="too_short")
+            else:
+                rig.spoke()
+
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == ()
+        assert rig.tts.said == []
+        assert rig.actions.calls == 0
+        assert llm.prompts == []
+        assert calls == []
+
+        rig.bus.publish(self.music_event(rig))
+        assert calls == [("дальше", {"allow_search": False})]
+        assert rig.tts.said == []
+        assert rig.pipeline.state is PipelineState.IDLE
+
+    def test_shortcut_is_one_silent_action_without_a_session(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = []
+        monkeypatch.setattr(
+            "ayris.actions.media.ym_player.handle_music_command",
+            lambda text, **kw: calls.append((text, kw)) or (True, "Следующий трек.", False, ""),
+        )
+        rig = self.dialogue()
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
+        rig.bus.publish(self.music_event(rig))
+        rig.bus.publish(SpeechStarted())
+        rig.spoke()
+        assert calls == [("дальше", {"allow_search": False})]
+        assert rig.stt.heard == []
+        assert rig.tts.said == []
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.pipeline.traces() == ()
+        assert [reply.text for reply in rig.replies()] == ["Следующий трек."]
+
+    @pytest.mark.parametrize(
+        "case", ["old_track", "stopped", "tts", "tail", "dialogue", "low", "nan"]
+    )
+    def test_stale_or_unsafe_shortcuts_do_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        calls = []
+        monkeypatch.setattr(
+            "ayris.actions.media.ym_player.handle_music_command",
+            lambda *args, **_kw: calls.append(args) or (True, "", False, ""),
+        )
+        rig = self.dialogue()
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
+        event = self.music_event(rig)
+        if case == "old_track":
+            rig.pipeline.music_state_changed({"playing": True, "track_id": "2"})
+        elif case == "stopped":
+            rig.pipeline.music_state_changed({"playing": False, "paused": False, "track_id": "1"})
+        elif case in ("tts", "tail"):
+            rig.bus.publish(TtsStarted(text="дальше", request_id="speech"))
+            if case == "tail":
+                rig.bus.publish(TtsFinished(request_id="speech"))
+            event = self.music_event(rig)
+        elif case == "dialogue":
+            rig.wake()
+            event = self.music_event(rig)
+        else:
+            event = self.music_event(rig, confidence=float("nan") if case == "nan" else 0.5)
+        rig.bus.publish(event)
+        assert calls == []
+        assert rig.tts.said == []
+
+    def test_only_one_shortcut_can_wait_for_execution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls, queued = [], []
+        monkeypatch.setattr(
+            "ayris.actions.media.ym_player.handle_music_command",
+            lambda *args, **_kw: calls.append(args) or (True, "", False, ""),
+        )
+        rig = self.dialogue()
+        rig.pipeline._runner = queued.append
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
+        event = self.music_event(rig)
+        rig.bus.publish(event)
+        rig.bus.publish(event)
+        assert len(queued) == 1
+        rig.wake()  # Новая адресованная фраза отменяет устаревшую фоновую команду.
+        queued.pop()()
+        assert calls == []
+        rig.pipeline.cancel()
+        rig.bus.publish(self.music_event(rig))
+        queued.pop()()
+        assert calls == [("дальше",)]
 
 
 class TestCancel:
@@ -1119,6 +2149,213 @@ class TestCancel:
         ]
 
 
+class TestRequestOwnership:
+    """Старое завершение не меняет новую реплику; порядок задают события теста."""
+
+    @pytest.mark.parametrize("node", ["stt", "action", "llm"])
+    def test_cancel_then_new_request_ignores_late_result(
+        self, node: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        llm = FakeLlm()
+        rig = build(settings=ai_only() if node == "llm" else None, llm=llm)
+        scopes: list[RequestScope] = []
+
+        def replace_request() -> None:
+            scopes.append(rig.pipeline.scope)
+            assert rig.pipeline.cancel(reason="отмена A")
+            rig.pipeline.activate(source=SOURCE_PTT)
+            scopes.append(rig.pipeline.scope)
+
+        if node == "stt":
+            rig.stt.before = replace_request
+            rig.pipeline.activate(source=SOURCE_PTT)
+            rig.pipeline.submit_audio(speech())
+        elif node == "action":
+            rig.actions.before = replace_request
+            assert rig.pipeline.run_text(PHRASE).outcome is ExecutionResult.CANCELLED
+        else:
+
+            def late_answer(*args: object, **kwargs: object) -> LlmResponse:
+                replace_request()
+                return LlmResponse(text="Старый ответ", engine="fake")
+
+            monkeypatch.setattr(llm, "complete", late_answer)
+            assert rig.pipeline.run_text(UNKNOWN_PHRASE).outcome is ExecutionResult.CANCELLED
+
+        assert scopes[1].generation > scopes[0].generation
+        assert rig.pipeline.scope == scopes[1]
+        assert rig.pipeline.state is PipelineState.LISTENING
+        assert len(rig.pipeline.traces()) == 1
+        assert rig.trace().outcome is ExecutionResult.CANCELLED
+        assert rig.tts.said == []
+        assert rig.replies() == []
+        rig.pipeline.close()
+
+    @pytest.mark.parametrize("start_next", [False, True])
+    def test_cancelled_speech_cannot_start_late(self, start_next: bool) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.pipeline.activate(source=SOURCE_PTT)
+        old_scope = rig.pipeline.scope
+        rig.pipeline.cancel()
+        if start_next:
+            rig.pipeline.activate(source=SOURCE_PTT)
+        expected_scope = rig.pipeline.scope
+        rig.bus.publish(TtsStarted(text="Старый ответ", request_id="A", scope=old_scope))
+
+        assert rig.pipeline.audio_output_state is AudioOutputState.IDLE
+        assert rig.pipeline.visual_state is not AssistantState.SPEAKING
+        assert rig.pipeline.scope == expected_scope
+        rig.pipeline.close()
+
+    def test_late_and_duplicate_finish_do_not_stop_new_speech(self) -> None:
+        rig = build()
+        rig.pipeline.activate(source=SOURCE_PTT)
+        old_scope = rig.pipeline.scope
+        rig.bus.publish(TtsStarted(text="A", request_id="A", scope=old_scope))
+        rig.pipeline.cancel()
+        rig.pipeline.activate(source=SOURCE_PTT)
+        new_scope = rig.pipeline.scope
+        rig.bus.publish(TtsStarted(text="B", request_id="B", scope=new_scope))
+
+        rig.bus.publish(TtsFinished(request_id="A", scope=old_scope))
+        rig.bus.publish(TtsFinished(request_id="A", scope=old_scope))
+        rig.bus.publish(TtsFinished(request_id="B", scope=old_scope))
+        assert rig.pipeline.audio_output_state is AudioOutputState.PLAYING
+        assert rig.pipeline.scope == new_scope
+        rig.bus.publish(TtsFinished(request_id="B", scope=new_scope))
+        assert rig.pipeline.audio_output_state is AudioOutputState.IDLE
+        rig.pipeline.close()
+
+    @pytest.mark.parametrize("outcome", [ExecutionResult.OK, ExecutionResult.ERROR])
+    def test_command_waits_for_its_first_completion(self, outcome: ExecutionResult) -> None:
+        rig = build(bus=EventBus(thread_id=None))
+        rig.pipeline.close()
+        rig.pipeline = pipeline_of(rig, matcher=library(), wait_for_commands=True, tts=rig.tts)
+        executing = threading.Event()
+        rig.bus.subscribe(
+            PipelineStateChanged,
+            lambda event: executing.set() if event.state is PipelineState.EXECUTING else None,
+            weak=False,
+        )
+        results: list[PipelineResult] = []
+        worker = threading.Thread(target=lambda: results.append(rig.pipeline.run_text(PHRASE)))
+        worker.start()
+        try:
+            assert executing.wait(3)
+            scope = rig.pipeline.scope
+            rig.bus.publish(
+                CommandCompleted(
+                    request_id=scope.session_id,
+                    result=ExecutionResult.OK,
+                    scope=RequestScope(scope.session_id, scope.generation - 1),
+                )
+            )
+            assert rig.pipeline.state is PipelineState.EXECUTING
+            assert results == []
+            rig.bus.publish(
+                CommandCompleted(
+                    request_id=scope.session_id,
+                    result=outcome,
+                    error="ошибка" if outcome is ExecutionResult.ERROR else "",
+                    scope=scope,
+                )
+            )
+            rig.bus.publish(
+                CommandCompleted(
+                    request_id=scope.session_id,
+                    result=ExecutionResult.CANCELLED,
+                    scope=scope,
+                )
+            )
+            worker.join(3)
+            assert not worker.is_alive()
+            assert len(results) == 1
+            assert results[0].outcome is outcome
+            assert len(rig.pipeline.traces()) == 1
+        finally:
+            rig.pipeline.cancel()
+            worker.join(3)
+            rig.pipeline.close()
+
+    def test_overlapping_confirmations_and_late_close_keep_current_stage(self) -> None:
+        rig = build()
+
+        def ask_then_replace() -> None:
+            old = rig.pipeline.scope
+            for key in ("one", "one", "two"):
+                rig.bus.publish(
+                    ConfirmationWaiting(
+                        request_id=old.session_id,
+                        confirmation_id=key,
+                        scope=old,
+                    )
+                )
+            assert rig.pipeline.state is PipelineState.CONFIRMING
+            rig.bus.publish(
+                ConfirmationWaiting(
+                    active=False,
+                    request_id=old.session_id,
+                    confirmation_id="one",
+                    scope=old,
+                )
+            )
+            assert rig.pipeline.state is PipelineState.CONFIRMING
+            rig.bus.publish(
+                ConfirmationWaiting(
+                    active=False,
+                    request_id=old.session_id,
+                    confirmation_id="two",
+                    scope=old,
+                )
+            )
+            assert rig.pipeline.state is PipelineState.EXECUTING
+            rig.pipeline.cancel()
+            rig.pipeline.activate(source=SOURCE_PTT)
+            new = rig.pipeline.scope
+            rig.bus.publish(
+                ConfirmationWaiting(
+                    active=False,
+                    request_id=old.session_id,
+                    confirmation_id="two",
+                    scope=old,
+                )
+            )
+            rig.bus.publish(CommandCompleted(request_id=old.session_id, scope=old))
+            assert rig.pipeline.scope == new
+            assert rig.pipeline.state is PipelineState.LISTENING
+
+        rig.actions.before = ask_then_replace
+        assert rig.pipeline.run_text(PHRASE).outcome is ExecutionResult.CANCELLED
+        assert rig.tts.said == []
+        rig.pipeline.close()
+
+    def test_resume_needs_fresh_audio_ready_and_does_not_revive_request(self) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        rig.pipeline.activate(source=SOURCE_PTT)
+        rig.input_ready()
+        old_scope = rig.pipeline.scope
+        old_generation = int(str(rig.audio_contexts[-1]["generation"]))
+        assert rig.pipeline.visual_state is AssistantState.LISTENING
+
+        rig.bus.publish(SystemSuspending())
+        assert rig.pipeline.audio_input_state is AudioInputState.DISABLED
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.trace().outcome is ExecutionResult.CANCELLED
+        rig.bus.publish(SystemResumed())
+        assert rig.pipeline.audio_input_state is AudioInputState.WAITING
+        rig.bus.publish(AudioInputReady(generation=old_generation))
+        assert rig.pipeline.audio_input_state is AudioInputState.WAITING
+        rig.bus.publish(TtsStarted(text="старый ответ", request_id="old", scope=old_scope))
+        assert rig.pipeline.audio_output_state is AudioOutputState.IDLE
+        rig.input_ready()
+        assert rig.pipeline.audio_input_state is AudioInputState.READY
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == ()
+        rig.pipeline.close()
+
+
 class TestBargeIn:
     """Ровно одна живая сессия: новая активация либо перебивает, либо отказ."""
 
@@ -1191,13 +2428,332 @@ class TestBargeIn:
         assert refused == [""]
         assert rig.actions.calls == 1
 
-    def test_an_activation_during_the_action_is_refused(self) -> None:
+    def test_ptt_during_the_action_replaces_the_previous_session(self) -> None:
         rig = build()
-        refused: list[str] = []
-        rig.actions.before = lambda: refused.append(rig.pipeline.activate(source=SOURCE_PTT))
+        activated: list[str] = []
+        rig.actions.before = lambda: activated.append(rig.pipeline.activate(source=SOURCE_PTT))
 
-        assert rig.pipeline.run_text(PHRASE).ok
-        assert refused == [""]
+        assert rig.pipeline.run_text(PHRASE).outcome is ExecutionResult.CANCELLED
+        assert activated == [rig.pipeline.session_id]
+        assert activated[0]
+        assert rig.pipeline.state is PipelineState.LISTENING
+
+
+class TestVerifiedVoiceBargeIn:
+    """Синтетические проверки обмена очищенного PCM; не приёмка акустики."""
+
+    @pytest.mark.parametrize("succeeded", [True, False])
+    def test_music_result_survives_interrupted_confirmation(
+        self, monkeypatch: pytest.MonkeyPatch, succeeded: bool
+    ) -> None:
+        from ayris.actions.media import ym_player
+
+        player = ym_player.YMPlayer()
+        monkeypatch.setattr(ym_player, "get_ym_player", lambda: player)
+        calls = []
+
+        def wave(_station: str) -> ym_player.YMTrack | None:
+            calls.append("wave")
+            return ym_player.YMTrack("test", "Пример", "Исполнитель") if succeeded else None
+
+        monkeypatch.setattr(player, "play_wave", wave)
+        rig = build(settings=ai_only(), llm=FakeLlm())
+        rig.tts.on_wait = lambda: rig.pipeline.cancel(reason=CANCEL_REASON_BARGE_IN)
+        try:
+            result = rig.pipeline.run_text("включи мою волну")
+            assert calls == ["wave"]
+            assert result.outcome is ExecutionResult.CANCELLED
+            expected = ExecutionResult.OK if succeeded else ExecutionResult.ERROR
+            assert rig.history.last.result is expected
+            assert rig.history.last.params["action_outcome"] == expected.value
+            assert rig.history.last.params["response_interrupted"] is True
+            assert rig.history.last.params["spoken_fragments"] == []
+        finally:
+            rig.pipeline.close()
+            player.stop()
+
+    @staticmethod
+    def interrupt(rig: Rig, *, action_executed: bool = True) -> tuple[RequestScope, RequestScope]:
+        rig.pipeline.attach()
+        scopes: list[RequestScope] = []
+
+        def addressed() -> None:
+            old = rig.pipeline.scope
+            scopes.append(old)
+            rig.bus.publish(TtsStarted(request_id="old-answer", text="Готово.", scope=old))
+            context = next(c for c in reversed(rig.audio_contexts) if "generation" in c)
+            generation = int(str(context["generation"]))
+            before = len(rig.audio_contexts)
+            rig.bus.publish(
+                BargeInDetected(
+                    phrase=WAKE_PHRASE,
+                    confidence=0.95,
+                    engine="verified",
+                    scope=old,
+                    input_generation=generation,
+                    sample_position=1600,
+                )
+            )
+            assert len(rig.audio_contexts) == before + 1
+            payload = rig.audio_contexts[-1]
+            assert payload["barge_in_generation"] == generation
+            assert payload["barge_in_position"] == 1600
+            assert payload["session_id"] == rig.pipeline.session_id
+            scopes.append(rig.pipeline.scope)
+
+        rig.tts.on_wait = addressed
+        result = rig.pipeline.run_text(PHRASE)
+        rig.tts.on_wait = None
+        assert result.outcome is ExecutionResult.CANCELLED
+        assert rig.tts.handles[0].cancelled
+        assert result.trace.payload["response_interrupted"] is True
+        if action_executed:
+            assert result.trace.payload["action_outcome"] == "ok"
+            assert rig.history.last.result is ExecutionResult.OK
+        else:
+            assert "action_outcome" not in result.trace.payload
+            assert rig.history.last.result is ExecutionResult.CANCELLED
+        assert scopes[0] != scopes[1]
+        return scopes[0], scopes[1]
+
+    def test_saved_phrase_waits_for_exact_ack_and_survives_old_output(self) -> None:
+        rig = build()
+        old, new = self.interrupt(rig)
+        pcm = speech(800)
+        rig.phrases.buffer = pcm
+        rig.bus.publish(SpeechStarted(scope=new))
+        rig.pipeline.output_state_changed(True)
+        # Неадресованный шум и старый Started не стирают новый онсет.
+        rig.bus.publish(SpeechStarted())
+        rig.bus.publish(TtsStarted(request_id="late-start", text="Поздний вывод.", scope=old))
+        rig.bus.publish(SpeechEnded(scope=old, reason="flush"))
+        rig.bus.publish(SpeechEnded(reason="flush"))
+        assert rig.pipeline.state is PipelineState.RECORDING
+        rig.bus.publish(SpeechEnded(scope=new, segment_id=17, duration_ms=800))
+        assert rig.stt.heard == []
+        assert rig.pipeline.audio_output_state is AudioOutputState.PLAYING
+        rig.pipeline.audio_handoff_completed(old, accepted=True)
+        assert rig.stt.heard == []
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        assert rig.stt.heard == [pcm]
+        assert rig.actions.calls == 2
+        assert rig.trace().source == SOURCE_BARGE_IN
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        rig.bus.publish(SpeechEnded(scope=new, segment_id=17, duration_ms=800))
+        assert rig.stt.heard == [pcm]
+
+    @pytest.mark.parametrize(
+        ("samples", "expected"),
+        [
+            ([300, -300] * 6400, [1200, -1200] * 6400),
+            ([300] * 12799 + [-16384], [480] * 12799 + [-26214]),
+            ([4096, -4096] * 6400, [4096, -4096] * 6400),
+        ],
+        ids=["quiet", "peak-limited", "loud"],
+    )
+    def test_barge_in_gains_quiet_pcm_for_stt(
+        self, samples: list[int], expected: list[int]
+    ) -> None:
+        from array import array
+
+        rig = build()
+        try:
+            _, new = self.interrupt(rig)
+            original = AudioBuffer(array("h", samples).tobytes())
+            rig.phrases.buffer = original
+            rig.pipeline.audio_handoff_completed(new, accepted=True)
+
+            rig.bus.publish(SpeechEnded(scope=new, segment_id=17, duration_ms=800))
+
+            assert rig.stt.heard == [AudioBuffer(array("h", expected).tobytes())]
+            assert rig.phrases.buffer == original
+        finally:
+            rig.pipeline.close()
+
+    @pytest.mark.parametrize(
+        "raw, command",
+        [
+            ("айриспроверка два", "проверка два"),
+            ("Айирис, повтори слово апельсин", "повтори слово апельсин"),
+            ("арис повтори слово апельсин", "повтори слово апельсин"),
+            ("алис повтори слово апельсин", "повтори слово апельсин"),
+            ("ариска лежит на столе", "ариска лежит на столе"),
+        ],
+    )
+    def test_barge_in_separates_the_address_from_the_saved_command(
+        self, raw: str, command: str
+    ) -> None:
+        llm = FakeLlm()
+        rig = build(settings=ai_only(), stt=FakeStt(text=raw), llm=llm)
+        _, new = self.interrupt(rig, action_executed=False)
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+
+        rig.bus.publish(SpeechEnded(scope=new))
+
+        assert llm.asked == command
+        assert rig.trace().stt_raw == raw
+        assert rig.trace().source == SOURCE_BARGE_IN
+        assert rig.trace().ok
+
+    @pytest.mark.parametrize(
+        "raw, joined, profile, command",
+        [
+            (
+                "айрис повтори слово карандаш айрис повтори слово карандаш",
+                True,
+                "custom",
+                "повтори слово карандаш",
+            ),
+            (
+                "Айрис, повтори слово карандаш. Айрис, повтори слово карандаш.",
+                True,
+                "custom",
+                "повтори слово карандаш",
+            ),
+            (
+                "айрис повтори слово карандаш айрис повтори слово самолёт",
+                True,
+                "custom",
+                "повтори слово карандаш айрис повтори слово самолёт",
+            ),
+            (
+                "айрис запиши айрис запиши",
+                False,
+                "custom",
+                "запиши айрис запиши",
+            ),
+            (
+                "айрис запиши слово карандаш слово карандаш",
+                True,
+                "custom",
+                "запиши слово карандаш слово карандаш",
+            ),
+            (
+                "айрис запиши айрис запиши",
+                True,
+                "dictation",
+                "запиши айрис запиши",
+            ),
+        ],
+    )
+    def test_barge_in_collapses_only_exact_addressed_retries_in_joined_audio(
+        self, raw: str, joined: bool, profile: str, command: str
+    ) -> None:
+        llm = FakeLlm()
+        rig = build(settings=ai_only(), stt=FakeStt(text=raw), llm=llm)
+        _, new = self.interrupt(rig, action_executed=False)
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        if joined:
+            rig.bus.publish(
+                SpeechEnded(scope=new, segment_id=1, handoff_pending=True, endpoint_profile=profile)
+            )
+            assert rig.stt.heard == []
+
+        rig.bus.publish(SpeechEnded(scope=new, segment_id=2, endpoint_profile=profile))
+
+        assert len(rig.stt.heard) == 1
+        assert llm.asked == command
+        assert rig.trace().stt_raw == raw
+
+    def test_rejected_ack_never_executes_saved_phrase(self) -> None:
+        rig = build()
+        _, new = self.interrupt(rig)
+        rig.bus.publish(SpeechEnded(scope=new, segment_id=1))
+        rig.pipeline.audio_handoff_completed(new, accepted=False)
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        assert rig.stt.heard == []
+        assert rig.actions.calls == 1
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.trace().outcome is ExecutionResult.CANCELLED
+
+    def test_missing_ack_has_bounded_wait(self) -> None:
+        rig = build()
+        _, new = self.interrupt(rig)
+        rig.bus.publish(SpeechEnded(scope=new, segment_id=1))
+        rig.scheduler.fire_all()
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        assert rig.stt.heard == []
+        assert rig.pipeline.state is PipelineState.IDLE
+
+    @pytest.mark.parametrize("phrase", ["айрис стоп", "айрис хватит", "айрис останови ответ"])
+    def test_addressed_stop_only_stops_response(self, phrase: str) -> None:
+        rig = build(stt=FakeStt(text=phrase))
+        _, new = self.interrupt(rig)
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        rig.bus.publish(SpeechEnded(scope=new))
+        assert rig.actions.calls == 1
+        assert rig.tts.said == ["Готово."]
+        assert rig.pipeline.state is PipelineState.IDLE
+
+    def test_pause_is_a_new_command_and_keeps_music_context(self) -> None:
+        matcher = Matcher.from_triggers(
+            [
+                Trigger(id=1, command_id=7, pattern=PHRASE),
+                Trigger(id=2, command_id=9, pattern="пауза"),
+            ]
+        )
+        rig = build(stt=FakeStt(text="айрис пауза"), matcher=matcher)
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "music"})
+        _, new = self.interrupt(rig)
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        rig.bus.publish(SpeechEnded(scope=new))
+        assert [item.command_id for item in rig.actions.seen] == [7, 9]
+        assert rig.audio_contexts[-1]["music_playing"] is True
+
+    def test_late_finish_updates_own_history_without_changing_new_recording(self) -> None:
+        rig = build()
+        old, new = self.interrupt(rig)
+        rig.bus.publish(SpeechStarted(scope=new))
+        finished = TtsFinished(
+            scope=old,
+            request_id="old-answer",
+            text="Первая фраза. Вторая фраза.",
+            reason="cancelled",
+            spoken_fragments=("Первая фраза.",),
+            playback_tail_unknown=True,
+        )
+        rig.bus.publish(finished)
+        rig.bus.publish(finished)
+        assert rig.pipeline.scope == new
+        assert rig.pipeline.state is PipelineState.RECORDING
+        row = rig.history.rows[0]
+        assert row.result is ExecutionResult.OK
+        assert row.params["dialogue_outcome"] == "cancelled"
+        assert row.params["response_interrupted"] is True
+        assert row.params["spoken_fragments"] == ["Первая фраза."]
+        assert row.params["playback_tail_unknown"] is True
+        assert rig.pipeline.traces()[0].payload["spoken_fragments"] == ["Первая фраза."]
+
+    @pytest.mark.parametrize("reason", ["error", "cancelled"])
+    def test_failed_output_never_opens_followup(self, reason: str) -> None:
+        rig = build(settings=settings_with(voice={"wake": {"continue_listening": True}}))
+        rig.pipeline.attach()
+
+        def failed() -> None:
+            scope = rig.pipeline.scope
+            event = TtsFinished(request_id=scope.session_id, scope=scope, reason=reason)
+            rig.bus.publish(event)
+            rig.bus.publish(event)
+
+        rig.tts.on_wait = failed
+        rig.voice_command()
+        rig.input_ready()
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == ()
+
+    def test_sleep_revokes_handoff_and_old_ready_after_resume(self) -> None:
+        rig = build(settings=settings_with(voice={"wake": {"continue_listening": True}}))
+        old, new = self.interrupt(rig)
+        generation = int(str(rig.audio_contexts[-1]["generation"]))
+        rig.bus.publish(SystemSuspending())
+        rig.bus.publish(SystemResumed())
+        rig.pipeline.audio_handoff_completed(new, accepted=True)
+        rig.bus.publish(TtsFinished(request_id="old-answer", scope=old))
+        rig.bus.publish(AudioInputReady(scope=new, generation=generation))
+        rig.bus.publish(SpeechEnded(scope=new))
+        assert rig.stt.heard == []
+        assert rig.pipeline.state is PipelineState.IDLE
 
 
 class TestTimeouts:
@@ -1205,15 +2761,20 @@ class TestTimeouts:
 
     def test_listening_deadline_comes_from_the_settings(self) -> None:
         rig = build(settings=settings_with(voice={"wake": {"listen_window_sec": 4.0}}))
+        rig.pipeline.attach()
 
         rig.pipeline.activate(source=SOURCE_PTT)
+        assert rig.scheduler.pending == ()
+        rig.input_ready()
 
         assert rig.scheduler.pending == (4.0,)
 
     def test_a_hotkey_that_heard_nothing_says_so(self) -> None:
         rig = build()
+        rig.pipeline.attach()
 
         rig.pipeline.activate(source=SOURCE_PTT)
+        rig.input_ready()
         assert rig.scheduler.fire_all() == 1
 
         assert rig.tts.said == [NOTHING_SAID_MESSAGE]
@@ -1221,12 +2782,33 @@ class TestTimeouts:
         assert rig.trace().outcome is ExecutionResult.TIMEOUT
         assert rig.trace().error == "timeout in listening"
 
+    def test_cancel_between_timeout_and_detached_speech_stays_silent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig = build()
+        rig.pipeline.attach()
+        detached = Pipeline._speak_detached
+
+        def cancel_before_speech(pipeline: Pipeline, text: str, **kwargs: object) -> None:
+            pipeline.cancel(reason="отмена после таймаута")
+            detached(pipeline, text, **kwargs)
+
+        monkeypatch.setattr(Pipeline, "_speak_detached", cancel_before_speech)
+        rig.pipeline.activate(source=SOURCE_PTT)
+        rig.input_ready()
+        rig.scheduler.fire_all()
+
+        assert rig.tts.said == []
+        assert rig.replies() == []
+        assert rig.trace().outcome is ExecutionResult.TIMEOUT
+
     def test_a_wake_word_that_heard_nothing_stays_quiet(self) -> None:
         """Слово активации срабатывает само; озвучивать каждый ложный — хуже."""
         rig = build()
         rig.pipeline.attach()
 
         rig.wake()
+        rig.input_ready()
         rig.scheduler.fire_all()
 
         assert rig.tts.said == []
@@ -1264,9 +2846,11 @@ class TestTimeouts:
 
     def test_new_deadlines_apply_from_the_next_session(self) -> None:
         rig = build(settings=settings_with(voice={"wake": {"listen_window_sec": 4.0}}))
+        rig.pipeline.attach()
 
         rig.pipeline.apply_settings(settings_with(voice={"wake": {"listen_window_sec": 9.0}}))
         rig.pipeline.activate(source=SOURCE_PTT)
+        rig.input_ready()
 
         assert rig.scheduler.pending == (9.0,)
 
@@ -1286,9 +2870,14 @@ class TestFollowUp:
         rig.voice_command()
 
         assert rig.tts.said == ["Готово."]
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == ()
+        rig.input_ready()
         assert rig.pipeline.state is PipelineState.LISTENING
         assert rig.pipeline.session_id != ""
         # Окно диалога — то же «ожидание начала речи», что и у слова активации.
+        assert rig.scheduler.pending == ()
+        rig.input_ready()  # Capture подтвердил нового владельца follow-up.
         assert rig.scheduler.pending == (6.0,)
 
     def test_the_re_opened_window_is_a_follow_up_session(self) -> None:
@@ -1296,6 +2885,7 @@ class TestFollowUp:
         rig.pipeline.attach()
 
         rig.voice_command()
+        rig.input_ready()
 
         assert rig.pipeline.state is PipelineState.LISTENING
         # Последний закрытый трейс — проход по слову активации; продолжение ещё открыто.
@@ -1306,6 +2896,8 @@ class TestFollowUp:
         rig.pipeline.attach()
 
         rig.voice_command()
+        rig.input_ready()
+        rig.input_ready()
         assert rig.scheduler.fire_all() == 1  # никто не заговорил — окно тихо закрылось
 
         assert rig.tts.said == ["Готово."]  # ни одного «не расслышала»
@@ -1318,10 +2910,189 @@ class TestFollowUp:
         rig.pipeline.attach()
 
         rig.voice_command()  # «айрис, …» → ответ, окно снова открыто
+        rig.input_ready()
+        rig.bus.publish(SpeechStarted())
+        assert rig.pipeline.state is PipelineState.RECORDING
         rig.spoke()  # вторая фраза — уже без слова активации
 
         assert rig.actions.calls == 2
+        rig.input_ready()
         assert rig.pipeline.state is PipelineState.LISTENING
+
+    def test_repeated_name_in_followup_keeps_the_recorded_command(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ayris.audio.capture import CaptureSettings
+        from ayris.audio.ring_buffer import RingBuffer
+        from ayris.audio.segmenter import EndReason, SpeechSegment, SpeechStart
+        from ayris.audio.wake_word import WakeDetection, WakePhrase
+        from ayris.audio.wake_word.verification import VerifiedWake
+        from ayris.core.worker_speech import WorkerCaller, WorkerPhraseSource
+        from ayris.workers.audio_worker import AudioWorker, translate_audio_event
+
+        rig = build(settings=self._settings(continue_listening=True))
+        rig.pipeline.attach()
+        rig.voice_command()
+        rig.input_ready()
+        rig.input_ready()
+        scope = rig.pipeline.scope
+        cancels_before = list(rig.cancels)
+        audio = speech()
+        ring = RingBuffer(seconds=10, sample_rate=audio.sample_rate)
+        ring.write(bytes(audio.sample_rate * 2 * 3))
+        worker = AudioWorker(
+            SimpleNamespace(
+                params={},
+                logger=lambda: logging.getLogger("repeated-followup-name-test"),
+                emit=lambda *_args, **_kwargs: None,
+            )
+        )
+        worker._capture = SimpleNamespace(
+            settings=CaptureSettings(sample_rate=audio.sample_rate),
+            position=ring.position,
+            read_from=ring.read_from,
+        )
+        worker._wake = SimpleNamespace(
+            generation=1, phrases=(WakePhrase("айрис"),), reset=lambda: None
+        )
+        worker._wake_verifier = SimpleNamespace(
+            sample_rate=16000,
+            phrases=lambda _: ("айрис",),
+            verify=lambda *_: VerifiedWake("айрис", 0.95, 1.8, 2.2),
+        )
+        worker.voice_context(rig.audio_contexts[-1])
+
+        def publish(kind: str, payload: JsonObject, *, scope: RequestScope) -> None:
+            event = translate_audio_event(kind, payload)
+            if event is not None:
+                rig.bus.publish(replace(event, scope=scope))
+
+        monkeypatch.setattr(worker, "emit", publish)
+        caller = Mock(spec=WorkerCaller)
+        # call_sync передаёт params позиционно, сохраняя RequestLifetime координатора.
+        caller.call_sync.side_effect = lambda _kind, _method, params, **_kwargs: worker.segment(
+            params
+        )
+        rig.pipeline._phrase_source = WorkerPhraseSource(caller)
+        worker._on_speech_started(SpeechStart(0, 0))
+        assert rig.pipeline.state is PipelineState.RECORDING
+        worker._on_wake(WakeDetection("айрис", 0.8, generation=worker._wake.generation))
+        assert rig.pipeline.scope == worker._input_scope == scope
+        worker._on_speech_ended(
+            SpeechSegment(audio.pcm, audio.sample_rate, 0, 0, SEGMENT_MS, EndReason.SILENCE)
+        )
+        assert [item.pcm for item in rig.stt.heard] == [audio.pcm, audio.pcm]
+        assert rig.actions.calls == 2 and rig.cancels == cancels_before
+        assert rig.trace().source == SOURCE_FOLLOWUP
+        assert worker._segments == {}
+
+    def test_finished_speech_does_not_listen_until_output_and_capture_are_ready(self) -> None:
+        rig = build(settings=self._settings(continue_listening=True))
+        rig.pipeline.attach()
+
+        def finish_before_output() -> None:
+            rig.pipeline.output_state_changed(True)
+            rig.bus.publish(TtsStarted(text="Готово.", request_id="answer"))
+            rig.bus.publish(TtsFinished(request_id="answer"))
+
+        rig.tts.on_wait = finish_before_output
+        rig.voice_command()
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == ()
+        # Даже запоздавшее подтверждение не открывает микрофон поверх вывода.
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.audio_clock.now += 5.0
+        rig.pipeline.output_state_changed(False)
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == ()
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.LISTENING
+        assert rig.scheduler.pending == ()
+        assert rig.pipeline.visual_state is AssistantState.IDLE
+        rig.input_ready()
+        assert rig.scheduler.pending == (6.0,)
+        # Первое слово сразу после «Слушаю» принимается без второго гейта.
+        rig.bus.publish(SpeechStarted())
+        assert rig.pipeline.state is PipelineState.RECORDING
+
+    def test_a_stale_ready_event_cannot_open_a_new_input_context(self) -> None:
+        rig = build(settings=self._settings(continue_listening=True))
+        rig.pipeline.attach()
+        old = rig.audio_contexts[-1]["generation"]
+        rig.voice_command()
+        rig.bus.publish(AudioInputReady(generation=int(str(old))))
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.LISTENING
+        session_id = rig.pipeline.session_id
+        rig.input_ready()
+        assert rig.pipeline.session_id == session_id
+
+    @pytest.mark.parametrize("interruption", ["cancel", "detach", "setting", "music", "manual"])
+    def test_pending_followup_is_cancelled_by_new_intent(self, interruption: str) -> None:
+        rig = build(settings=self._settings(continue_listening=True))
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert rig.pipeline.state is PipelineState.IDLE
+        if interruption == "cancel":
+            rig.pipeline.cancel()
+        elif interruption == "detach":
+            rig.pipeline.detach()
+            rig.pipeline.attach()
+        elif interruption == "setting":
+            rig.pipeline.apply_settings(self._settings(continue_listening=False))
+        elif interruption == "music":
+            rig.pipeline.music_state_changed({"playing": True, "track_id": "test"})
+        else:
+            rig.pipeline.activate(source=SOURCE_PTT)
+        expected_session = rig.pipeline.session_id
+        rig.input_ready()
+        assert rig.pipeline.session_id == expected_session
+        assert rig.pipeline.state is (
+            PipelineState.LISTENING if interruption == "manual" else PipelineState.IDLE
+        )
+
+    def test_duplicate_tts_finish_does_not_make_an_open_window_deaf(self) -> None:
+        rig = build(settings=self._settings(continue_listening=True))
+        rig.pipeline.attach()
+        rig.voice_command()
+        rig.input_ready()
+        rig.bus.publish(TtsFinished(request_id="already-finished"))
+        rig.bus.publish(SpeechStarted())
+        assert rig.pipeline.state is PipelineState.RECORDING
+
+    def test_direct_capture_waits_out_the_tail_before_starting_the_listening_deadline(self) -> None:
+        rig = build(settings=self._settings(continue_listening=True))
+        rig.pipeline._audio_control = None
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == pytest.approx((0.6,))
+
+        rig.audio_clock.now += 0.59
+        rig.scheduler.fire_all()
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.scheduler.pending == pytest.approx((0.01,))
+        rig.audio_clock.now += 0.02
+        rig.scheduler.fire_all()
+        assert rig.pipeline.state is PipelineState.LISTENING
+        assert rig.scheduler.pending == (6.0,)
+        rig.bus.publish(SpeechStarted())
+        assert rig.pipeline.state is PipelineState.RECORDING
+
+    def test_cancelling_direct_capture_also_cancels_its_pending_tail_timer(self) -> None:
+        rig = build(settings=self._settings(continue_listening=True))
+        rig.pipeline._audio_control = None
+        rig.pipeline.attach()
+        rig.voice_command()
+        rig.pipeline.cancel()
+        rig.audio_clock.now += 1.0
+        assert rig.scheduler.fire_all() == 0
+        assert rig.pipeline.state is PipelineState.IDLE
 
     def test_it_stays_one_shot_when_switched_off(self) -> None:
         rig = build(settings=self._settings(continue_listening=False))
@@ -1710,6 +3481,15 @@ class TestWiring:
             actions=rig.actions,
         )
 
+        def play_answer() -> None:
+            assert pipeline.audio_output_state is AudioOutputState.PREPARING
+            assert overlay.state is AssistantState.THINKING
+            rig.bus.publish(TtsStarted(text="Готово.", request_id="answer", scope=pipeline.scope))
+            assert pipeline.audio_output_state is AudioOutputState.PLAYING
+            assert overlay.state is AssistantState.SPEAKING
+            rig.bus.publish(TtsFinished(request_id="answer", scope=pipeline.scope))
+
+        rig.tts.on_wait = play_answer
         pipeline.run_text(PHRASE)
 
         assert [event.state for event in modes] == [

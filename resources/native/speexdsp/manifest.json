@@ -1,0 +1,17 @@
+{
+  "name": "SpeexDSP",
+  "version": "1.2.1",
+  "license": "BSD-3-Clause",
+  "upstream": "https://www.speex.org/",
+  "source": "https://github.com/xiph/speexdsp/tree/SpeexDSP-1.2.1",
+  "binary_distribution": "MSYS2 UCRT64, mingw-w64-ucrt-x86_64-speexdsp 1.2.1-2",
+  "package_url": "https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-speexdsp-1.2.1-2-any.pkg.tar.zst",
+  "package_sha256": "397f3e3b7922cc7016c965ba42a67c22372ab8e0c4c144eddd26092a562acbf8",
+  "platform": "Windows x64, UCRT",
+  "abi": "C cdecl, ctypes; Python 3.11 and 3.12 x64",
+  "dependencies": ["KERNEL32.dll", "Windows Universal CRT"],
+  "files": {
+    "libspeexdsp-1.dll": "3a5104e7ac0ba3e0bc49fc42ffb2fe1316773cbc031a652fa4b7af130092718d",
+    "LICENSE": "2654a4264b2bfe298dedc508748d140111840c315cc8eb646a3a68c13fa75b01"
+  }
+}

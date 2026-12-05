@@ -303,6 +303,11 @@ class LlmClient(ABC):
     #: Whether this client can pass ``tools`` to the model and return tool calls.
     supports_tools: ClassVar[bool] = False
 
+    @property
+    def streaming_transport(self) -> bool:
+        """Первый delta действительно приходит до готовности полного ответа."""
+        return self.supports_streaming
+
     #: Whether this client can reach a model at all. ``False`` on
     #: :class:`NullLlmClient` and on a provider missing its API key, and the
     #: pipeline checks it before building a prompt.

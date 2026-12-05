@@ -53,6 +53,7 @@ import json
 import logging
 import shutil
 import tempfile
+from collections.abc import Iterable
 from contextlib import suppress
 from inspect import signature
 from pathlib import Path
@@ -99,6 +100,7 @@ _ESPEAK_DATA_DIR_NAME: Final = "espeak-ng-data"
 #: Present in every espeak data folder; used to tell a finished copy from a
 #: half-written one.
 _ESPEAK_MARKER: Final = "phontab"
+_ESPEAK_SELECTED: dict[str, Path] = {}
 
 
 def find_voice_files(model: Path) -> tuple[Path, Path]:
@@ -233,12 +235,7 @@ class PiperTtsEngine(TtsEngine):
 
         use_cuda = options.gpu == "cuda"
         try:
-            loaded = piper.PiperVoice.load(
-                str(model_path),
-                config_path=str(config_path),
-                use_cuda=use_cuda,
-                **_espeak_argument(piper),
-            )
+            loaded = _load_voice(piper, model_path, config, options)
         except Exception as exc:  # onnxruntime raises its own exception types
             raise TtsError(
                 f"piper: cannot load {model_path.name}: {exc}",
@@ -400,6 +397,40 @@ class PiperTtsEngine(TtsEngine):
 # ------------------------------------------------------------------- shaping
 
 
+def _load_voice(
+    piper: Any,
+    model_path: Path,
+    config: dict[str, Any],
+    options: TtsOptions,
+) -> Any:
+    """Build one bounded ONNX session without changing vendor module globals.
+
+    Piper's loader creates a spinning pool on every available core and ignores
+    our CPU budget. Idle synthesis then competes with the capture/writer threads
+    and can break the continuous render reference needed by AEC.
+    """
+    import onnxruntime
+
+    session_options = onnxruntime.SessionOptions()
+    session_options.intra_op_num_threads = max(1, options.threads)
+    session_options.inter_op_num_threads = 1
+    session_options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    session_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    session_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    providers: list[Any] = ["CPUExecutionProvider"]
+    if options.gpu == "cuda":
+        providers = [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})]
+    session = onnxruntime.InferenceSession(
+        str(model_path), sess_options=session_options, providers=providers
+    )
+    from piper.config import PiperConfig
+
+    arguments: dict[str, Any] = _espeak_argument(piper)
+    if "espeak_data_dir" in arguments:
+        arguments["espeak_data_dir"] = Path(arguments["espeak_data_dir"])
+    return piper.PiperVoice(session=session, config=PiperConfig.from_dict(config), **arguments)
+
+
 def _resample_pitch(pcm: bytes, rate: int, factor: float) -> bytes:
     """Shift pitch by ``factor`` by resampling and claiming the same rate.
 
@@ -440,7 +471,8 @@ def _espeak_argument(piper: Any) -> dict[str, str]:
         return {}
     if "espeak_data_dir" not in signature(piper.PiperVoice.load).parameters:
         return {}
-    safe = native_path(data_dir) or _ascii_espeak_copy(data_dir)
+    safe_path = espeak_data_path(data_dir, create=True)
+    safe = str(safe_path) if safe_path is not None else None
     if safe is None:
         raise TtsError(
             f"piper: espeak data at {data_dir} has no ASCII spelling",
@@ -449,7 +481,44 @@ def _espeak_argument(piper: Any) -> dict[str, str]:
     return {"espeak_data_dir": safe}
 
 
-def _ascii_espeak_copy(data_dir: Path) -> str | None:
+def espeak_data_path(
+    data_dir: Path, *, create: bool = False, destinations: Iterable[Path] | None = None
+) -> Path | None:
+    """Общий фактический espeak путь loader и read-only fingerprint.
+
+    Существующая ASCII-копия выбирается до создания новых каталогов. Monitor
+    никогда не копирует данные и не меняет профиль.
+    """
+    identity = str(data_dir.absolute())
+    if identity in _ESPEAK_SELECTED:
+        selected = _ESPEAK_SELECTED[identity]
+        return selected if (selected / _ESPEAK_MARKER).is_file() else None
+    safe = native_path(data_dir)
+    if safe is not None:
+        selected = Path(safe)
+        if not (selected / _ESPEAK_MARKER).is_file():
+            return None
+        _ESPEAK_SELECTED[identity] = selected
+        return selected
+    parents = tuple(_copy_destinations() if destinations is None else destinations)
+    for parent in parents:
+        target = native_path(parent)
+        if target is not None:
+            destination = Path(target) / _ESPEAK_DATA_DIR_NAME
+            if (destination / _ESPEAK_MARKER).is_file():
+                _ESPEAK_SELECTED[identity] = destination
+                return destination
+    if not create:
+        return None
+    copied = _ascii_espeak_copy(data_dir, destinations=parents)
+    if copied is None:
+        return None
+    selected = Path(copied)
+    _ESPEAK_SELECTED[identity] = selected
+    return selected
+
+
+def _ascii_espeak_copy(data_dir: Path, *, destinations: Iterable[Path] | None = None) -> str | None:
     """Copy espeak's data somewhere with an ASCII name, and say where.
 
     Nineteen megabytes, once, and only for an installation Python cannot even
@@ -457,7 +526,7 @@ def _ascii_espeak_copy(data_dir: Path) -> str | None:
     ``D:\\Программы`` on a disk with 8.3 names switched off.  Copying beats
     refusing: without this, Russian synthesis is simply unavailable.
     """
-    for parent in _copy_destinations():
+    for parent in _copy_destinations() if destinations is None else destinations:
         try:
             parent.mkdir(parents=True, exist_ok=True)
         except OSError:  # pragma: no cover - an unwritable cache is the next case
@@ -505,7 +574,7 @@ def _copy_destinations() -> Iterator[Path]:
 # ------------------------------------------------------------- config reading
 
 
-def _resolve_model_path(voice: VoiceSpec) -> Path:
+def _resolve_model_path(voice: VoiceSpec, *, directory: Path | None = None) -> Path:
     """Where the voice's model file should be.
 
     An explicit path wins; otherwise the identifier is looked up in the profile's
@@ -520,7 +589,9 @@ def _resolve_model_path(voice: VoiceSpec) -> Path:
     # add the suffix when it is missing.
     stem = voice.voice_id
     name = stem if stem.endswith(_MODEL_SUFFIX) else f"{stem}{_MODEL_SUFFIX}"
-    return get_paths().tts_models_dir / name
+    if directory is None:
+        directory = get_paths().tts_models_dir
+    return directory / name
 
 
 def _read_config(path: Path) -> dict[str, Any] | None:

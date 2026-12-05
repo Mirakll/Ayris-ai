@@ -13,6 +13,7 @@ drive it directly. Closing only hides it; :meth:`exit` is the real shutdown.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Final, Protocol, cast
@@ -645,6 +646,11 @@ class MainWindow(QMainWindow):
 
     def _on_config_changed(self, event: ConfigChanged) -> None:
         """Reflect a live «Панель / Сфера» edit in the running window."""
+        from ayris.audio.endpoint_runtime import ENDPOINT_PATHS, endpoint_values
+
+        if self._obsidian_view is not None and ENDPOINT_PATHS.intersection(event.diff.paths):
+            values = endpoint_values(event.settings.voice.audio_input)
+            self._obsidian_view.run_js(f"window.syncEndpointFromConfig?.({json.dumps(values)});")
         if not event.touches("overlay"):
             return
         overlay = event.settings.overlay

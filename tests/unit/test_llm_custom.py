@@ -27,6 +27,7 @@ import httpx
 import pytest
 
 from ayris.core.models import JsonObject
+from ayris.core.request_scope import RequestScope
 from ayris.core.secrets import SecretsStore, reset_secrets
 from ayris.nlu.llm.base import FinishReason, LlmClient, LlmMessage
 from ayris.nlu.llm.custom_client import CustomOpenAiLlmClient
@@ -371,7 +372,9 @@ class FakeContext:
     def check_cancelled(self) -> None:
         return None
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
+    def emit(
+        self, kind: str, payload: JsonObject | None = None, *, scope: RequestScope | None = None
+    ) -> None:
         self.events.append((kind, dict(payload or {})))
 
     def logger(self, suffix: str = "") -> Any:

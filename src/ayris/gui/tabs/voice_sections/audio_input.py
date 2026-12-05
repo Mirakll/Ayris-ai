@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, QSignalBlocker, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, QTimer, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -12,7 +12,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ayris.audio.barge_in import runtime_status as barge_in_status
 from ayris.audio.devices import DeviceDirection, list_devices
+from ayris.audio.endpoint_runtime import ENDPOINT_PATHS, endpoint_status, endpoint_values
+from ayris.audio.endpointing import endpoint_rules
 from ayris.audio.worker_source import worker_calibration_source
 from ayris.core.config import AudioInputConfig, RestartScope
 from ayris.core.errors import AudioError
@@ -44,6 +47,12 @@ _DENOISE = {
     "rnnoise": "RNNoise (лучшее качество, +~10 мс)",
     "spectral": "Спектральное (лёгкое)",
 }
+_ENDPOINT_PROFILES = {
+    "command": "Короткая команда",
+    "normal": "Обычная речь",
+    "dictation": "Диктовка",
+    "custom": "Свой",
+}
 #: The identifier the config stores for «system default».
 _DEFAULT_DEVICE = ""
 
@@ -64,6 +73,23 @@ class AudioInputSection:
         self._runner = AsyncRunner(tab)
         self._runner.finished.connect(self._on_calibrated)
         self._runner.failed.connect(self._on_calibration_failed)
+        self._endpoint_runner = AsyncRunner(tab)
+        self._endpoint_runner.finished.connect(self._on_endpoint_status)
+        self._endpoint_runner.failed.connect(self._on_endpoint_error)
+        self._barge_runner = AsyncRunner(tab)
+        self._barge_runner.finished.connect(self._on_barge_status)
+        self._barge_runner.failed.connect(self._on_barge_error)
+        self._barge_busy = False
+        self._endpoint_busy = False
+        self._endpoint_disposed = False
+        self._endpoint_save_error = ""
+        self._endpoint_timer = QTimer(tab)
+        self._endpoint_timer.setInterval(1000)
+        self._endpoint_timer.timeout.connect(self._poll_endpoint)
+        self._endpoint_timer.timeout.connect(self._poll_barge)
+        self._endpoint_timer.start()
+        tab.add_teardown(self._dispose_endpoint)
+        tab.save_failed.connect(self._on_endpoint_save_failed)
         #: Values calibration overwrote on the last run, so «Вернуть прежние
         #: значения» can undo an auto-applied recommendation the user disliked.
         self._previous: dict[str, object] | None = None
@@ -147,8 +173,179 @@ class AudioInputSection:
             self._denoise_combo,
         )
 
+        self._build_endpoint_card()
+        self._barge_status = QLabel("Проверяем доступность. Для перебивания доступен PTT.")
+        self._barge_status.setProperty("role", "secondary")
+        self._barge_status.setWordWrap(True)
+        self._barge_status.setAccessibleName("Доступность голосового перебивания")
+        tab.add_block(
+            "Голосовое перебивание",
+            "Во время ответа обратитесь по имени: «Айрис, стоп» или произнесите новую команду. "
+            "PTT и кнопка отмены доступны независимо от голосового перебивания.",
+            self._barge_status,
+        )
         self._build_calibrate_card()
         tab.add_restart_bar(RestartScope.AUDIO)
+
+    def _build_endpoint_card(self) -> None:
+        tab = self._tab
+        body = tab.panel()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(tab.theme.metric("spacing_sm"))
+        self._endpoint_combo = ThemedComboBox()
+        tab.tame_combo(self._endpoint_combo)
+        for value, label in combo_options(AudioInputConfig, "endpoint_profile", _ENDPOINT_PROFILES):
+            self._endpoint_combo.addItem(label, value)
+        tab.bind_combo(
+            self._endpoint_combo, "voice.audio_input.endpoint_profile", "Окончание реплики"
+        )
+        layout.addWidget(self._endpoint_combo)
+        self._endpoint_summary = QLabel()
+        self._endpoint_summary.setProperty("role", "secondary")
+        self._endpoint_summary.setWordWrap(True)
+        layout.addWidget(self._endpoint_summary)
+        self._endpoint_status = QLabel("Применение пока не подтверждено.")
+        self._endpoint_status.setProperty("role", "muted")
+        self._endpoint_status.setWordWrap(True)
+        layout.addWidget(self._endpoint_status)
+        self._endpoint_retry = QPushButton("Повторить применение")
+        self._endpoint_retry.clicked.connect(lambda: self._poll_endpoint(retry=True))
+        self._endpoint_retry.hide()
+        layout.addWidget(self._endpoint_retry)
+        tab.add_block(
+            "Окончание реплики",
+            "Короткая команда — быстрый ответ; диктовка — больше времени на паузы. "
+            "Изменение действует со следующей реплики, без перезапуска микрофона.",
+            body,
+        )
+        self._endpoint_silence = SliderField(
+            tab.theme, minimum=200, maximum=5000, value=800, unit="мс", label="Пауза"
+        )
+        tab.bind_int_slider(
+            self._endpoint_silence, "voice.audio_input.silence_ms", "Пауза конца реплики"
+        )
+        self._endpoint_silence_card = tab.add_card(
+            "Пауза конца реплики",
+            "Непрерывная тишина, после которой начинается распознавание.",
+            self._endpoint_silence,
+        )
+        self._endpoint_max = SliderField(
+            tab.theme, minimum=2, maximum=120, value=30, unit="с", label="Длина записи"
+        )
+        tab.bind_scaled_slider(
+            self._endpoint_max,
+            "voice.audio_input.max_utterance_sec",
+            "Длина записи",
+            factor=1,
+        )
+        self._endpoint_max_card = tab.add_card(
+            "Длина записи",
+            "При достижении предела незаконченная реплика отменяется.",
+            self._endpoint_max,
+        )
+        self._endpoint_combo.currentIndexChanged.connect(self._on_endpoint_edit)
+        self._endpoint_silence.value_changed.connect(self._on_endpoint_edit)
+        self._endpoint_max.value_changed.connect(self._on_endpoint_edit)
+
+    def _on_endpoint_edit(self) -> None:
+        self._endpoint_save_error = ""
+        self._refresh_endpoint()
+
+    def _endpoint_edited(self) -> bool:
+        return {
+            "endpoint_profile": self._endpoint_combo.currentData(),
+            "silence_ms": self._endpoint_silence.value(),
+            "max_utterance_sec": self._endpoint_max.value(),
+        } != endpoint_values(self._tab.manager.settings.voice.audio_input)
+
+    def _on_endpoint_save_failed(self, paths: object, message: str) -> None:
+        if isinstance(paths, tuple) and ENDPOINT_PATHS.intersection(paths):
+            self._endpoint_save_error = message
+            self._endpoint_status.setText(message)
+
+    def _dispose_endpoint(self) -> None:
+        self._endpoint_disposed = True
+        self._endpoint_timer.stop()
+
+    def _refresh_endpoint(self) -> None:
+        profile = str(self._endpoint_combo.currentData() or "normal")
+        rules = endpoint_rules(
+            profile,
+            silence_ms=self._endpoint_silence.value(),
+            max_utterance_sec=self._endpoint_max.value(),
+        )
+        self._endpoint_summary.setText(
+            f"Пауза {rules.silence_ms} мс · речь от {rules.min_speech_ms} мс · "
+            f"запись до {rules.max_utterance_ms / 1000:g} с"
+        )
+        self._endpoint_silence_card.setVisible(profile == "custom")
+        self._endpoint_max_card.setVisible(profile == "custom")
+        self._endpoint_status.setText(
+            self._endpoint_save_error
+            or ("Сохранение…" if self._endpoint_edited() else "Сохранено. Проверяем применение…")
+        )
+        self._endpoint_retry.hide()
+
+    def _poll_endpoint(self, *, retry: bool = False) -> None:
+        if (
+            self._endpoint_disposed
+            or self._endpoint_busy
+            or (not retry and not self._tab.isVisible())
+        ):
+            return
+        if retry:
+            self._tab.flush_pending()
+        config = self._tab.manager.settings.voice.audio_input
+        control = active_worker_control()
+        self._endpoint_busy = True
+        self._endpoint_retry.setEnabled(False)
+        self._endpoint_runner.run(lambda: endpoint_status(config, control, retry=retry))
+
+    def _on_endpoint_status(self, result: object) -> None:
+        self._endpoint_busy = False
+        if self._endpoint_disposed:
+            return
+        self._endpoint_retry.setEnabled(True)
+        if not isinstance(result, dict):
+            return
+        if self._endpoint_edited() or result.get("saved") != endpoint_values(
+            self._tab.manager.settings.voice.audio_input
+        ):
+            return
+        self._endpoint_status.setText(self._endpoint_save_error or str(result.get("message", "")))
+        self._endpoint_retry.setVisible(bool(result.get("can_retry")))
+
+    def _on_endpoint_error(self, message: str) -> None:
+        self._endpoint_busy = False
+        if self._endpoint_disposed:
+            return
+        self._endpoint_status.setText(self._endpoint_save_error or message)
+        self._endpoint_retry.setEnabled(True)
+        self._endpoint_retry.show()
+
+    def _poll_barge(self) -> None:
+        if self._endpoint_disposed or self._barge_busy or not self._tab.isVisible():
+            return
+        self._barge_busy = True
+        control = active_worker_control()
+        self._barge_runner.run(lambda: barge_in_status(control))
+
+    def _on_barge_status(self, result: object) -> None:
+        self._barge_busy = False
+        if self._endpoint_disposed:
+            return
+        if isinstance(result, dict) and isinstance(result.get("message"), str):
+            self._barge_status.setText(result["message"])
+        else:
+            self._on_barge_error("")
+
+    def _on_barge_error(self, _message: str) -> None:
+        self._barge_busy = False
+        if not self._endpoint_disposed:
+            self._barge_status.setText(
+                "Доступность голосового перебивания не подтверждена. Используйте PTT."
+            )
 
     def _build_calibrate_card(self) -> None:
         tab = self._tab
@@ -337,20 +534,21 @@ class AudioInputSection:
 
     def apply_recommendation(self, recommendation: Recommendation) -> None:
         """Write calibration results into the audio-input fields."""
-        self._tab.manager.apply(
-            {
-                "voice.audio_input.gain": recommendation.gain,
-                "voice.audio_input.vad_threshold": recommendation.vad_threshold,
-                "voice.audio_input.noise_floor_db": recommendation.noise_floor_db,
-                "voice.audio_input.silence_ms": recommendation.silence_ms,
-                "voice.audio_input.denoise": recommendation.denoise.value,
-            }
-        )
+        changes: dict[str, object] = {
+            "voice.audio_input.gain": recommendation.gain,
+            "voice.audio_input.vad_threshold": recommendation.vad_threshold,
+            "voice.audio_input.noise_floor_db": recommendation.noise_floor_db,
+            "voice.audio_input.denoise": recommendation.denoise.value,
+        }
+        if self._tab.manager.settings.voice.audio_input.endpoint_profile == "custom":
+            changes["voice.audio_input.silence_ms"] = recommendation.silence_ms
+        self._tab.manager.apply(changes)
 
     # -- refresh ------------------------------------------------------------
 
     def refresh(self) -> None:
         self._populate_devices()
+        self._refresh_endpoint()
         self._meter.set_threshold(self._tab.manager.settings.voice.audio_input.vad_threshold)
         can_calibrate = self._calibration_factory() is not None
         self._calibrate_button.setEnabled(can_calibrate)

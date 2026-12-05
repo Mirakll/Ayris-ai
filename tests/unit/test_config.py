@@ -641,6 +641,39 @@ class TestApply:
         assert not change
         assert seen == []
 
+    @pytest.mark.parametrize("operation", ["apply", "save"])
+    def test_failed_write_keeps_memory_pending_and_notifications(
+        self, manager: ConfigManager, monkeypatch: pytest.MonkeyPatch, operation: str
+    ) -> None:
+        before = manager.settings
+        disk = manager.path.read_bytes()
+        pending = manager.pending_restarts
+        seen: list[object] = []
+        manager.subscribe(seen.append)
+
+        def fail(*_args: object) -> None:
+            raise ConfigError("disk full")
+
+        monkeypatch.setattr("ayris.core.config.save_settings", fail)
+        with pytest.raises(ConfigError):
+            if operation == "apply":
+                manager.apply(
+                    {
+                        "voice.audio_input.device": "USB",
+                        "voice.audio_input.endpoint_profile": "dictation",
+                    }
+                )
+            else:
+                manager.save(
+                    Settings.model_validate(
+                        {"voice": {"audio_input": {"endpoint_profile": "dictation"}}}
+                    )
+                )
+        assert manager.settings is before
+        assert manager.path.read_bytes() == disk
+        assert manager.pending_restarts == pending
+        assert seen == []
+
     def test_unsubscribing_stops_the_callbacks(self, manager: ConfigManager) -> None:
         seen: list[object] = []
         unsubscribe = manager.subscribe(seen.append)

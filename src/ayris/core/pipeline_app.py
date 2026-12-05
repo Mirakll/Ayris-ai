@@ -49,11 +49,17 @@ null client, as the unit tests expect.
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import Future
+from time import monotonic
 from typing import TYPE_CHECKING
 
-from ayris.core.events import ConfigChanged
+from ayris.core.events import ConfigChanged, WorkerReady
+from ayris.core.models import JsonObject
 from ayris.core.pipeline import Pipeline
 from ayris.core.profile import ProfileSwitched
+from ayris.core.request_scope import RequestScope, bind_lifetime
+from ayris.workers.protocol import WorkerUnavailableError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -114,6 +120,7 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
     from ayris.nlu.llm.prompts import clear_template_cache
     from ayris.nlu.llm.tools import CommandCard
     from ayris.nlu.matcher import Matcher, trigger_from_db
+    from ayris.nlu.quick_replies import QuickReplies
     from ayris.workers.registry import WorkerKind
 
     repos = app.repositories
@@ -207,8 +214,100 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
         recall_limit=app.settings.ai.long_term_recall_limit,
     )
 
+    audio_control_lock = threading.Lock()
+    pending_audio_control: Future[JsonObject] | None = None
+    pending_audio_payload: JsonObject = {}
+
+    def audio_control(params: JsonObject) -> None:
+        nonlocal pending_audio_control, pending_audio_payload
+        if manager is None:
+            return
+        from ayris.core.errors import TtsError
+
+        if params.get("wait"):
+            deadline = monotonic() + 1.5
+            while True:
+                with audio_control_lock:
+                    pending = pending_audio_control
+                    expected = pending_audio_payload
+                if pending is None or monotonic() >= deadline:
+                    raise TtsError("Audio capture did not receive the output gate")
+                try:
+                    reply = pending.result(timeout=max(0.0, deadline - monotonic()))
+                except Exception as exc:
+                    raise TtsError("Audio capture did not acknowledge the output gate") from exc
+                with audio_control_lock:
+                    if pending_audio_control is not pending:
+                        continue
+                if (
+                    reply.get("tts") is not True
+                    or reply.get("generation") != expected.get("generation")
+                    or reply.get("render_epoch") != expected.get("render_epoch")
+                    or expected.get("tts") is not True
+                ):
+                    raise TtsError("Audio capture acknowledged a different output gate")
+                return
+        payload = {k: v for k, v in params.items() if k != "wait"}
+        handoff_scope = (
+            RequestScope(str(payload["session_id"]), int(str(payload["request_generation"])))
+            if "barge_in_generation" in payload
+            else None
+        )
+        with audio_control_lock:
+            pending_audio_control = None
+            pending_audio_payload = payload
+        if handoff_scope is None and not manager.is_ready("audio"):
+            # WorkerReady повторит актуальный контекст. До ACK вывод закрыт.
+            pipeline.invalidate_audio_context()
+            return
+        try:
+            # Гейт описывает текущее состояние координатора, а не работу старой
+            # реплики: её отмена не должна отменять повторное открытие входа.
+            with bind_lifetime(None):
+                future = manager.call("audio", "voice_context", payload, autostart=False)
+        except WorkerUnavailableError:
+            # Воркер мог остановиться между проверкой готовности и вызовом.
+            if handoff_scope is not None:
+                raise
+            pipeline.invalidate_audio_context()
+            return
+        with audio_control_lock:
+            pending_audio_control = future
+
+        def completed(done: Future[JsonObject]) -> None:
+            try:
+                reply = done.result()
+                if any(
+                    reply.get(key) != payload.get(key)
+                    for key in ("tts", "generation", "render_epoch")
+                ):
+                    raise TtsError("Audio capture acknowledged a different context")
+                if handoff_scope is not None and any(
+                    reply.get(key) != payload.get(key)
+                    for key in ("session_id", "request_generation")
+                ):
+                    raise TtsError("Audio capture acknowledged a different handoff owner")
+            except Exception:
+                # Более новый context мог лишь снять старый вывод. Отрицательный
+                # ACK всё равно завершает именно ожидающую обмена PCM реплику.
+                if handoff_scope is not None:
+                    pipeline.audio_handoff_completed(handoff_scope, accepted=False)
+                with audio_control_lock:
+                    if pending_audio_control is not done:
+                        return
+                pipeline.invalidate_audio_context()
+                _log.warning("аудио не применило контекст прослушивания", exc_info=True)
+            else:
+                if handoff_scope is not None:
+                    pipeline.audio_handoff_completed(
+                        handoff_scope, accepted=reply.get("barge_in_handoff") is True
+                    )
+
+        future.add_done_callback(completed)
+
     pipeline = Pipeline(
         app.bus,
+        wait_for_commands=True,
         state=app.state,
         matcher=matcher,
         settings=app.settings,
@@ -219,7 +318,52 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
         prewarm=prewarm,
         catalog=catalog,
         memory=memory,
+        quick_replies=QuickReplies(),
+        audio_control=audio_control if manager is not None else None,
     )
+    tts_router = active_tts_router()
+    if tts_router is not None:
+        tts_router.set_output_observer(pipeline.output_state_changed)
+        tts_router.set_render_epoch_observer(pipeline.render_epoch_changed)
+    from ayris.actions.media.ym_player import get_ym_player
+
+    player = get_ym_player()
+    player.configure_output(
+        app.settings.voice.tts.output_device,
+        raw=app.settings.voice.audio_input.aec == "webrtc",
+    )
+    player.add_listener(pipeline.music_state_changed)
+    pipeline.music_state_changed(player.get_status())
+
+    from ayris.audio.render_reference import ReferenceBridge
+
+    reference = ReferenceBridge(manager) if manager is not None else None
+    if reference is not None and manager is not None:
+        if tts_router is not None:
+            tts_router.set_render_sink(reference.submit)
+        else:
+            from ayris.audio.render_reference import silent_source
+
+            silent_source("tts", reference.submit)
+        player.set_render_sink(reference.submit)
+        audio_settings = app.settings.voice.audio_input
+        reference.enable(
+            audio_settings.aec == "webrtc"
+            or (audio_settings.aec == "speex" and audio_settings.driver_aec == "off")
+        )
+        generation = manager.worker_generation("audio")
+        if generation is not None:
+            reference.worker_ready(generation)
+
+    def audio_ready(event: WorkerReady) -> None:
+        if event.worker == "audio":
+            if reference is not None and manager is not None:
+                generation = manager.worker_generation("audio")
+                if generation is not None:
+                    reference.worker_ready(generation)
+            pipeline.sync_audio_context()
+
+    unsub_audio = app.bus.subscribe(WorkerReady, audio_ready, weak=False)
 
     # The chat/understanding consumer. Without a manager (the text-only test
     # pipeline) the default NullLlmClient stays, which is what those tests expect.
@@ -258,6 +402,15 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
         # The «ИИ» toggles decide command-only / hybrid / model-only, and they can
         # change mid-session; the mode is read off the settings the pipeline holds.
         pipeline.apply_settings(event.diff.settings)
+        player.configure_output(
+            event.diff.settings.voice.tts.output_device,
+            raw=event.diff.settings.voice.audio_input.aec == "webrtc",
+        )
+        if reference is not None:
+            audio = event.diff.settings.voice.audio_input
+            reference.enable(
+                audio.aec == "webrtc" or (audio.aec == "speex" and audio.driver_aec == "off")
+            )
         # The user may have edited a prompt template; forget the cached text so the
         # next turn picks up the edit instead of speaking the stale template.
         clear_template_cache()
@@ -282,6 +435,16 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
         unsub_profile()
         unsub_config()
         unbind()
+        player.remove_listener(pipeline.music_state_changed)
+        unsub_audio()
+        if tts_router is not None:
+            tts_router.set_output_observer(None)
+            tts_router.set_render_epoch_observer(None)
+            if reference is not None:
+                tts_router.set_render_sink(None)
+        if reference is not None:
+            player.set_render_sink(None)
+            reference.close()
         pipeline.close()
 
     app.add_component(Component(name="пайплайн", stage=LifecycleStage.NLU, stop=stop))

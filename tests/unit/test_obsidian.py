@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import json
+import socket
+import sys
+import urllib.error
 import urllib.request
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
+
+import pytest
 
 from ayris.core.config import ConfigManager
-from ayris.gui.obsidian.server import ensure_obsidian_server
+from ayris.gui.obsidian.server import ObsidianServer, ensure_obsidian_server
 
 
 class _MockWindow:
@@ -34,6 +43,16 @@ def _post_json(url: str, data: dict[str, Any]) -> dict[str, Any]:
     )
     with urllib.request.urlopen(req) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows SO_REUSEADDR semantics")
+def test_obsidian_does_not_share_a_listening_port(qtbot: Any) -> None:
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with pytest.raises(OSError), ObsidianServer(listener.getsockname()):
+            pass
 
 
 def test_obsidian_server_endpoints(qtbot: Any) -> None:
@@ -104,6 +123,162 @@ def test_obsidian_bridge_signals(qtbot: Any) -> None:
     assert "mode:chat" in received
     assert "profile:Рабочий" in received
     assert "action:minimize" in received
+
+
+def test_endpoint_profiles_use_runtime_rules(qtbot: Any) -> None:
+    from ayris.audio.endpointing import PROFILES
+
+    server = ensure_obsidian_server(window=_MockWindow(), port=0)  # type: ignore[arg-type]
+    result = _fetch_json(f"http://127.0.0.1:{server.server_address[1]}/api/voice/endpoint-profiles")
+    assert result == {key: asdict(rules) for key, rules in PROFILES.items()}
+
+
+@pytest.mark.parametrize("state", ["ready", "acceptance", "offline", "error", "missing"])
+def test_barge_status_http_reads_existing_worker(qtbot: Any, tmp_path: Path, state: str) -> None:
+    from ayris.audio.barge_in import capability
+
+    manager = ConfigManager(tmp_path / "barge.toml")
+    manager.load()
+    saved = (tmp_path / "barge.toml").read_bytes()
+    server = ensure_obsidian_server(window=SimpleNamespace(_manager=manager), port=0)
+    expected = capability(
+        {
+            "physical_acceptance": state != "acceptance",
+            "backend": "speexdsp-1.2.1",
+            "driver_aec": "off",
+            "state": "active",
+            "sources": {"tts": {"unknown": False}, "ym": {"unknown": False}},
+        },
+        capture_ready=True,
+        wake_ready=True,
+        verifier_ready=True,
+    )
+    calls = []
+
+    def call(worker: str, method: str, params: object, **kwargs: object) -> dict[str, Any]:
+        calls.append((worker, method, params, kwargs))
+        if state == "error":
+            raise RuntimeError("worker stopped")
+        return {"running": state != "offline", "barge_in": expected}
+
+    control = (
+        None if state == "missing" else SimpleNamespace(is_ready=lambda _: True, call_sync=call)
+    )
+    with patch("ayris.gui.widgets.active_worker_control", return_value=control):
+        status = _fetch_json(
+            f"http://127.0.0.1:{server.server_address[1]}/api/voice/barge-in-status"
+        )
+    if state in {"ready", "acceptance"}:
+        assert status == expected
+    assert status["available"] is (state == "ready")
+    assert status["fallback"] == "ptt" and status["requires_address"] is True
+    if state != "ready":
+        assert "PTT" in status["message"]
+    if state == "missing":
+        assert calls == []
+    else:
+        assert calls == [("audio", "status", {}, {"timeout": 2.0, "autostart": False})]
+    assert (tmp_path / "barge.toml").read_bytes() == saved
+
+
+def test_endpoint_http_confirms_disk_then_runtime(qtbot: Any, tmp_path: Path) -> None:
+    from ayris.audio.endpoint_runtime import endpoint_values
+
+    manager = ConfigManager(tmp_path / "endpoint.toml")
+    manager.load()
+    server = ensure_obsidian_server(window=SimpleNamespace(_manager=manager), port=0)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    result = _post_json(
+        f"{base}/api/update-setting",
+        {"path": "voice.audio_input.endpoint_profile", "value": "dictation"},
+    )
+    assert result["status"] == "ok" and result["saved"]["endpoint_profile"] == "dictation"
+    restored = ConfigManager(tmp_path / "endpoint.toml")
+    restored.load()
+    assert restored.settings.voice.audio_input.endpoint_profile == "dictation"
+    assert manager.pending_restarts == frozenset()
+    calls = []
+
+    def call(worker: str, method: str, params: object, **kwargs: object) -> dict[str, Any]:
+        calls.append((worker, method, params, kwargs))
+        actual = asdict(manager.settings.voice.audio_input.endpoint_rules)
+        return {"running": True, "actual": actual, "pending": None}
+
+    control = SimpleNamespace(is_ready=lambda _: True, call_sync=call)
+    with patch("ayris.gui.widgets.active_worker_control", return_value=control):
+        status = _fetch_json(f"{base}/api/voice/endpoint-status")
+        assert status["state"] == "applied"
+        assert _post_json(f"{base}/api/voice/endpoint-retry", {})["state"] == "applied"
+    assert calls[0][2] == {}
+    assert calls[1][2] == endpoint_values(manager.settings.voice.audio_input)
+    assert all(call[3]["autostart"] is False for call in calls)
+
+
+@pytest.mark.parametrize("failure", ["validation", "write"])
+def test_endpoint_http_rejects_failed_save(qtbot: Any, tmp_path: Path, failure: str) -> None:
+    from ayris.core.errors import ConfigError
+
+    manager = ConfigManager(tmp_path / "endpoint.toml")
+    manager.load()
+    previous = manager.settings
+    server = ensure_obsidian_server(window=SimpleNamespace(_manager=manager), port=0)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    with (
+        patch(
+            "ayris.core.config.save_settings",
+            side_effect=ConfigError("disk full", user_message="Нет места"),
+        ),
+        pytest.raises(urllib.error.HTTPError) as failure_response,
+    ):
+        _post_json(
+            f"{base}/api/update-setting",
+            {
+                "path": "voice.audio_input.endpoint_profile",
+                "value": "invalid" if failure == "validation" else "dictation",
+            },
+        )
+    assert failure_response.value.code == 400
+    body = json.loads(failure_response.value.read())
+    assert body["status"] == "error"
+    assert body["saved"]["endpoint_profile"] == previous.voice.audio_input.endpoint_profile
+    assert manager.settings is previous
+    assert manager.pending_restarts == frozenset()
+
+
+@pytest.mark.parametrize("profile", ["command", "normal", "dictation", "custom"])
+def test_worker_calibration_respects_endpoint_profile(
+    qtbot: Any, tmp_path: Path, profile: str
+) -> None:
+    from ayris.audio.calibration import CalibrationReport, Recommendation, Verdict
+    from ayris.audio.denoise import DenoiseMode
+
+    manager = ConfigManager(tmp_path / "calibration.toml")
+    manager.load()
+    manager.apply(
+        {"voice.audio_input.endpoint_profile": profile, "voice.audio_input.silence_ms": 1120}
+    )
+    window = SimpleNamespace(_manager=manager)
+    server = ensure_obsidian_server(window=window, port=0)  # type: ignore[arg-type]
+    report = CalibrationReport(
+        verdict=Verdict.GOOD,
+        recommended=Recommendation(
+            gain=1.5,
+            vad_threshold=0.6,
+            noise_floor_db=-42.0,
+            silence_ms=900,
+            denoise=DenoiseMode.SPECTRAL,
+        ),
+    )
+    with (
+        patch("ayris.audio.worker_source.worker_calibration_source", return_value=lambda: object()),
+        patch("ayris.audio.calibration.run_calibration", return_value=report),
+    ):
+        result = _post_json(f"http://127.0.0.1:{server.server_address[1]}/api/voice/calibrate", {})
+    assert result["status"] == "ok"
+    audio = manager.settings.voice.audio_input
+    assert audio.endpoint_profile == profile
+    assert audio.silence_ms == (900 if profile == "custom" else 1120)
+    assert audio.gain == pytest.approx(1.5)
 
 
 def test_obsidian_update_setting(qtbot: Any) -> None:

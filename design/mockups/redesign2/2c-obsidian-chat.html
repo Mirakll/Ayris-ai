@@ -358,6 +358,11 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px so
 @media(prefers-reduced-motion:reduce){.metal .sheen{animation:none}.hero-av,.hero > :not(.hero-av),.chat,.top,.chat-history,.chat-top,.chat-wrap{transition:none}}
 @media(max-height:720px){.hero-av{width:250px;height:250px;margin-bottom:-28px}}
 @media(max-height:720px){#hero-icosa{width:350px;height:350px;margin-top:-56px;margin-bottom:-42px}}
+.srow.col .ctl.endpoint-controls{flex-direction:column;align-items:stretch;gap:8px}
+.endpoint-controls .sel{width:100%;max-width:300px}
+.endpoint-controls .sel-btn,.endpoint-controls .sel-menu{width:100%;min-width:0}
+.endpoint-controls .d{font-size:12px;line-height:1.5;color:var(--t2)}
+.endpoint-controls>.btn{align-self:flex-start;max-width:100%;white-space:normal}
 </style>
 </head>
 <body>
@@ -585,6 +590,10 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px so
   <div class="srow col"><div class="lbl"><div class="t">Уровень сигнала</div><div class="d">Полоса — текущий уровень, вертикальная черта — порог речи. Обновляется, только пока вкладка открыта.</div></div><div class="ctl"><div class="pbar"><i style="width:42%"></i></div><span class="badge2">−24 дБ</span></div></div>
   <div class="srow"><div class="lbl"><div class="t">Порог речи (VAD)</div><div class="d">Ниже порога сигнал считается тишиной. Черта на шкале уровня показывает порог.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="100" value="50" data-path="voice.audio.vad_threshold" data-unit=" %"><span class="sval">50 %</span></div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Шумоподавление</div><div class="d">RNNoise добавляет небольшую задержку, но заметно чище в шумной комнате.</div></div><div class="ctl"><div class="sel" data-path="voice.audio.noise_suppression"><button class="sel-btn"><span>RNNoise (лучшее качество, +~10 мс)</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="disabled">Выключено</button><button data-val="rnnoise" class="sel-on">RNNoise (лучшее качество, +~10 мс)</button><button data-val="spectral">Спектральное (лёгкое)</button></div></div></div></div>
+  <div class="srow col"><div class="lbl"><div class="t">Окончание реплики</div><div class="d">Короткая команда — быстрый ответ; диктовка — больше времени на паузы. Изменение действует со следующей реплики, без перезапуска микрофона.</div></div><div class="ctl endpoint-controls"><div class="sel" id="endpoint-profile-sel" data-path="voice.audio_input.endpoint_profile"><button class="sel-btn" aria-label="Профиль окончания реплики"><span>Обычная речь</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="command">Короткая команда</button><button data-val="normal" class="sel-on">Обычная речь</button><button data-val="dictation">Диктовка</button><button data-val="custom">Свой</button></div></div><div class="d" id="endpoint-summary" aria-live="polite">Загрузка параметров профиля…</div><div class="d" id="endpoint-runtime" role="status" aria-live="polite">Применение пока не подтверждено.</div><button class="btn" id="endpoint-retry" hidden>Повторить применение</button></div></div>
+  <div class="srow" id="endpoint-silence-row" style="display:none;"><div class="lbl"><div class="t">Пауза конца реплики</div><div class="d">Непрерывная тишина, после которой начинается распознавание.</div></div><div class="ctl"><div class="slider"><input type="range" min="200" max="5000" step="20" value="800" aria-label="Пауза конца реплики" data-path="voice.audio_input.silence_ms" data-type="int" data-unit=" мс"><span class="sval">800 мс</span></div></div></div>
+  <div class="srow" id="endpoint-max-row" style="display:none;"><div class="lbl"><div class="t">Длина записи</div><div class="d">При достижении предела незаконченная реплика отменяется.</div></div><div class="ctl"><div class="slider"><input type="range" min="2" max="120" value="30" aria-label="Максимальная длина записи" data-path="voice.audio_input.max_utterance_sec" data-unit=" с"><span class="sval">30 с</span></div></div></div>
+  <div class="srow col"><div class="lbl"><div class="t">Голосовое перебивание</div><div class="d">Во время ответа обратитесь по имени: «Айрис, стоп» или произнесите новую команду. PTT и кнопка отмены доступны независимо от голосового перебивания.</div></div><div class="ctl"><div class="d" id="barge-in-runtime" role="status" aria-live="polite">Проверяем доступность. Для перебивания доступен PTT.</div></div></div>
   <div class="srow col"><div class="lbl"><div class="t">Калибровка микрофона</div><div class="d">Измерит шум комнаты и вашу речь и сразу применит усиление, порог и шумоподавление — их можно поправить ползунками выше.</div></div><div class="ctl"><div class="sbtns"><button class="btn primary" id="btn-calibrate-audio">Калибровать</button></div><span id="calib-status" class="badge2" style="display:none;"></span></div></div>
   <div class="notice warn" id="audio-restart-notice" style="display:none;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>Изменения аудиовхода применятся после перезапуска воркера.<button class="btn sm" id="btn-restart-audio">Перезапустить</button></div>
 </div>
@@ -1221,7 +1230,7 @@ addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#settings').classList.co
 cmd.value=currentConversation().draft;renderMessages();renderHistory();
 // настройки
 const settings=$('#settings');
-function openSP(key){$$('.sn').forEach(n=>n.classList.toggle('active',n.dataset.sp===key));$$('.spage').forEach(p=>p.classList.toggle('active',p.id==='sp-'+key));const sc=$('#scontent');if(sc)sc.scrollTop=0;}
+function openSP(key){$$('.sn').forEach(n=>n.classList.toggle('active',n.dataset.sp===key));$$('.spage').forEach(p=>p.classList.toggle('active',p.id==='sp-'+key));const sc=$('#scontent');if(sc)sc.scrollTop=0;if(key==='voice'){pollEndpointStatus();pollBargeInStatus();}}
 $$('.sn').forEach(n=>n.addEventListener('click',()=>openSP(n.dataset.sp)));
 $$('[data-open="settings"],[data-settings]').forEach(b=>b.addEventListener('click',()=>{settings.classList.add('show');openSP(b.dataset.settings||'general');}));
 $('#sclose').addEventListener('click',()=>settings.classList.remove('show'));
@@ -1700,7 +1709,158 @@ if(window.isAyrisRuntime){
 // ==================== Ayris Comprehensive Settings Sync ====================
 window._currentAyrisSettings = null;
 
+function syncRestartNotices(pendingList) {
+  const pending = Array.isArray(pendingList) ? pendingList : [];
+  const map = {
+    'general-restart-notice': pending.includes('app') || pending.includes('performance'),
+    'stt-restart-notice': pending.includes('stt'),
+    'tts-restart-notice': pending.includes('tts'),
+    'audio-restart-notice': pending.includes('audio'),
+    'wake-restart-notice': pending.includes('wake'),
+    'ai-restart-notice': pending.includes('llm') || pending.includes('ai'),
+  };
+  for (const [id, shouldShow] of Object.entries(map)) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.style.display = shouldShow ? 'flex' : 'none';
+    }
+  }
+}
+
+function refreshEndpointSettings(profile) {
+  const selected = document.querySelector('#endpoint-profile-sel .sel-on');
+  profile = profile || selected?.dataset.val || 'normal';
+  const custom = profile === 'custom';
+  document.getElementById('endpoint-silence-row').style.display = custom ? '' : 'none';
+  document.getElementById('endpoint-max-row').style.display = custom ? '' : 'none';
+  const rules = custom ? {
+    silence_ms: Number(document.querySelector('[data-path="voice.audio_input.silence_ms"]').value),
+    min_speech_ms: 300,
+    max_utterance_ms: Number(document.querySelector('[data-path="voice.audio_input.max_utterance_sec"]').value) * 1000,
+  } : window._endpointProfiles?.[profile];
+  document.getElementById('endpoint-summary').textContent = rules
+    ? `Пауза ${rules.silence_ms} мс · речь от ${rules.min_speech_ms} мс · запись до ${rules.max_utterance_ms / 1000} с`
+    : 'Параметры профиля недоступны. Откройте настройки ещё раз.';
+}
+
+const endpointPaths = new Set(['voice.audio_input.endpoint_profile', 'voice.audio_input.silence_ms', 'voice.audio_input.max_utterance_sec']);
+let endpointSaveQueue = Promise.resolve();
+let endpointSaves = 0;
+let endpointEdit = 0;
+let endpointEpoch = 0;
+let endpointPollBusy = false;
+let endpointSaveError = '';
+
+function syncEndpointControls(saved) {
+  if (!saved) return;
+  const sel = document.getElementById('endpoint-profile-sel');
+  sel.querySelectorAll('.sel-menu button').forEach(button => {
+    const active = button.dataset.val === saved.endpoint_profile;
+    button.classList.toggle('sel-on', active);
+    if (active) sel.querySelector('.sel-btn span').textContent = button.textContent;
+  });
+  ['silence_ms', 'max_utterance_sec'].forEach(field => {
+    const input = document.querySelector(`[data-path="voice.audio_input.${field}"]`);
+    input.value = saved[field];
+    fillSlider(input);
+  });
+  if (window._currentAyrisSettings?.voice?.audio_input) {
+    Object.assign(window._currentAyrisSettings.voice.audio_input, saved);
+  }
+  refreshEndpointSettings(saved.endpoint_profile);
+}
+
+window.syncEndpointFromConfig = saved => {
+  endpointEpoch++;
+  if (endpointSaves) return;
+  syncEndpointControls(saved);
+  document.getElementById('endpoint-runtime').textContent = 'Сохранено. Проверяем применение…';
+  pollEndpointStatus();
+};
+
+function saveEndpointSetting(path, value) {
+  const edit = ++endpointEdit;
+  endpointEpoch++;
+  endpointSaves++;
+  endpointSaveError = '';
+  document.getElementById('endpoint-runtime').textContent = 'Сохранение…';
+  endpointSaveQueue = endpointSaveQueue.then(async () => {
+    try {
+      const response = await fetch('/api/update-setting', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({path, value}),
+      });
+      const data = await response.json();
+      if (edit === endpointEdit && data.saved) syncEndpointControls(data.saved);
+      if (!response.ok || data.status !== 'ok') throw new Error(data.error || 'Не удалось сохранить профиль.');
+      if (edit === endpointEdit) endpointSaveError = '';
+      syncRestartNotices(data.pending_restarts);
+    } catch (error) {
+      if (edit === endpointEdit) {
+        endpointSaveError = 'Не сохранено: ' + error.message;
+        document.getElementById('endpoint-runtime').textContent = endpointSaveError;
+      }
+    } finally {
+      endpointSaves--;
+      if (!endpointSaves) pollEndpointStatus();
+    }
+  });
+  return endpointSaveQueue;
+}
+
+let bargeInPollBusy = false;
+async function pollBargeInStatus() {
+  if (bargeInPollBusy) return;
+  bargeInPollBusy = true;
+  const label = document.getElementById('barge-in-runtime');
+  try {
+    const response = await fetch('/api/voice/barge-in-status', {signal: AbortSignal.timeout(4000)});
+    const data = await response.json();
+    if (!response.ok || typeof data.available !== 'boolean' || typeof data.message !== 'string') throw new Error('status');
+    if (label.textContent !== data.message) label.textContent = data.message;
+  } catch (_) {
+    label.textContent = 'Доступность голосового перебивания не подтверждена. Используйте PTT.';
+  } finally {
+    bargeInPollBusy = false;
+  }
+}
+
+async function pollEndpointStatus(retry = false) {
+  if (endpointPollBusy || endpointSaves) return;
+  endpointPollBusy = true;
+  const epoch = endpointEpoch;
+  const button = document.getElementById('endpoint-retry');
+  button.disabled = true;
+  try {
+    const response = await fetch(retry ? '/api/voice/endpoint-retry' : '/api/voice/endpoint-status', retry ? {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'} : {});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Применение не подтверждено.');
+    if (epoch !== endpointEpoch || endpointSaves) return;
+    const editing = document.activeElement?.closest('#endpoint-silence-row, #endpoint-max-row');
+    if (!editing) syncEndpointControls(data.saved);
+    document.getElementById('endpoint-runtime').textContent = endpointSaveError || data.message;
+    button.hidden = !data.can_retry;
+  } catch (_) {
+    if (epoch === endpointEpoch && !endpointSaves) {
+      document.getElementById('endpoint-runtime').textContent = endpointSaveError || 'Аудиопроцесс недоступен. Применение не подтверждено.';
+      button.hidden = false;
+    }
+  } finally {
+    endpointPollBusy = false;
+    button.disabled = false;
+  }
+}
+
+document.getElementById('endpoint-retry').addEventListener('click', () => pollEndpointStatus(true));
+setInterval(() => {
+  if (document.getElementById('settings').classList.contains('show') && document.getElementById('sp-voice').classList.contains('active')) {
+    pollEndpointStatus();
+    pollBargeInStatus();
+  }
+}, 1000);
+
 async function saveSetting(path, value) {
+  if (endpointPaths.has(path)) return saveEndpointSetting(path, value);
   try {
     await fetch('/api/update-setting', {
       method: 'POST',
@@ -2530,8 +2690,14 @@ let loadModelsData = async () => {};
 
 async function loadAllSettings() {
   try {
-    const res = await fetch('/api/settings');
+    const [res, endpointProfiles] = await Promise.all([
+      fetch('/api/settings'),
+      fetch('/api/voice/endpoint-profiles')
+        .then(response => response.ok ? response.json() : null)
+        .catch(() => null),
+    ]);
     const cfg = await res.json();
+    window._endpointProfiles = endpointProfiles;
     if (!cfg || typeof cfg !== 'object') return;
     window._currentAyrisSettings = cfg;
 
@@ -2615,6 +2781,8 @@ async function loadAllSettings() {
         accentStatus.style.borderLeft = 'none';
       }
     }
+
+    refreshEndpointSettings(cfg.voice?.audio_input?.endpoint_profile);
 
     // 8. Load additional tabs data
     loadAiSettings(cfg);

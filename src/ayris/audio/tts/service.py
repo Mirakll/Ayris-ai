@@ -98,6 +98,7 @@ class TtsBridge:
                 engine=request.engine,
                 duration_estimate_ms=max(0, duration_ms),
                 request_id=request.request_id,
+                scope=request.scope,
             )
         )
 
@@ -108,6 +109,9 @@ class TtsBridge:
                 reason=_REASONS.get(reason, TTS_REASON_ERROR),
                 text=request.text,
                 request_id=request.request_id,
+                scope=request.scope,
+                spoken_fragments=request.spoken_fragments,
+                playback_tail_unknown=request.playback_tail_unknown,
             )
         )
 
@@ -126,6 +130,9 @@ class TtsBridge:
         The player's own stop is immediate - it aborts the device rather than
         letting the buffered tail play out.
         """
+        if event.scope.active:
+            self._player.cancel_scope(event.scope)
+            return
         if self._on_cancel is not None:
             try:
                 self._on_cancel()

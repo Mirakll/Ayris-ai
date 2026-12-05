@@ -25,13 +25,16 @@ Groups:
 
 from __future__ import annotations
 
+import json
 import math
 import struct
 import threading
 import time
 import wave
 from array import array
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -41,6 +44,7 @@ from ayris.audio.capture import (
     AudioCapture,
     AudioLevel,
     CaptureCallbacks,
+    CapturedFrame,
     CaptureSettings,
     CaptureState,
     Resampler,
@@ -66,8 +70,11 @@ from ayris.audio.devices import (
     resolve_device,
 )
 from ayris.audio.ring_buffer import SAMPLE_WIDTH, RingBuffer
+from ayris.audio.segmenter import EndReason, SpeechSegment
+from ayris.audio.wake_word import WakeDetection
 from ayris.core.errors import AudioError
 from ayris.core.events import AudioLevelChanged, NotificationRequested
+from ayris.core.request_scope import RequestScope
 from ayris.workers.audio_worker import AudioWorker, translate_audio_event
 from ayris.workers.registry import WorkerKind, event_translator
 
@@ -972,6 +979,253 @@ def replace_settings(settings: CaptureSettings, **changes: Any) -> CaptureSettin
     return replace(settings, **changes)
 
 
+class AecProbe:
+    """Наблюдатель DSP: проверки capture не требуют DLL или аудиоустройства."""
+
+    holdback_seconds = 0.1
+
+    def __init__(self, subtract: int = 0) -> None:
+        self.subtract = subtract
+        self.calls = []
+        self.resets = []
+        self.routes = []
+        self.render_drains = 0
+
+    def drain_render(self):
+        self.render_drains += 1
+
+    def set_capture_route(self, route):
+        self.routes.append(route)
+
+    def reset(self, reason):
+        self.resets.append(reason)
+
+    def process(self, pcm, timestamp, discontinuity=False):
+        self.calls.append((pcm, timestamp, discontinuity))
+        return array("h", (s - self.subtract for s in samples_of(pcm))).tobytes()
+
+    def process_frame(self, pcm, timestamp, discontinuity=False):
+        return SimpleNamespace(
+            pcm=self.process(pcm, timestamp, discontinuity), trustworthy=not discontinuity
+        )
+
+
+@pytest.fixture
+def aec_capture(monkeypatch):
+    now = [100.0]
+    instances = []
+    monkeypatch.setattr(AudioCapture, "_ensure_threads", lambda _self: None)
+    monkeypatch.setattr(
+        "ayris.audio.capture.time",
+        SimpleNamespace(monotonic=lambda: now[0], perf_counter=lambda: now[0]),
+    )
+
+    def build(rate=16000, gain=1.0, subtract=0) -> SimpleNamespace:
+        backend = FakeBackend(
+            [replace(usb_mic(), default_sample_rate=float(rate))],
+            accepts=lambda r: r.sample_rate == rate and r.channels == 1,
+        )
+        frames = []
+        aec = AecProbe(subtract)
+        capture = AudioCapture(
+            CaptureSettings(gain=gain, limiter=False),
+            backend=backend,
+            aec=aec,
+            callbacks=CaptureCallbacks(on_timed_frames=frames.append),
+        )
+        capture.start()
+        instances.append(capture)
+        return SimpleNamespace(capture=capture, backend=backend, frames=frames, aec=aec, now=now)
+
+    yield build
+    for capture in instances:
+        capture.stop()
+
+
+class TestAecCapture:
+    def test_paired_recordings_keep_input_before_aec_and_exact_boundaries(
+        self, aec_capture, tmp_path
+    ):
+        case = aec_capture(gain=2, subtract=100)
+        output_path = tmp_path / "clean.wav"
+        input_path = tmp_path / "input.wav"
+        case.capture.start_recording(output_path, input_path=input_path)
+        expected = []
+        for offset in (0, 0.02):
+            pcm = ramp(320, start=500)
+            expected.append(pcm)
+            case.now[0] = 100.0 + offset
+            case.backend.stream.callback.timed(pcm, False, 99.98 + offset)
+            case.now[0] += 0.101
+            case.capture._drain()
+        case.capture.stop_recording()
+        with wave.open(str(input_path), "rb") as reader:
+            assert reader.readframes(reader.getnframes()) == b"".join(expected)
+        with wave.open(str(output_path), "rb") as reader:
+            assert reader.readframes(reader.getnframes()) == b"".join(f.pcm for f in case.frames)
+        assert json.loads(input_path.with_suffix(".timing.json").read_text()) == json.loads(
+            output_path.with_suffix(".timing.json").read_text()
+        )
+
+    def test_paired_input_respects_mute_and_stops_with_capture(self, aec_capture, tmp_path):
+        case = aec_capture()
+        input_path = tmp_path / "input.wav"
+        case.capture.start_recording(tmp_path / "clean.wav", input_path=input_path)
+        case.capture.mute(True)
+        case.backend.stream.callback.timed(ramp(320, start=500), False, 99.98)
+        case.now[0] += 0.101
+        case.capture._drain()
+        assert case.aec.render_drains == 1
+        assert not case.aec.calls
+        assert case.frames[0].pcm == bytes(640)
+        assert not case.frames[0].aec_trustworthy
+        case.capture.stop()
+        with wave.open(str(input_path), "rb") as reader:
+            assert reader.readframes(reader.getnframes()) == bytes(640)
+        assert case.capture.stats().input_silence_ms == 0
+
+    def test_status_distinguishes_input_silence_from_suppressed_output(self, aec_capture):
+        case = aec_capture(subtract=100)
+        for offset, amplitude in ((0, 100), (0.02, 0), (0.04, 0)):
+            case.now[0] = 100.0 + offset
+            case.backend.stream.callback.timed(
+                array("h", [amplitude] * 320).tobytes(), False, 99.98 + offset
+            )
+            case.now[0] += 0.101
+            case.capture._drain()
+            case.capture._publish_level()
+            if amplitude:
+                stats = case.capture.stats()
+                assert stats.input_level.peak == 100 / 32768
+                assert stats.level.peak == 0
+                assert stats.input_silence_ms == 0
+        assert case.capture.stats().input_silence_ms == 40
+
+    def test_paired_recording_refuses_same_file_or_unpaired_preroll(self, aec_capture, tmp_path):
+        capture = aec_capture().capture
+        path = tmp_path / "same.wav"
+        with pytest.raises(AudioError):
+            capture.start_recording(path, input_path=path)
+        with pytest.raises(AudioError):
+            capture.start_recording(path, pre_roll_ms=20, input_path=tmp_path / "input.wav")
+
+    def test_recording_uses_sample_times_before_aec_holdback(self, aec_capture, tmp_path):
+        case = aec_capture(rate=48000)
+        path = case.capture.start_recording(tmp_path / "held.wav")
+        for offset in (0, 0.02):
+            case.now[0] = 100.0 + offset
+            case.backend.stream.callback.timed(ramp(960), False, 99.98 + offset)
+            case.now[0] += 0.101
+            case.capture._drain()
+        case.capture.stop_recording()
+        timing = json.loads(path.with_suffix(".timing.json").read_text(encoding="utf-8"))
+        assert timing["untimed_frames"] == 0
+        assert [b["timestamp"] for b in timing["blocks"]] == [99.98, 100.0]
+        assert [b["offset_frames"] for b in timing["blocks"]] == [0, 320]
+        with wave.open(str(path), "rb") as reader:
+            assert reader.readframes(reader.getnframes()) == b"".join(f.pcm for f in case.frames)
+
+    def test_callback_queues_and_holdback_keeps_adc_time_before_gain(self, aec_capture):
+        case = aec_capture(gain=2, subtract=100)
+        pcm = ramp(320, start=500)
+        case.backend.stream.callback.timed(pcm, False, 99.98)
+        case.capture._drain()
+        assert not case.aec.calls and not case.frames
+        case.now[0] += 0.101
+        case.capture._drain()
+        assert case.aec.calls == [(pcm, 99.98, True)]
+        frame = case.frames[0]
+        assert frame.timestamp == 99.98 and frame.received_at == 100.0
+        assert frame.position == 320 and frame.discontinuity
+        assert frame.aec_trustworthy is False
+        assert samples_of(frame.pcm) == [2 * (s - 100) for s in samples_of(pcm)]
+        assert case.capture.read_recent(20) == frame.pcm
+
+    def test_continuous_frame_carries_aec_trust_to_worker(self, aec_capture):
+        case = aec_capture()
+        for offset in (0, 0.02):
+            case.now[0] = 100.0 + offset
+            case.backend.stream.callback.timed(ramp(320), False, 99.98 + offset)
+            case.now[0] += 0.101
+            case.capture._drain()
+        assert [frame.aec_trustworthy for frame in case.frames] == [False, True]
+
+    def test_44100_arbitrary_callbacks_keep_all_complete_samples_and_their_time(self, aec_capture):
+        case = aec_capture(rate=44100)
+        sizes = [127, 960, 31, 512, 220, 400, 2160]
+        pcm = ramp(sum(sizes), start=700)
+        offset = 0
+        for size in sizes:
+            case.now[0] = 100.0 + offset / 44100
+            case.backend.stream.callback.timed(
+                pcm[offset * 2 : (offset + size) * 2], False, 99.9 + offset / 44100
+            )
+            offset += size
+        case.now[0] += 0.101
+        case.capture._drain()
+        expected = Resampler(44100, 16000).process(pcm)
+        emitted = b"".join(frame.pcm for frame in case.frames)
+        actual = samples_of(emitted + case.capture._stream.pending)
+        expected_samples = samples_of(expected)
+        assert len(actual) == len(expected_samples)
+        # Floating interpolation can round at a different side of one LSB
+        # across blocks. It must not lose samples or move the waveform.
+        assert max(abs(a - b) for a, b in zip(actual, expected_samples, strict=True)) <= 1
+        assert len(emitted) % 320 == 0
+        assert all(len(frame.pcm) % 320 == 0 for frame in case.frames)
+        assert sum(frame.discontinuity for frame in case.frames) == 1
+        position = 0
+        for frame in case.frames:
+            assert frame.timestamp == pytest.approx(99.9 + position / 16000)
+            position += len(frame.pcm) // 2
+            assert frame.position == position
+
+    @pytest.mark.parametrize("timestamp", [float("nan"), 100.4])
+    def test_clock_loss_and_gaps_discard_carry_and_reach_consumer(self, aec_capture, timestamp):
+        case = aec_capture()
+        case.backend.stream.callback.timed(ramp(200, 1000), False, 99.99)
+        case.now[0] += 0.101
+        case.capture._drain()
+        case.backend.stream.callback.timed(ramp(160, 2000), False, timestamp)
+        case.now[0] += 0.101
+        case.capture._drain()
+        assert len(case.frames) == 2
+        assert case.frames[-1].pcm == ramp(160, 2000)
+        assert case.frames[-1].discontinuity
+        case.backend.stream.callback.timed(ramp(160, 3000), True, 100.5)
+        case.now[0] += 0.101
+        case.capture._drain()
+        assert case.frames[-1].pcm == ramp(160, 3000)
+        assert case.frames[-1].discontinuity
+
+    @pytest.mark.parametrize("change", ["mute", "configure", "reopen"])
+    def test_control_change_discards_held_pcm_and_invalidates_published_frame(
+        self, aec_capture, change
+    ):
+        case = aec_capture()
+        old_callback = case.backend.stream.callback
+        old_callback.timed(ramp(160, 1000), False, 99.99)
+        case.now[0] += 0.101
+        case.capture._drain()
+        old_frame = case.frames[0]
+        old_callback.timed(ramp(160, 2000), False, 100.1)
+        if change == "mute":
+            case.capture.mute()
+            case.capture.mute(False)
+        elif change == "configure":
+            case.capture.configure(replace(case.capture.settings, gain=1.0))
+        else:
+            case.capture.pause()
+            case.capture.resume()
+            old_callback.timed(ramp(160, 4000), False, 100.2)
+        assert not case.capture.accepts(old_frame)
+        case.backend.stream.callback.timed(ramp(160, 3000), False, 100.2)
+        case.now[0] += 0.101
+        case.capture._drain()
+        assert [f.pcm for f in case.frames] == [ramp(160, 1000), ramp(160, 3000)]
+        assert case.frames[-1].discontinuity
+
+
 class TestHotPlug:
     """The USB microphone that leaves in the middle of a sentence."""
 
@@ -1110,6 +1364,41 @@ class TestWav:
         assert capture.recording is None
         assert capture.stop_recording() is None
 
+        timing = json.loads(path.with_suffix(".timing.json").read_text(encoding="utf-8"))
+        assert timing["frames"] == 640
+        assert timing["untimed_frames"] == 640
+        assert timing["blocks"][0]["timestamp"] is None
+        assert timing["blocks"][1]["offset_frames"] == 320
+        assert timing["blocks"][1]["timestamp"] is None
+
+    def test_recording_preserves_capture_times_and_gaps(self, tmp_path: Path):
+        from ayris.audio.capture import _WavRecorder
+
+        recorder = _WavRecorder(tmp_path / "timed.wav", 16000)
+        recorder.write(tone(320), timestamp=100.0, generation=1, revision=2)
+        recorder.write(tone(160), timestamp=101.0, generation=1, revision=3, discontinuity=True)
+        path = recorder.close()
+        timing = json.loads(path.with_suffix(".timing.json").read_text(encoding="utf-8"))
+        assert timing["clock"] == "perf_counter"
+        assert timing["frames"] == 480
+        assert timing["untimed_frames"] == 0
+        assert [(b["offset_frames"], b["frames"], b["timestamp"]) for b in timing["blocks"]] == [
+            (0, 320, 100.0),
+            (320, 160, 101.0),
+        ]
+        assert timing["blocks"][1]["discontinuity"] is True
+        assert timing["blocks"][1]["revision"] == 3
+
+    def test_recording_does_not_invent_a_missing_timestamp(self, tmp_path: Path):
+        from ayris.audio.capture import _WavRecorder
+
+        recorder = _WavRecorder(tmp_path / "untimed.wav", 16000)
+        recorder.write(tone(160), timestamp=float("nan"))
+        path = recorder.close()
+        timing = json.loads(path.with_suffix(".timing.json").read_text(encoding="utf-8"))
+        assert timing["untimed_frames"] == 160
+        assert timing["blocks"][0]["timestamp"] is None
+
     def test_writing_creates_the_directory(self, tmp_path: Path):
         path = write_wav(tmp_path / "nested" / "deeper" / "out.wav", tone(160))
         assert path.is_file()
@@ -1146,7 +1435,9 @@ class FakeContext:
     def stopping(self) -> bool:
         return False
 
-    def emit(self, kind: str, payload: JsonObject | None = None) -> None:
+    def emit(
+        self, kind: str, payload: JsonObject | None = None, *, scope: RequestScope | None = None
+    ) -> None:
         self.events.append((kind, dict(payload or {})))
 
     def logger(self, suffix: str = "") -> Any:
@@ -1155,6 +1446,12 @@ class FakeContext:
         return logging.getLogger(
             f"ayris.workers.audio.{suffix}" if suffix else "ayris.workers.audio"
         )
+
+
+@pytest.fixture(autouse=True)
+def isolate_music_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Захват проверяется без загрузки пользовательских моделей Vosk."""
+    monkeypatch.setattr("ayris.workers.audio_worker._music_model_path", lambda _: None)
 
 
 @pytest.fixture
@@ -1171,11 +1468,73 @@ def worker(backend: FakeBackend) -> Any:
 class TestWorker:
     """The method surface the supervisor and DevTools call."""
 
+    @pytest.mark.parametrize(
+        ("profile_matches", "token", "requested", "expected"),
+        [
+            (True, "a" * 32, True, True),
+            (True, "a" * 32, False, False),
+            (True, "a" * 32, "true", False),
+            (True, "short", True, False),
+            (False, "a" * 32, True, False),
+            (True, None, True, False),
+        ],
+    )
+    def test_diagnostic_mute_precedes_the_first_backend_callback(
+        self,
+        backend: FakeBackend,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        profile_matches: bool,
+        token: str | None,
+        requested: object,
+        expected: bool,
+    ) -> None:
+        monkeypatch.setattr(
+            "ayris.workers.audio_worker.get_paths",
+            lambda: SimpleNamespace(root=tmp_path, wake_models_dir=tmp_path),
+        )
+        context = FakeContext(
+            {
+                "frame_ms": 20,
+                "wake_enabled": False,
+                "diagnostic_profile": str(tmp_path if profile_matches else tmp_path / "other"),
+                "diagnostic_token": token,
+                "diagnostic_start_muted": requested,
+            }
+        )
+        instance = AudioWorker(context)  # type: ignore[arg-type]
+        instance.build_backend = lambda: backend  # type: ignore[method-assign]
+        original_start = FakeStream.start
+        observed: list[tuple[bool, bool]] = []
+
+        def first_callback(stream: FakeStream) -> None:
+            assert instance._capture is not None
+            observed.append((instance._microphone_muted, instance._capture.muted))
+            original_start(stream)
+            stream.feed(tone(320))
+
+        monkeypatch.setattr(FakeStream, "start", first_callback)
+        instance.on_start()
+        try:
+            assert observed == [(expected, expected)]
+            assert instance.status({})["muted"] is expected
+            assert wait_for(lambda: instance.status({})["frames"] >= 320)
+            assert bool(any(instance.read({})["pcm"])) is not expected
+            if expected:
+                assert not instance.mute({"muted": False})["muted"]
+                backend.stream.feed(tone(320))
+                assert wait_for(lambda: instance.status({})["frames"] >= 640)
+                assert any(instance.read({"ms": 20})["pcm"])
+        finally:
+            instance.on_stop()
+
     def test_starting_brings_capture_up(self, worker: AudioWorker):
         assert worker.status({})["running"]
         assert worker.status({})["sample_rate"] == TARGET_SAMPLE_RATE
 
-    def test_live_reconfigure_races_the_capture_thread_without_crashing(self, worker: AudioWorker):
+    def test_live_reconfigure_races_the_capture_thread_without_crashing(
+        self, worker: AudioWorker, backend: FakeBackend
+    ):
         """A detection setting changed live is applied off the dispatcher thread
         while the capture thread is still pushing frames through the very same
         segmenter and denoiser. The detection lock serialises the two. This drives
@@ -1190,13 +1549,15 @@ class TestWorker:
         def push() -> None:
             try:
                 while not stop.is_set():
-                    worker._on_frames(block)
+                    backend.stream.feed(block)
+                    stop.wait(0.001)
             except Exception as exc:  # record; assert on the main thread
                 errors.append(exc)
 
         pusher = threading.Thread(target=push, name="test-frames")
         pusher.start()
         try:
+            assert wait_for(lambda: worker.status({})["position"] > 0)
             for _ in range(300):
                 worker.on_configure(dict(worker.params))
         finally:
@@ -1429,10 +1790,10 @@ class TestDetection:
         with pytest.raises(AudioError, match="stage"):
             worker.calibrate({"stage": "потом"})
 
-    def test_stopping_capture_hands_over_the_phrase_in_progress(
+    def test_stopping_capture_rejects_the_phrase_in_progress(
         self, worker: AudioWorker, backend: FakeBackend
     ):
-        """Muting mid-sentence should not silently eat what was already said."""
+        """Оборванная фраза не становится исполнимой командой."""
 
         def collected_ms() -> int:
             answer = worker.vad({})
@@ -1450,19 +1811,261 @@ class TestDetection:
         assert wait_for(lambda: any(kind == "speech_ended" for kind, _ in worker.context.events))
         payload = next(load for kind, load in worker.context.events if kind == "speech_ended")
         assert payload["reason"] == "flush"
+        assert payload["accepted"] is False
+        assert not worker.segment({})["available"]
 
 
 def _phrase() -> bytes:
-    """The committed phrase fixture, as raw PCM."""
+    """PCM фразы с дополнительной тишиной для завершения в профиле normal."""
     path = Path(__file__).resolve().parents[1] / "fixtures" / "audio" / "phrase.wav"
     with wave.open(str(path), "rb") as handle:
-        return handle.readframes(handle.getnframes())
+        pcm = handle.readframes(handle.getnframes())
+    # WAV заканчивается раньше порога 1200 мс. Живой микрофон продолжает
+    # передавать тишину; его остановка означает потерю устройства, не endpoint.
+    return pcm + bytes(TARGET_SAMPLE_RATE * SAMPLE_WIDTH)
 
 
 def _speak(worker: AudioWorker, backend: FakeBackend) -> None:
     """Play the phrase fixture through the fake microphone and wait for the end."""
     backend.stream.feed(_phrase())
     assert wait_for(lambda: any(kind == "speech_ended" for kind, _ in worker.context.events))
+
+
+class TestVoiceContext:
+    """Буфер фразы и детекторы не переживают закрытие входного шлюза."""
+
+    def test_each_completed_segment_is_fetched_by_its_id_once(self, worker: AudioWorker):
+        from ayris.workers.audio_worker import _MAX_CACHED_SEGMENTS
+
+        count = _MAX_CACHED_SEGMENTS + 1
+        for index in range(1, count + 1):
+            worker._on_speech_ended(
+                SpeechSegment(
+                    pcm=ramp(320, start=index),
+                    sample_rate=16000,
+                    frame_index=index,
+                    pre_roll_ms=0,
+                    speech_ms=20,
+                    reason=EndReason.SILENCE,
+                )
+            )
+        events = [payload for kind, payload in worker.context.events if kind == "speech_ended"]
+        assert [event["segment_id"] for event in events] == list(range(1, count + 1))
+        assert not worker.segment({"segment_id": 1})["available"]
+        for segment_id in (3, 2, 4):
+            answer = worker.segment({"segment_id": segment_id})
+            assert answer["pcm"] == ramp(320, start=segment_id)
+            assert not worker.segment({"segment_id": segment_id})["available"]
+        assert worker.segment({})["pcm"] == ramp(320, start=count)
+        assert not worker.segment({"segment_id": count})["available"]
+
+    def test_tts_discards_incomplete_speech_without_publishing_it(
+        self, worker: AudioWorker, backend: FakeBackend
+    ):
+        backend.stream.feed(_phrase()[: TARGET_SAMPLE_RATE * SAMPLE_WIDTH])
+        assert wait_for(lambda: worker.vad({})["speech_frames"] >= 20)
+        before = sum(kind == "speech_ended" for kind, _ in worker.context.events)
+        worker.voice_context({"enabled": True, "tts": True})
+        worker._on_frames(_phrase())
+        assert worker.vad({})["state"] == "idle"
+        assert not worker.segment({})["available"]
+        assert sum(kind == "speech_ended" for kind, _ in worker.context.events) == before
+
+    def test_tts_discards_completed_speech_and_blocks_its_acoustic_tail(
+        self, worker: AudioWorker, backend: FakeBackend, monkeypatch: pytest.MonkeyPatch
+    ):
+        _speak(worker, backend)
+        old_id = next(p["segment_id"] for k, p in worker.context.events if k == "speech_ended")
+        worker.voice_context({"enabled": True, "tts": True})
+        assert not worker.segment({"segment_id": old_id})["available"]
+        now = [100.0]
+        monkeypatch.setattr("ayris.workers.audio_worker.monotonic", lambda: now[0])
+        worker.voice_context({"enabled": True, "tts": False})
+        assert worker._input_blocked_locked()
+        now[0] += 0.61
+        assert not worker._input_blocked_locked()
+
+    def test_late_music_and_wake_detections_are_discarded(
+        self, worker: AudioWorker, monkeypatch: pytest.MonkeyPatch
+    ):
+        from types import SimpleNamespace
+
+        def reset() -> None:
+            detector.generation += 1
+
+        detector = SimpleNamespace(generation=4, reset=reset, stop=lambda: None)
+        monkeypatch.setattr(worker, "_music", detector)
+        monkeypatch.setattr(worker, "_wake", detector)
+        monkeypatch.setattr("ayris.workers.audio_worker.perf_counter_ns", lambda: 123_456_789)
+        worker.voice_context({"enabled": True, "music": True, "generation": 37})
+        worker._on_music(WakeDetection("дальше", 0.95, generation=4))
+        worker._on_wake(WakeDetection("айрис", 0.95, generation=4))
+        assert not any(k in {"music_command", "wake_word"} for k, _ in worker.context.events)
+        worker._on_music(WakeDetection("дальше", 0.95, generation=detector.generation))
+        payload = next(p for k, p in worker.context.events if k == "music_command")
+        assert payload == {
+            "phrase": "дальше",
+            "score": 0.95,
+            "generation": 37,
+            "monotonic_ns": 123_456_789,
+        }
+        worker.voice_context({"enabled": True, "music": True, "tts": True, "generation": 38})
+        worker.context.events.clear()
+        worker._on_music(WakeDetection("дальше", 0.95, generation=detector.generation))
+        worker._on_wake(WakeDetection("айрис", 0.95, generation=detector.generation))
+        assert not worker.context.events
+
+
+@pytest.fixture
+def timed_worker(monkeypatch, backend):
+    """Настоящие VAD/ring/worker, управляемое время, без фонового capture."""
+    now = [100.0]
+    monkeypatch.setattr(AudioCapture, "_ensure_threads", lambda _self: None)
+    monkeypatch.setattr("ayris.workers.audio_worker.monotonic", lambda: now[0])
+    monkeypatch.setattr("ayris.workers.audio_worker.perf_counter", lambda: now[0])
+    instance = AudioWorker(FakeContext({"frame_ms": 20}))
+    instance.build_backend = lambda: backend
+    instance.on_start()
+
+    def frame(pcm, timestamp=None, *, discontinuity=False) -> CapturedFrame:
+        capture = instance._capture
+        capture.buffer.write(pcm)
+        return CapturedFrame(
+            pcm=pcm,
+            timestamp=now[0] if timestamp is None else timestamp,
+            received_at=now[0],
+            generation=capture.generation,
+            revision=capture._revision,
+            position=capture.position,
+            discontinuity=discontinuity,
+        )
+
+    yield SimpleNamespace(worker=instance, now=now, frame=frame)
+    instance.on_stop()
+
+
+class TestHeldCaptureFrames:
+    def test_quick_mute_drops_partial_speech_and_already_issued_frame(self, timed_worker):
+        case, worker = timed_worker, timed_worker.worker
+        worker._on_timed_frames(case.frame(_phrase()[:32000]))
+        assert worker.vad({})["state"] == "speech"
+        held = case.frame(_phrase())
+        revision = worker._wake_revision
+        worker.mute({"muted": True})
+        worker.mute({"muted": False})
+        worker._on_timed_frames(held)
+        assert worker._wake_revision > revision
+        assert worker.vad({})["state"] == "idle"
+        assert not worker.segment({})["available"]
+        ended = [p for k, p in worker.context.events if k == "speech_ended"]
+        assert len(ended) == 1
+        assert ended[0]["reason"] == "flush" and not ended[0]["accepted"]
+        case.now[0] += 0.1
+        worker._on_timed_frames(case.frame(_phrase()))
+        assert worker.segment({})["available"]
+
+    def test_mute_during_address_verification_invalidates_the_result(self, timed_worker):
+        from ayris.audio.wake_word.base import WakePhrase
+        from ayris.audio.wake_word.verification import VerifiedWake
+
+        case, worker = timed_worker, timed_worker.worker
+        worker._on_timed_frames(case.frame(bytes(96000)))
+        worker._wake_eligible_from = 0
+        worker._wake.add_phrase(WakePhrase("айрис"))
+        generation = worker._wake.generation
+        verified = []
+
+        def verify(_pcm, _phrases) -> VerifiedWake:
+            verified.append(True)
+            worker.mute({"muted": True})
+            worker.mute({"muted": False})
+            return VerifiedWake("айрис", 0.95, 1.8, 2.2)
+
+        worker._wake_verifier = SimpleNamespace(
+            sample_rate=16000, phrases=lambda _: ("айрис",), verify=verify
+        )
+        worker._on_wake(WakeDetection("айрис", 0.95, generation=generation))
+        assert verified == [True]
+        assert not any(k == "wake_word" for k, _ in worker.context.events)
+        assert worker._listen_until == 0
+
+    def test_discontinuous_pcm_cannot_finish_the_previous_phrase(self, timed_worker):
+        case, worker = timed_worker, timed_worker.worker
+        worker._on_timed_frames(case.frame(_phrase()[:32000]))
+        assert worker.vad({})["state"] == "speech"
+        revision = worker._wake_revision
+        case.now[0] += 0.1
+        worker._on_timed_frames(case.frame(bytes(32000), discontinuity=True))
+        assert worker._wake_revision > revision
+        assert not worker.segment({})["available"]
+        ended = [p for k, p in worker.context.events if k == "speech_ended"]
+        assert len(ended) == 1
+        assert ended[0]["reason"] == "flush" and not ended[0]["accepted"]
+
+    @pytest.mark.parametrize("music", [False, True])
+    def test_wake_scope_keeps_the_held_continuation_of_the_command(self, timed_worker, music):
+        from ayris.audio.wake_word.base import WakePhrase
+        from ayris.audio.wake_word.verification import VerifiedWake
+        from ayris.core.request_scope import RequestLifetime, bind_lifetime
+
+        case, worker = timed_worker, timed_worker.worker
+        worker.voice_context({"enabled": True, "music": music, "generation": 1})
+        worker._wake.add_phrase(WakePhrase("айрис"))
+        worker._wake_verifier = SimpleNamespace(
+            sample_rate=16000,
+            phrases=lambda _: ("айрис",),
+            verify=lambda *_: VerifiedWake("айрис", 0.95, 0.2, 0.4),
+        )
+        pcm = _phrase()
+        worker._on_timed_frames(case.frame(pcm[:32000]))
+        assert worker.vad({})["state"] == "speech"
+        worker._on_wake(WakeDetection("айрис", 0.95, generation=worker._wake.generation))
+        assert any(k == "wake_word" for k, _ in worker.context.events)
+
+        # AEC уже записал продолжение, но выдаст его после назначения scope.
+        held = case.frame(pcm[32000:])
+        case.now[0] += 0.12
+        worker.voice_context(
+            {
+                "enabled": True,
+                "music": False,
+                "music_playing": music,
+                "generation": 2,
+                "session_id": "voice-command",
+                "request_generation": 1,
+            }
+        )
+        worker._on_timed_frames(held)
+        worker._on_timed_frames(case.frame(bytes(32000)))
+
+        ended = [p for k, p in worker.context.events if k == "speech_ended"]
+        assert len(ended) == 1
+        assert ended[0]["reason"] == "silence" and ended[0]["accepted"]
+        assert ended[0]["after_wake"]
+        with bind_lifetime(RequestLifetime(RequestScope("voice-command", 1))):
+            assert worker.segment({"segment_id": ended[0]["segment_id"]})["available"]
+        ready = [p["generation"] for k, p in worker.context.events if k == "input_ready"]
+        assert ready == [1, 2]
+
+    @pytest.mark.parametrize("gate", ["tts", "manual"])
+    def test_held_frames_do_not_cross_a_gate_or_manual_activation(self, timed_worker, gate):
+        case, worker = timed_worker, timed_worker.worker
+        held = case.frame(_phrase())
+        case.now[0] += 0.02
+        if gate == "tts":
+            worker.voice_context({"enabled": True, "tts": True})
+            case.now[0] += 0.2
+            worker.voice_context({"enabled": True, "tts": False})
+            tail = case.frame(_phrase(), timestamp=case.now[0] + 0.1)
+            case.now[0] += 0.61
+            worker._on_timed_frames(tail)
+        else:
+            worker.trigger_manual({})
+        worker._on_timed_frames(held)
+        assert not worker.segment({})["available"]
+        assert not any(k in {"speech_ended", "input_ready"} for k, _ in worker.context.events)
+        worker._on_timed_frames(case.frame(_phrase()))
+        assert worker.segment({})["available"]
 
 
 class TestBusTranslation:

@@ -761,6 +761,17 @@ def _playing_track() -> str:
     return session.label_ru if session is not None else ""
 
 
+def _direct_playback_failed(operation: str, error: Exception) -> ActionResult[str]:
+    # The configured player is the user's destination. A transport failure must
+    # not silently launch a different application or expose signed stream URLs.
+    detail = f"direct player {operation} failed: {type(error).__name__}"
+    _log.warning("%s", detail)
+    return ActionResult.failed(
+        "Не удалось запустить музыку во встроенном плеере. Попробуй ещё раз.",
+        detail=detail,
+    )
+
+
 @register
 class YMSearch(Action):
     """Play a named track, artist or album — «включи Сплин», «включи Выхода нет».
@@ -789,6 +800,24 @@ class YMSearch(Action):
         )
 
     def run(self, params: Params) -> ActionResult[str]:
+        from ayris.actions.media.ym_player import get_ym_player
+
+        token = getattr(get_settings().actions.media, "token", "").strip()
+        if token:
+            try:
+                player = get_ym_player()
+                track = player.play_track(params.query, str(params.kind))
+                if track is None:
+                    return ActionResult.failed("Воспроизведение отменено.")
+                return ActionResult.done(
+                    f"Включаю {track.label}.",
+                    value=track.label,
+                    detail=f"{params.kind} {track.label!r} via direct API",
+                    data={"kind": str(params.kind), "query": params.query, "label": track.label},
+                )
+            except Exception as e:
+                return _direct_playback_failed("search", e)
+
         found = start_from_search(params.kind, params.query)
         label = str(found.get("label") or params.query)
         return ActionResult.done(
@@ -819,6 +848,24 @@ class YMPlaylist(Action):
         )
 
     def run(self, params: Params) -> ActionResult[str]:
+        from ayris.actions.media.ym_player import get_ym_player
+
+        token = getattr(get_settings().actions.media, "token", "").strip()
+        if token:
+            try:
+                player = get_ym_player()
+                track = player.play_playlist(params.name)
+                if track is None:
+                    return ActionResult.failed("Воспроизведение отменено.")
+                return ActionResult.done(
+                    f"Включаю плейлист {params.name}. Играет: {track.label}.",
+                    value=track.label,
+                    detail=f"playlist {params.name!r} via direct API",
+                    data={"name": params.name, "label": track.label},
+                )
+            except Exception as e:
+                return _direct_playback_failed("playlist", e)
+
         found = start_from_search(SearchKind.PLAYLIST, params.name)
         label = str(found.get("label") or params.name)
         return ActionResult.done(
@@ -858,6 +905,25 @@ class YMWave(Action):
         )
 
     def run(self, params: Params) -> ActionResult[str]:
+        from ayris.actions.media.ym_player import get_ym_player
+
+        token = getattr(get_settings().actions.media, "token", "").strip()
+        if token:
+            try:
+                player = get_ym_player()
+                track = player.play_wave(params.preset)
+                if track is None:
+                    return ActionResult.failed("Воспроизведение отменено.")
+                label = f"волну {params.preset}" if params.preset else "Мою волну"
+                return ActionResult.done(
+                    f"Включаю {label}. Играет: {track.label}.",
+                    value=label,
+                    detail=f"wave preset={params.preset!r} via direct API",
+                    data={"preset": params.preset, "track": track.label, "track_id": track.id},
+                )
+            except Exception as e:
+                return _direct_playback_failed("wave", e)
+
         media = get_settings().actions.media
         script = _JS_WAVE.substitute(
             vibe_playerbar=_js(selector("vibe_playerbar")),
@@ -905,6 +971,28 @@ class YMLike(Action):
         )
 
     def run(self, params: Params) -> ActionResult[bool]:
+        try:
+            from ayris.actions.media.ym_player import get_ym_player
+
+            player = get_ym_player()
+            if player.has_current_track:
+                ok = player.like_current_track()
+                t = player.get_status()
+                title = t.get("title", "")
+                artist = t.get("artist", "")
+                about = f" «{artist} — {title}»" if title else ""
+                msg = (
+                    f"Поставила лайк треку{about}." if ok else f"Не удалось поставить лайк{about}."
+                )
+                return ActionResult.done(
+                    msg,
+                    value=ok,
+                    detail=f"like ym_player ok={ok} track={title!r}",
+                    data={"liked": ok, "track": f"{artist} - {title}"},
+                )
+        except Exception:
+            pass
+
         wanted = {LikeMode.LIKE: True, LikeMode.UNLIKE: False, LikeMode.TOGGLE: None}
         script = _JS_LIKE.substitute(
             playerbar_like=_js(selector("playerbar_like")),

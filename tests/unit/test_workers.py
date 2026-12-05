@@ -34,6 +34,7 @@ import pytest
 from ayris.core.config import RestartScope, Settings
 from ayris.core.errors import AyrisError, SttError
 from ayris.core.events import Event, EventBus, LogLine, WorkerCrashed, WorkerRestarted
+from ayris.core.pipeline_trace import PipelineTrace
 from ayris.workers.manager import WorkerManager, WorkerStatus
 from ayris.workers.protocol import (
     MAGIC,
@@ -161,6 +162,58 @@ def child_process(name: str = "echo") -> multiprocessing.process.BaseProcess | N
 def worker_children() -> list[multiprocessing.process.BaseProcess]:
     """Every live Ayris worker process."""
     return [child for child in multiprocessing.active_children() if child.name.startswith("ayris-")]
+
+
+class TestMeasurementCorrelation:
+    """Реальные IPC-ответы сохраняют запрос, сегмент и поколение процесса."""
+
+    def test_parallel_requests_and_restart_keep_separate_marks(self, manager: WorkerManager):
+        manager.register(echo_spec())
+        manager.start("echo")
+        traces = [PipelineTrace("a" * 12), PipelineTrace("b" * 12)]
+        futures = []
+        for index, trace in enumerate(traces):
+            with trace.bound(), trace.segment(index + 1):
+                futures.append(manager.call("echo", "echo", {"index": index}))
+        for index, future in enumerate(futures):
+            assert future.result(START_TIMEOUT)["echo"] == {"index": index}
+        keys = []
+        for index, trace in enumerate(traces):
+            marks = [p for p in trace.marks if p.rpc_id]
+            assert {p.name for p in marks} == {
+                "rpc_submitted",
+                "worker_started",
+                "worker_finished",
+                "rpc_received",
+            }
+            assert {p.segment_id for p in marks} == {index + 1}
+            assert len({(p.rpc_id, p.generation) for p in marks}) == 1
+            assert [p.at_ns for p in marks] == sorted(p.at_ns for p in marks)
+            keys.append((marks[0].rpc_id, marks[0].generation))
+        assert keys[0][0] != keys[1][0]
+        manager.stop("echo")
+        manager.start("echo")
+        with traces[0].bound(), traces[0].segment(3):
+            assert manager.call_sync("echo", "add", {"a": 2, "b": 3}) == 5
+        later = [p for p in traces[0].marks if p.segment_id == 3]
+        assert {p.generation for p in later} == {keys[0][1] + 1}
+        assert len([p for p in traces[1].marks if p.name == "worker_started"]) == 1
+
+    def test_timeout_does_not_merge_late_worker_marks(self, manager: WorkerManager):
+        manager.register(echo_spec())
+        manager.start("echo")
+        expired, next_trace = PipelineTrace("c" * 12), PipelineTrace("d" * 12)
+        with expired.bound():
+            future = manager.call("echo", "freeze", {"seconds": 0.4}, timeout=0.05)
+        with pytest.raises(WorkerTimeoutError):
+            future.result(START_TIMEOUT)
+        before = tuple(expired.marks)
+        with next_trace.bound():
+            assert manager.call_sync("echo", "add", {"a": 1, "b": 1}) == 2
+        assert tuple(expired.marks) == before
+        assert any(p.name == "rpc_failed" for p in expired.marks)
+        assert not any(p.name == "worker_finished" for p in expired.marks)
+        assert sum(p.name == "worker_finished" for p in next_trace.marks) == 1
 
 
 def settings_with(values: JsonObject) -> Settings:
@@ -523,6 +576,69 @@ class TestAudioTransfer:
         with pytest.raises(WorkerTimeoutError):
             manager.call_sync("echo", "sleep", {"seconds": 10.0}, audio=b"\x00" * 32000)
         assert wait_for(lambda: manager.status()[0].pending_calls == 0)
+
+
+class TestAecReferenceTransport:
+    def test_timeout_keeps_shared_pcm_until_response_and_restart_restores_bridge(
+        self, manager: WorkerManager, tmp_path: Path
+    ):
+        import hashlib
+        from multiprocessing.shared_memory import SharedMemory
+
+        from ayris.audio.render_reference import ReferenceBridge, RenderPacket
+
+        events = []
+
+        def collect_reference(kind, payload) -> None:
+            events.append((kind, payload))
+            return None
+
+        gate = tmp_path / "release-reader"
+        manager.register(
+            replace(
+                echo_spec("audio"),
+                entrypoint="aec_reference_worker:AecReferenceWorker",
+                params={"gate": str(gate)},
+            )
+        )
+        manager.set_event_translator("audio", collect_reference)
+        manager.start("audio")
+        generation = manager.worker_generation("audio")
+        assert generation is not None
+        bridge = ReferenceBridge(manager)
+        bridge.worker_ready(generation)
+        bridge.enable(True)
+        pcm = bytes(range(256)) * 10
+        packet = RenderPacket("tts", 1, 1, time.monotonic(), 16000, 1, pcm, duration=0.08)
+        try:
+            bridge.submit(packet)
+            assert wait_for(lambda: any(kind == "render_entered" for kind, _ in events))
+            name = next(payload["block"] for kind, payload in events if kind == "render_entered")
+            assert wait_for(lambda: bridge.status()["blocked"])
+            # Reader ещё не открыл блок: его сохраняет именно manager.
+            memory = SharedMemory(name=name)
+            try:
+                assert bytes(memory.buf[: len(pcm)]) == pcm
+            finally:
+                memory.close()
+            gate.write_text("read", encoding="utf-8")
+            assert wait_for(lambda: any(kind == "render_checked" for kind, _ in events))
+            checked = next(payload for kind, payload in events if kind == "render_checked")
+            assert checked["sha256"] == hashlib.sha256(pcm).hexdigest()
+            assert wait_for(lambda: manager.status()[0].pending_calls == 0)
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=name)
+            assert bridge.status()["blocked"], "Response после timeout не разблокирует инкарнацию"
+            manager.restart("audio")
+            ready = manager.worker_generation("audio")
+            assert ready is not None and ready != generation
+            bridge.worker_ready(ready)
+            bridge.submit(replace(packet, sequence=2, start=time.monotonic()))
+            assert wait_for(lambda: sum(kind == "render_checked" for kind, _ in events) == 2)
+            assert not bridge.status()["blocked"] and not bridge.status()["error"]
+        finally:
+            gate.write_text("read", encoding="utf-8")
+            bridge.close()
 
 
 class TestCrashAndRestart:

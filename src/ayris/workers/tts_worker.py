@@ -70,6 +70,7 @@ from ayris.audio.tts.sentence_split import split_sentences
 from ayris.core.errors import AyrisError, TtsError
 from ayris.core.models import JsonObject
 from ayris.core.paths import get_paths
+from ayris.core.request_scope import RequestScope, current_scope
 from ayris.utils.logger import get_pipeline_logger
 from ayris.workers.base import Worker, method
 from ayris.workers.protocol import AUDIO_PARAM, SharedAudioBlock
@@ -106,7 +107,16 @@ class _Stream:
     produced one per call, when the caller asks.
     """
 
-    __slots__ = ("created", "index", "pitch", "sentences", "speed", "text", "voice")
+    __slots__ = (
+        "created",
+        "index",
+        "pitch",
+        "scope",
+        "sentences",
+        "speed",
+        "text",
+        "voice",
+    )
 
     def __init__(
         self,
@@ -123,6 +133,7 @@ class _Stream:
         self.text = text
         self.index = 0
         self.created = monotonic()
+        self.scope = current_scope()
 
     @property
     def done(self) -> bool:
@@ -161,6 +172,7 @@ class TtsWorker(Worker):
         self._idle_stop = threading.Event()
         self._idle_thread: threading.Thread | None = None
         self._blocks: dict[str, SharedAudioBlock] = {}
+        self._block_scopes: dict[str, RequestScope] = {}
         self._streams: dict[str, _Stream] = {}
         self._cache = PhraseCache(limit_bytes=0)
         self._load_ms = 0.0
@@ -372,6 +384,8 @@ class TtsWorker(Worker):
         token = str(params.get("stream", ""))
         request_id = str(params.get("request_id", ""))
         stream = self._streams.get(token)
+        if stream is not None and stream.scope != current_scope():
+            return {"empty": True, "stream": "", "remaining": 0, "request_id": request_id}
         if stream is None or self._stop_requested():
             self._streams.pop(token, None)
             return {"empty": True, "stream": "", "remaining": 0, "request_id": request_id}
@@ -394,12 +408,25 @@ class TtsWorker(Worker):
         interrupted mid-inference - but nothing after it is synthesized, and the
         player throws away what it has queued. See the module docstring.
         """
-        self._cancelled.set()
-        dropped = len(self._streams)
-        self._streams.clear()
-        self._release_blocks()
+        scope = current_scope()
+        if not scope.active:
+            self._cancelled.set()
+        tokens = [
+            token
+            for token, stream in self._streams.items()
+            if not scope.active or stream.scope == scope
+        ]
+        dropped = len(tokens)
+        for token in tokens:
+            self._streams.pop(token, None)
+        self._release_blocks(scope=scope if scope.active else None)
         self.log.info("tts: синтез отменён, потоков сброшено %d", dropped)
         return {"cancelled": True, "streams_dropped": dropped, **_echo_request(params)}
+
+    @method()
+    def cleanup_scope(self, params: JsonObject) -> JsonObject:
+        """Освободить только PCM и потоки завершённого запроса."""
+        return self.cancel(params)
 
     @method()
     def release(self, params: JsonObject) -> JsonObject:
@@ -409,11 +436,15 @@ class TtsWorker(Worker):
             params: ``block`` from a previous reply, or nothing to free them all.
         """
         name = str(params.get("block", ""))
+        scope = current_scope()
         if not name:
-            freed = len(self._blocks)
-            self._release_blocks()
+            freed = sum(owner == scope for owner in self._block_scopes.values())
+            self._release_blocks(scope=scope)
             return {"released": freed}
+        if self._block_scopes.get(name) != scope:
+            return {"released": 0}
         block = self._blocks.pop(name, None)
+        self._block_scopes.pop(name, None)
         if block is not None:
             block.close()
         return {"released": 1 if block is not None else 0}
@@ -503,6 +534,8 @@ class TtsWorker(Worker):
             engine = self._ensure_loaded(self._engine_for(params), stream.voice.voice_id)
             chunk = engine.synthesize(sentence, stream.voice, stream.speed, stream.pitch)
             self._last_used = monotonic()
+        if self._stop_requested():
+            raise self._cancelled_error()
         elapsed_ms = (perf_counter() - started) * 1000.0
         self._cache.put(sentence, stream.voice, stream.speed, stream.pitch, chunk)
         self._record(sentence, chunk, elapsed_ms, request_id, cached_hit=False)
@@ -520,6 +553,8 @@ class TtsWorker(Worker):
         :meth:`cancel` and :meth:`on_stop` free whatever is left - a caller that
         crashed must not leak a mapping.
         """
+        if self._stop_requested():
+            raise self._cancelled_error()
         if chunk.empty:
             return {
                 "empty": True,
@@ -534,6 +569,7 @@ class TtsWorker(Worker):
             sample_format="int16",
         )
         self._blocks[block.chunk.block] = block
+        self._block_scopes[block.chunk.block] = current_scope()
         return {
             "empty": False,
             "cached": cached,
@@ -543,11 +579,14 @@ class TtsWorker(Worker):
             **chunk.metadata(),
         }
 
-    def _release_blocks(self) -> None:
-        """Free every shared block this worker still owns."""
-        for block in self._blocks.values():
-            block.close()
-        self._blocks.clear()
+    def _release_blocks(self, *, scope: RequestScope | None = None) -> None:
+        """Освободить блоки владельца; None используется при остановке процесса."""
+        names = [
+            name for name in self._blocks if scope is None or self._block_scopes.get(name) == scope
+        ]
+        for name in names:
+            self._blocks.pop(name).close()
+            self._block_scopes.pop(name, None)
 
     def _forget_stale_streams(self) -> None:
         """Drop streams nobody came back for."""

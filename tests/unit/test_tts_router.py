@@ -32,8 +32,11 @@ Groups:
 
 from __future__ import annotations
 
+import io
 import threading
+import wave
 from array import array
+from base64 import b64encode
 from collections.abc import Callable
 from time import monotonic
 from types import SimpleNamespace
@@ -46,6 +49,7 @@ from ayris.audio.devices import PlaybackRequest, RawDevice
 from ayris.audio.tts.app_router import build_tts_router
 from ayris.audio.tts.base import AudioChunk, TtsEngine, TtsOptions, VoiceSpec
 from ayris.audio.tts.cache import PhraseCache
+from ayris.audio.tts.cloud_base import cloud_engine_names, create_cloud_engine
 from ayris.audio.tts.elevenlabs_engine import ElevenLabsTtsEngine
 from ayris.audio.tts.player import PlaybackReason, SpeechRequest, TtsPlayer
 from ayris.audio.tts.router import (
@@ -65,6 +69,7 @@ from ayris.core.events import (
     EventBus,
     NotificationRequested,
     OnlineStatusChanged,
+    TtsFinished,
 )
 from ayris.core.secrets import SecretsStore, reset_secrets
 
@@ -136,6 +141,7 @@ class FakeStream:
         self._active = False
         self.writes: list[bytes] = []
         self.stops = 0
+        self.drains = 0
         self.closes = 0
         self.block = threading.Event()
         self.block.set()
@@ -165,6 +171,11 @@ class FakeStream:
         self.stops += 1
         self._active = False
         self.block.set()
+
+    def drain(self) -> bool:
+        self.drains += 1
+        self._active = False
+        return True
 
     def close(self) -> None:
         self.closes += 1
@@ -559,6 +570,63 @@ class TestFallback:
         assert router.using_local
         assert handle.engine == "fake"
         router.close()
+
+    @pytest.mark.parametrize("provider", cloud_engine_names())
+    def test_cloud_and_local_fallback_share_the_raw_render_reference(
+        self, provider: str, keyring_store: SecretsStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(FakeStream, "latency", 0.05, raising=False)
+        pair = EnginePair()
+        if provider in {"google", "openai"}:
+            wav = io.BytesIO()
+            with wave.open(wav, "wb") as audio:
+                audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                audio.writeframes(pcm())
+            pair.handler.content = wav.getvalue()
+        if provider == "google":
+            encoded = b64encode(pair.handler.content).decode("ascii")
+            pair.handler.content = f'{{"audioContent":"{encoded}"}}'.encode()
+        keyring_store.save(provider, "test-key")
+
+        def make_cloud() -> TtsEngine:
+            engine = create_cloud_engine(provider)
+            engine.load(
+                VoiceSpec(engine=provider, voice_id=""),
+                TtsOptions(
+                    extra={
+                        "transport": httpx.MockTransport(pair.handler),
+                        "max_retries": 0,
+                        "region": "westeurope",
+                        "model": "tts-1",
+                    }
+                ),
+            )
+            return engine
+
+        pair.player.set_raw_output(True)
+        packets = []
+        pair.player.set_render_sink(packets.append)
+        router = pair.make_router(cloud=make_cloud)
+        try:
+            cloud = router.say("Первый ответ.")
+            assert cloud.wait(TIMEOUT_S) and cloud.reason == PlaybackReason.COMPLETED
+            assert cloud.engine == provider
+            cloud_pcm_size = sum(len(packet.pcm) for packet in packets)
+            assert cloud_pcm_size > 0
+
+            pair.handler.failures = [(401, b"expired")]
+            local = router.say("Второй ответ.")
+            assert local.wait(TIMEOUT_S) and local.reason == PlaybackReason.COMPLETED
+            assert local.engine == "fake"
+            rendered = [packet for packet in packets if packet.pcm]
+            formats = {(packet.sample_rate, packet.channels) for packet in rendered}
+            assert formats == {(DEVICE_RATE, 2)}
+            reference_pcm = b"".join(packet.pcm for packet in rendered)
+            assert reference_pcm == pair.backend.written
+            assert len(reference_pcm) > cloud_pcm_size
+        finally:
+            router.close()
+            pair.player.stop()
 
     def test_429_falls_back_and_warns_about_the_quota(self, keyring_store: SecretsStore) -> None:
         pair = EnginePair()
@@ -1034,6 +1102,122 @@ class TestSentencePause:
 class TestHistory:
     """What was said is kept; previews are not part of it."""
 
+    @pytest.mark.parametrize("use_bus", [False, True])
+    def test_only_drained_sentences_are_confirmed_and_duplicate_finish_is_ignored(
+        self, use_bus: bool
+    ) -> None:
+        pair = EnginePair()
+        bus = make_bus() if use_bus else None
+        bridge = connect_player(bus, pair.player) if bus is not None else None
+        router = pair.make_router(mode=TtsMode.OFFLINE, cloud=None, bus=bus)
+        try:
+            handle = router.say("Первое предложение. Второе предложение.")
+            assert handle.wait(TIMEOUT_S)
+            wait_until(lambda: len(router.history()) == 1)
+            phrase = router.history()[0]
+            assert phrase.text == "Первое предложение. Второе предложение."
+            assert phrase.spoken_fragments == ("Первое предложение.", "Второе предложение.")
+            assert not phrase.interrupted and not phrase.playback_tail_unknown
+            assert pair.backend.stream.drains == 1
+            router._on_tts_finished(
+                TtsFinished(
+                    request_id=handle.request_id,
+                    reason=PlaybackReason.CANCELLED,
+                    playback_tail_unknown=True,
+                )
+            )
+            assert router.history() == (phrase,)
+        finally:
+            router.close()
+            if bridge is not None:
+                bridge.close()
+
+    @pytest.mark.parametrize("use_bus", [False, True])
+    def test_active_cancel_has_unknown_tail_and_queued_cancel_is_known_silent(
+        self, use_bus: bool
+    ) -> None:
+        pair = EnginePair()
+        pair.backend.start_blocked = True
+        bus = make_bus() if use_bus else None
+        bridge = connect_player(bus, pair.player) if bus is not None else None
+        router = pair.make_router(mode=TtsMode.OFFLINE, cloud=None, bus=bus)
+        try:
+            current = router.say("Текущая речь.")
+            wait_until(pair.backend.writing)
+            queued = router.say("Следующая речь.")
+            assert queued.cancel()
+            assert current.cancel()
+            assert current.wait(TIMEOUT_S) and queued.wait(TIMEOUT_S)
+            wait_until(lambda: len(router.history()) == 2)
+            by_id = {phrase.request_id: phrase for phrase in router.history()}
+            active = by_id[current.request_id]
+            waiting = by_id[queued.request_id]
+            assert active.interrupted and active.spoken_fragments == ()
+            assert active.playback_tail_unknown
+            assert waiting.interrupted and waiting.spoken_fragments == ()
+            assert not waiting.playback_tail_unknown
+            assert pair.local.texts == ["Текущая речь."]
+        finally:
+            pair.backend.release()
+            router.close()
+            if bridge is not None:
+                bridge.close()
+
+    def test_partial_stream_fallback_never_confirms_the_missing_sentence_tail(self) -> None:
+        class PartialEngine(FakeEngine):
+            def synthesize_stream(
+                self,
+                text: str,
+                voice: VoiceSpec | None = None,
+                speed: float | None = None,
+                pitch: float | None = None,
+            ) -> Iterator[AudioChunk]:
+                self.requests.append((text, speed or 1.0, pitch or 1.0))
+                yield AudioChunk(pcm(40), self.native_sample_rate)
+                raise TtsError("stream потерял хвост")
+
+        pair = EnginePair()
+        partial, fallback = PartialEngine(), FakeEngine()
+        router = pair.make_router(
+            mode=TtsMode.AUTO,
+            local=lambda: _loaded(fallback),
+            cloud=lambda: _loaded(partial),
+        )
+        try:
+            handle = router.say("Первое предложение. Второе предложение.")
+            assert handle.wait(TIMEOUT_S)
+            wait_until(lambda: bool(router.history()))
+            phrase = router.history()[0]
+            assert phrase.reason == PlaybackReason.COMPLETED
+            assert phrase.spoken_fragments == ("Второе предложение.",)
+            assert phrase.playback_tail_unknown
+            assert partial.texts == ["Первое предложение."]
+            assert fallback.texts == ["Второе предложение."]
+        finally:
+            router.close()
+
+    @pytest.mark.parametrize("silent_ms", [0, 40])
+    def test_empty_or_silent_synthesis_never_confirms_a_sentence(self, silent_ms: int) -> None:
+        class EmptyEngine(FakeEngine):
+            def _synthesize(self, text: str, speed: float, pitch: float) -> AudioChunk:
+                silence = bytes(silent_ms * self.native_sample_rate // 1000 * 2)
+                return AudioChunk(silence, self.native_sample_rate)
+
+        pair = EnginePair()
+        router = pair.make_router(
+            mode=TtsMode.OFFLINE, cloud=None, local=lambda: _loaded(EmptyEngine())
+        )
+        try:
+            handle = router.say("Пропавшая речь.")
+            assert handle.wait(TIMEOUT_S)
+            wait_until(lambda: bool(router.history()))
+            phrase = router.history()[0]
+            assert phrase.spoken_fragments == ()
+            assert phrase.playback_tail_unknown
+            assert bool(pair.backend.streams) is bool(silent_ms)
+        finally:
+            router.close()
+
     def test_say_is_recorded_in_history(self, keyring_store: SecretsStore) -> None:
         pair = EnginePair()
         router = pair.make_router()
@@ -1278,7 +1462,13 @@ def _loaded(engine: FakeEngine) -> TtsEngine:
 
 def _stub_app(bus: EventBus, tts: TtsConfig) -> SimpleNamespace:
     """The slice of :class:`~ayris.core.app.AyrisApp` that the router reads."""
-    return SimpleNamespace(bus=bus, settings=SimpleNamespace(voice=SimpleNamespace(tts=tts)))
+    return SimpleNamespace(
+        bus=bus,
+        settings=SimpleNamespace(
+            voice=SimpleNamespace(tts=tts, audio_input=SimpleNamespace(aec="off")),
+            performance=SimpleNamespace(tts_threads=2, gpu="auto"),
+        ),
+    )
 
 
 def _config_changed(app: SimpleNamespace) -> ConfigChanged:
@@ -1320,6 +1510,23 @@ class TestAppRouterRebuild:
 
         assert len(rebuilt) == 1, "смена движка должна пересобрать слоты"
         close()
+
+    def test_thread_budget_change_rebuilds_local_engine(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rebuilt: list[object] = []
+        monkeypatch.setattr(
+            TtsRouter, "set_providers", lambda _self, **kw: rebuilt.append(kw["local"])
+        )
+        app = _stub_app(EventBus(), TtsConfig(engine="silero", voice="baya"))
+        player = TtsPlayer(backend=FakeBackend())  # type: ignore[arg-type]
+        _router, close = build_tts_router(app, player)  # type: ignore[arg-type]
+        try:
+            app.settings.performance.tts_threads = 1
+            app.bus.publish(_config_changed(app))
+            assert len(rebuilt) == 1
+        finally:
+            close()
 
     def test_a_voice_change_rebuilds_the_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A new voice on the same engine still needs the slot rebuilt."""

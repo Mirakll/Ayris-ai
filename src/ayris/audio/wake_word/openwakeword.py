@@ -48,6 +48,23 @@ __all__ = ["FRAME_SAMPLES", "OpenWakeWordEngine"]
 
 _log: Final = get_logger(__name__)
 
+# NumPy 1.26 compatibility shim for SciPy 1.18+ (referenced in openwakeword's
+# custom_verifier_model which imports scipy.sparse._sputils expecting np.long and np.ulong).
+try:
+    import warnings
+
+    import numpy as _np
+
+    warnings.filterwarnings("ignore", message=r".*NumPy version.*", category=UserWarning)
+    warnings.filterwarnings("ignore", message=r".*np\.long.*", category=FutureWarning)
+    warnings.filterwarnings("ignore", message=r".*np\.ulong.*", category=FutureWarning)
+    if not hasattr(_np, "long"):
+        _np.long = int  # type: ignore[attr-defined]
+    if not hasattr(_np, "ulong"):
+        _np.ulong = int  # type: ignore[attr-defined]
+except ImportError:
+    pass
+
 #: 80 ms at 16 kHz.  Fixed by the model graph, not a tuning choice.
 FRAME_SAMPLES: Final = 1280
 
@@ -97,6 +114,20 @@ class OpenWakeWordEngine(WakeWordEngine):
                 different things from the user.
         """
         phrases = self._require_phrases(spec)
+        try:
+            import warnings
+
+            import numpy as _np
+
+            warnings.filterwarnings("ignore", message=r".*NumPy version.*", category=UserWarning)
+            warnings.filterwarnings("ignore", message=r".*np\.long.*", category=FutureWarning)
+            warnings.filterwarnings("ignore", message=r".*np\.ulong.*", category=FutureWarning)
+            if not hasattr(_np, "long"):
+                _np.long = int  # type: ignore[attr-defined]
+            if not hasattr(_np, "ulong"):
+                _np.ulong = int  # type: ignore[attr-defined]
+        except ImportError:
+            pass
         module = self._import("openwakeword.model")
         self._numpy = self._import("numpy")
 
@@ -104,7 +135,7 @@ class OpenWakeWordEngine(WakeWordEngine):
         framework = spec.option("inference_framework", _DEFAULT_FRAMEWORK)
         try:
             self._model = module.Model(
-                wakeword_models=list(paths.values()),
+                wakeword_models=list(dict.fromkeys(paths.values())),
                 inference_framework=framework,
                 **self._feature_models(spec.models_dir, framework),
             )
@@ -124,6 +155,26 @@ class OpenWakeWordEngine(WakeWordEngine):
 
         self._keys = self._map_keys(paths)
         self._spec = spec
+        for model_key, selected in self._keys.items():
+            aliases = [name for name, path in paths.items() if Path(path).stem == model_key]
+            phrase = next(item for item in phrases if item.text == selected)
+            _log.info(
+                "wake model=%r alias=%r threshold=%.4f",
+                model_key,
+                selected,
+                phrase.threshold,
+            )
+            if len(aliases) > 1:
+                # Preserve the existing effective threshold until the shared
+                # model is calibrated. Expanding its score to every alias would
+                # silently enable the loosest threshold and add false wakes.
+                _log.warning(
+                    "wake: варианты %r используют одну модель %r; активный порог "
+                    "варианта %r. Метка варианта не является распознанным словом",
+                    aliases,
+                    model_key,
+                    selected,
+                )
         _log.info(
             "openwakeword loaded %d phrase model(s) via %s",
             len(self._keys),
@@ -232,7 +283,7 @@ class OpenWakeWordEngine(WakeWordEngine):
         last_error: WakeWordError | None = None
         for phrase in phrases:
             try:
-                paths[phrase.text] = self._resolve(phrase, models_dir)
+                paths[phrase.text] = self.resolve_model(phrase, models_dir)
             except WakeWordError as exc:
                 _log.warning(
                     "openwakeword: у варианта %r нет модели, пропущен: %s", phrase.text, exc
@@ -253,7 +304,8 @@ class OpenWakeWordEngine(WakeWordEngine):
             )
         return paths
 
-    def _resolve(self, phrase: WakePhrase, models_dir: Path | None) -> str:
+    @classmethod
+    def resolve_model(cls, phrase: WakePhrase, models_dir: Path | None) -> str:
         """Find the model file for one phrase.
 
         Three ways, in order: an explicit :attr:`WakePhrase.engine_model` that
@@ -268,7 +320,7 @@ class OpenWakeWordEngine(WakeWordEngine):
         """
         explicit = phrase.engine_model.strip()
         if explicit:
-            candidate = self._as_path(explicit, models_dir)
+            candidate = cls._as_path(explicit, models_dir)
             if candidate is not None:
                 return str(candidate)
             if not explicit.endswith(_MODEL_SUFFIXES) and "/" not in explicit:

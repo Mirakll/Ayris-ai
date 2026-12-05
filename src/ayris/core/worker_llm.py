@@ -35,7 +35,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from threading import Lock, Thread
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
@@ -99,6 +99,8 @@ class WorkerLlmCaller(Protocol):
     ) -> Future[Any]: ...
 
     def cancel(self, worker: str, request_id: int | None = None) -> None: ...
+
+    def cancel_future(self, worker: str, future: Future[Any]) -> None: ...
 
 
 class WorkerLlmClient(LlmClient):
@@ -252,14 +254,23 @@ class WorkerLlmClient(LlmClient):
         polled between short waits; the first time it is true the out-of-band CANCEL
         goes out once, and the worker ends the generation (returning ``cancelled``).
         """
-        cancel_sent = False
         while True:
+            if cancel is not None and cancel():
+                cancel_future = getattr(self._manager, "cancel_future", None)
+                if cancel_future is not None:
+                    cancel_future(self._worker, future)
+                else:
+                    future.cancel()
+                return {"finish_reason": "cancelled"}
             try:
-                return future.result(_CANCEL_POLL_SEC)
+                response = future.result(_CANCEL_POLL_SEC)
+                if cancel is not None and cancel():
+                    return {"finish_reason": "cancelled"}
+                return response
             except FutureTimeoutError:
-                if not cancel_sent and cancel is not None and cancel():
-                    self._manager.cancel(self._worker)
-                    cancel_sent = True
+                continue
+            except CancelledError:
+                return {"finish_reason": "cancelled"}
             except LlmError:
                 raise
             except WorkerError as exc:

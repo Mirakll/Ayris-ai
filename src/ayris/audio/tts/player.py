@@ -5,12 +5,13 @@ has to hand them to PortAudio in order, at the right rate, and stop instantly
 when the user says «Айрис, стоп». That is all this module does. It knows nothing
 about engines, models or text - it takes PCM and a request identifier.
 
-**Why a thread and not the event loop.** ``stream.write`` blocks until the driver
+**Why threads and not the event loop.** ``stream.write`` blocks until the driver
 has room, by design: that is what paces playback without a timer. Doing it on the
 Qt thread would freeze the overlay for the length of every phrase, and doing it
 in a PortAudio callback would mean allocating in a real-time context. So the
-player owns one worker thread, and every public method just moves an item between
-queues - :meth:`TtsPlayer.speak` returns in microseconds.
+player owns the writer and prefetches one next chunk on a synthesis thread.
+Every public method just moves an item between queues - :meth:`TtsPlayer.speak`
+returns in microseconds.
 
 **Priority is two queues, not a sorted one.** A system message («Не расслышала»)
 must not wait behind a three-paragraph answer, but two answers must keep their
@@ -41,10 +42,12 @@ Everything here talks to PortAudio through :class:`PlaybackBackend` from
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from array import array
 from collections import deque
-from dataclasses import dataclass
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final
 
 from ayris.audio.capture import Resampler, apply_gain
@@ -53,14 +56,23 @@ from ayris.audio.devices import (
     PlaybackRequest,
     resolve_device,
 )
+from ayris.audio.render_reference import RenderPacket, RenderSink, RenderTap, silent_source
 from ayris.audio.tts.base import SAMPLE_WIDTH, AudioChunk
 from ayris.core.errors import AudioError
+from ayris.core.request_scope import (
+    RequestLifetime,
+    RequestScope,
+    bind_lifetime,
+    current_lifetime,
+    current_scope,
+)
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
     from ayris.audio.devices import OutputStream, PlaybackBackend
+    from ayris.core.pipeline_trace import PipelineTrace
 
 __all__ = [
     "BLOCK_MS",
@@ -103,6 +115,100 @@ class PlaybackReason:
     ERROR: Final = "error"
 
 
+class _PrefetchedChunks:
+    """Одно следующее предложение синтезируется параллельно текущему выводу.
+
+    Источник закрывает только его поток. Отмена освобождает writer, даже
+    когда облачный или локальный синтез ещё не вернулся; поздний PCM удаляется.
+    """
+
+    def __init__(self, source: Iterable[AudioChunk], cancelled: Callable[[], bool]) -> None:
+        self._source = source
+        self._cancelled = cancelled
+        self._condition = threading.Condition()
+        self._ready: AudioChunk | None = None
+        self._requested = True
+        self._closed = False
+        self._finished = False
+        self._error: Exception | None = None
+        context = copy_context()
+        self._thread = threading.Thread(
+            target=context.run, args=(self._produce,), name="ayris-tts-synthesis", daemon=True
+        )
+        self._thread.start()
+
+    def __iter__(self) -> _PrefetchedChunks:
+        return self
+
+    def __next__(self) -> AudioChunk:
+        with self._condition:
+            if self._ready is None:
+                self._requested = True
+                self._condition.notify_all()
+            while self._ready is None and not self._finished and not self._closed:
+                if self._cancelled():
+                    self._closed = True
+                    self._condition.notify_all()
+                    break
+                self._condition.wait(BLOCK_MS / 1000)
+            if self._closed or self._cancelled():
+                raise StopIteration
+            if self._ready is not None:
+                chunk, self._ready = self._ready, None
+                return chunk
+            if self._error is not None:
+                raise self._error
+            raise StopIteration
+
+    def prefetch(self) -> None:
+        """Первое TtsStarted уже опубликовано до смены движка следующего чанка."""
+        with self._condition:
+            self._requested = True
+            self._condition.notify_all()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._ready = None
+            self._condition.notify_all()
+        # Обычный generator закрывается до Finished; заблокированный synth
+        # не удерживает writer и не возвращает свои samples в следующую речь.
+        self._thread.join(timeout=0.05)
+
+    def _produce(self) -> None:
+        iterator = None
+        try:
+            iterator = iter(self._source)
+            while True:
+                with self._condition:
+                    while (not self._requested or self._ready is not None) and not self._closed:
+                        self._condition.wait()
+                    if self._closed or self._cancelled():
+                        return
+                    self._requested = False
+                chunk = next(iterator)
+                with self._condition:
+                    if self._closed or self._cancelled():
+                        return
+                    self._ready = chunk
+                    self._condition.notify_all()
+        except StopIteration:
+            pass
+        except Exception as exc:
+            with self._condition:
+                self._error = exc
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    _log.exception("tts: не удалось закрыть источник аудио")
+            with self._condition:
+                self._finished = True
+                self._condition.notify_all()
+
+
 @dataclass(slots=True)
 class SpeechRequest:
     """One thing to say, and everything needed to say it.
@@ -135,6 +241,21 @@ class SpeechRequest:
     defer_while_speaking: bool = False
     duck_gain: float = 1.0
     on_finished: Callable[[str], None] | None = None
+    trace: PipelineTrace | None = None
+    audio_submitted: bool = False
+    playback_marked: bool = False
+    scope: RequestScope = field(default_factory=current_scope)
+    lifetime: RequestLifetime | None = field(default_factory=current_lifetime, repr=False)
+    remove_cancel: Callable[[], None] | None = field(default=None, repr=False)
+    #: Тексты завершённых синтезом предложений; границы добавляет источник PCM.
+    synthesized_fragments: list[str] = field(default_factory=list, repr=False)
+    fragment_boundaries: bool = False
+    synthesis_incomplete: bool = False
+    #: Только полностью доигранные фрагменты; write не подтверждает playback.
+    spoken_fragments: tuple[str, ...] = ()
+    playback_tail_unknown: bool = False
+    playback_discontinuous: bool = False
+    playback_has_signal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,22 +291,58 @@ class _Stream:
     device_id: str
     sample_rate: int
     channels: int
-    resampler: Resampler | None = None
     source_rate: int = 0
+    tap: RenderTap | None = None
+    device_spec: str = ""
+    raw: bool = False
+    converters: tuple[Resampler, ...] = ()
 
-    def converter_for(self, chunk: AudioChunk) -> Resampler | None:
-        """Resampler taking ``chunk`` to the device rate, or ``None``.
-
-        Cached across chunks of one phrase: :class:`Resampler` carries state
-        between blocks, and rebuilding it per sentence would put a click at every
-        boundary.
-        """
-        if chunk.sample_rate == self.sample_rate:
-            return None
-        if self.resampler is None or self.source_rate != chunk.sample_rate:
-            self.resampler = Resampler(chunk.sample_rate, self.sample_rate)
+    def convert(self, chunk: AudioChunk) -> bytes:
+        """Непрерывная конвертация по каналам; mono нельзя выдать за stereo."""
+        if chunk.channels not in (1, 2) or self.channels not in (1, 2):
+            raise AudioError("unsupported output channel count")
+        if chunk.sample_rate == self.sample_rate and chunk.channels == self.channels:
+            self.converters = ()
             self.source_rate = chunk.sample_rate
-        return self.resampler
+            return chunk.pcm
+        if self.source_rate != chunk.sample_rate or len(self.converters) != chunk.channels:
+            self.converters = tuple(
+                Resampler(chunk.sample_rate, self.sample_rate) for _ in range(chunk.channels)
+            )
+            self.source_rate = chunk.sample_rate
+        samples = array("h")
+        samples.frombytes(chunk.pcm)
+        planes: list[array[int]] = []
+        for channel, converter in enumerate(self.converters):
+            plane = array("h")
+            plane.frombytes(converter.process(samples[channel :: chunk.channels].tobytes()))
+            planes.append(plane)
+        if self.channels == 1:
+            return array(
+                "h", (sum(frame) // len(frame) for frame in zip(*planes, strict=True))
+            ).tobytes()
+        if len(planes) == 1:
+            planes.append(planes[0])
+        return array(
+            "h", (sample for frame in zip(*planes, strict=True) for sample in frame)
+        ).tobytes()
+
+    def convert_blocks(self, chunk: AudioChunk) -> Iterator[bytes]:
+        """Конвертация короткими порциями между writes, с общей фазой resampler.
+
+        RAW-наушники требуют 48 кГц stereo. Конвертация целого предложения
+        перед первым write опустошает аппаратную очередь на каждом стыке.
+        """
+        source_block = _block_bytes(chunk.sample_rate, chunk.channels)
+        target_block = _block_bytes(self.sample_rate, self.channels)
+        for offset in range(0, len(chunk.pcm), source_block):
+            pcm = self.convert(
+                AudioChunk(
+                    chunk.pcm[offset : offset + source_block], chunk.sample_rate, chunk.channels
+                )
+            )
+            for position in range(0, len(pcm), target_block):
+                yield pcm[position : position + target_block]
 
 
 @dataclass(slots=True)
@@ -236,10 +393,18 @@ class TtsPlayer:
         "_current",
         "_device_spec",
         "_mix_voices",
+        "_mix_write_marks",
         "_mixed",
         "_normal",
         "_on_finished",
+        "_on_output",
+        "_on_render_epoch",
         "_on_started",
+        "_output_active",
+        "_raw",
+        "_reference_failed",
+        "_reference_sink",
+        "_render_epoch",
         "_running",
         "_stats",
         "_stream",
@@ -253,20 +418,29 @@ class TtsPlayer:
         backend: PlaybackBackend | None = None,
         *,
         device: str = "",
+        raw: bool = False,
         volume: float = 0.8,
         on_started: Callable[[SpeechRequest, int], None] = _ignore_started,
         on_finished: Callable[[SpeechRequest, str], None] = _ignore_finished,
     ) -> None:
         self._backend = backend if backend is not None else _default_backend()
         self._device_spec = device
+        self._raw = raw
         self._volume = _clamp_volume(volume)
         self._on_started = on_started
         self._on_finished = on_finished
+        self._on_output: Callable[[bool], None] | None = None
+        self._on_render_epoch: Callable[[int], None] | None = None
+        self._render_epoch = 0
+        self._output_active = False
+        self._reference_sink: RenderSink | None = None
+        self._reference_failed = False
         self._condition = threading.Condition()
         self._normal: deque[SpeechRequest] = deque()
         self._urgent: deque[SpeechRequest] = deque()
         self._mixed: deque[SpeechRequest] = deque()
         self._mix_voices: list[_MixVoice] = []
+        self._mix_write_marks: list[tuple[SpeechRequest, bool]] = []
         self._cancelled_mix: set[str] = set()
         self._current: SpeechRequest | None = None
         self._cancel = threading.Event()
@@ -348,13 +522,34 @@ class TtsPlayer:
         """
         if not self._running:
             self.start()
+        if request.trace is not None:
+            request.trace.mark("tts_enqueued", link_id=request.request_id)
         with self._condition:
+            if request.lifetime is not None and request.lifetime.cancelled:
+                self._stats.cancelled += 1
+                self._report_dropped(request)
+                return
             if request.mix:
                 queue = self._mixed
             else:
                 queue = self._urgent if request.priority else self._normal
             queue.append(request)
             self._condition.notify_all()
+        if request.lifetime is not None:
+            remove = request.lifetime.on_cancel(lambda: self.cancel(request.request_id))
+            with self._condition:
+                if (
+                    self._current is request
+                    or any(voice.request is request for voice in self._mix_voices)
+                    or any(
+                        request is queued
+                        for queue in (self._normal, self._urgent, self._mixed)
+                        for queued in queue
+                    )
+                ):
+                    request.remove_cancel = remove
+                else:
+                    remove()
 
     def cancel(self, request_id: str = "") -> bool:
         """Stop speaking now and forget what was queued.
@@ -391,12 +586,30 @@ class TtsPlayer:
                 dropped = self._drop_locked(request_id)
                 return dropped > 0
             pending = len(self._normal) + len(self._urgent) + len(self._mixed)
-            self._clear_locked()
+            if request_id:
+                pending = self._drop_locked(request_id)
+            else:
+                self._clear_locked()
             speaking = current is not None
-        if speaking:
-            self._cancel.set()
-            self._abort_stream()
-        return speaking or pending > 0
+            if speaking:
+                # Не дать _next_request переключить A на B между выбором
+                # адресата и остановкой общего устройства вывода.
+                self._cancel.set()
+                self._abort_stream()
+            return speaking or pending > 0
+
+    def cancel_scope(self, scope: RequestScope) -> bool:
+        """Очистить только озвучки одной реплики, включая её очереди."""
+        with self._condition:
+            requests = [*self._normal, *self._urgent, *self._mixed]
+            if self._current is not None:
+                requests.append(self._current)
+            requests.extend(voice.request for voice in self._mix_voices)
+            ids = {request.request_id for request in requests if request.scope == scope}
+        stopped = False
+        for request_id in ids:
+            stopped = self.cancel(request_id) or stopped
+        return stopped
 
     def set_volume(self, volume: float) -> None:
         """Change the gain. Takes effect from the next block, not the next phrase."""
@@ -405,9 +618,8 @@ class TtsPlayer:
     def set_device(self, device: str) -> None:
         """Point at another output device.
 
-        The current phrase finishes on the old one: the settings window changing
-        a device is not a reason to cut a sentence in half, and the next phrase
-        is at most a second away.
+        The writer reopens the stream before the next source chunk. Already
+        queued device samples are discarded and their playback is not confirmed.
         """
         if device == self._device_spec:
             return
@@ -416,6 +628,10 @@ class TtsPlayer:
             stream = self._stream
         if stream is not None:
             _log.info("tts: устройство вывода изменено на %r", device or "по умолчанию")
+
+    def set_raw_output(self, raw: bool) -> None:
+        """Применить RAW при следующем открытии потока, вне GUI callback."""
+        self._raw = raw
 
     def set_observers(
         self,
@@ -434,6 +650,65 @@ class TtsPlayer:
             self._on_started = on_started
         if on_finished is not None:
             self._on_finished = on_finished
+
+    def set_output_observer(self, observer: Callable[[bool], None] | None) -> None:
+        """Observe all sound synchronously, before the first device write.
+
+        Unlike phrase events, this also covers mixed sounds and their tails.
+        The observer may wait for the capture worker to discard its input.
+        """
+        self._on_output = observer
+        if observer is not None:
+            observer(self._output_active)
+
+    def set_render_sink(self, sink: RenderSink | None) -> None:
+        """Эталон AEC после gain/mix; отдельный контракт от TTS input gate."""
+        with self._condition:
+            self._reference_sink = sink
+            if self._stream is not None and self._stream.tap is not None:
+                self._stream.tap.set_sink(self._render)
+            else:
+                silent_source("tts", self._render)
+
+    def set_render_epoch_observer(self, observer: Callable[[int], None] | None) -> None:
+        """Независимый ACK активности до write, даже при отказе PCM transport."""
+        self._on_render_epoch = observer
+        self._render_epoch = 0
+
+    def _render(self, packet: RenderPacket) -> None:
+        if self._reference_failed:
+            packet = replace(packet, pcm=b"", duration=0.0, reason="output_error")
+        sink = self._reference_sink
+        if sink is not None:
+            sink(packet)
+
+    def _write_output(self, stream: _Stream, pcm: bytes) -> bool:
+        tap = stream.tap
+        ticket = tap.begin() if tap is not None else None
+        if ticket is not None and ticket.epoch != self._render_epoch:
+            if self._on_render_epoch is not None:
+                self._on_render_epoch(ticket.epoch)
+            self._render_epoch = ticket.epoch
+        underflow = stream.stream.write(pcm)
+        if tap is not None and ticket is not None:
+            tap.commit(ticket, pcm, stream.stream, underflow=bool(underflow))
+        return bool(underflow)
+
+    def _output(self, active: bool) -> None:
+        if active == self._output_active:
+            return
+        self._output_active = active
+        observer = self._on_output
+        if observer is not None:
+            if active:
+                # The microphone must discard its buffered audio before output.
+                # A failed acknowledgement ends this request without a write.
+                observer(active)
+            else:
+                try:
+                    observer(active)
+                except Exception:
+                    _log.exception("tts: не удалось открыть микрофон после озвучки")
 
     def stats(self) -> PlayerStats:
         """Snapshot for DevTools and the tests."""
@@ -454,14 +729,29 @@ class TtsPlayer:
 
     def _run(self) -> None:
         """Take phrases off the queues and write them, until stopped."""
-        while True:
-            request = self._next_request()
-            if request is None:
-                break
-            reason = self._play(request)
-            self._finish(request, reason)
-            self._drain_mix_voices()
-        self._close_stream()
+        try:
+            while True:
+                request = self._next_request()
+                if request is None:
+                    break
+                if request.trace is None:
+                    with bind_lifetime(request.lifetime):
+                        reason = self._play(request)
+                else:
+                    with request.trace.bound(), bind_lifetime(request.lifetime):
+                        reason = self._play(request)
+                if reason == PlaybackReason.ERROR:
+                    self._abort_stream()
+                self._finish(request, reason)
+                self._drain_mix_voices()
+                if not self._mix_voices:
+                    stream = self._stream
+                    if stream is not None and stream.tap is not None:
+                        stream.tap.idle()
+                    self._output(False)
+        finally:
+            self._close_stream()
+            self._output(False)
 
     def _next_request(self) -> SpeechRequest | None:
         """Block until there is something to say, or the player stops.
@@ -486,24 +776,38 @@ class TtsPlayer:
         """Write one phrase to the device.
 
         The iterator is consumed lazily, so a streaming request has its next
-        sentence synthesized while this one sounds. Failure of the *source* -
-        the engine raising on sentence three - ends the phrase as an error, with
-        the sentences already written left audible.
+        sentence synthesized while this one sounds. Failure of the source ends
+        the phrase as an error and discards the device buffer. The audio already
+        submitted remains an unknown tail, not confirmed spoken text.
 
         Returns:
             A :class:`PlaybackReason` value.
         """
         started = False
+        iterator = None
+        if request.trace is not None:
+            request.trace.mark("tts_dequeued", link_id=request.request_id)
         try:
-            for chunk in request.chunks:
+            if self._cancel.is_set() or (
+                request.lifetime is not None and request.lifetime.cancelled
+            ):
+                return PlaybackReason.CANCELLED
+            iterator = _PrefetchedChunks(
+                request.chunks,
+                lambda: self._cancel.is_set()
+                or (request.lifetime is not None and request.lifetime.cancelled),
+            )
+            for chunk in iterator:
                 if self._cancel.is_set():
                     return PlaybackReason.CANCELLED
                 if chunk.empty:
                     continue
                 if not started:
                     started = True
+                    if request.trace is not None:
+                        request.trace.mark("first_pcm", link_id=request.request_id)
                     self._announce(request, chunk)
-                if not self._write_chunk(chunk, request):
+                if not self._write_chunk(chunk, request, prefetch=iterator.prefetch):
                     return PlaybackReason.CANCELLED
         except AudioError as exc:
             _log.warning("tts: воспроизведение прервано: %s", exc)
@@ -511,15 +815,81 @@ class TtsPlayer:
         except Exception:
             _log.exception("tts: источник аудио отказал")
             return PlaybackReason.ERROR
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    _log.exception("tts: не удалось закрыть источник аудио")
         if self._cancel.is_set():
             return PlaybackReason.CANCELLED
         if not started:
             # Nothing speakable: an empty answer or a text of only punctuation.
             self._announce(request, None)
+            request.playback_tail_unknown = request.synthesis_incomplete
+        elif not request.mix:
+            try:
+                reason = self._drain_request(request)
+            except AudioError as exc:
+                _log.warning("tts: не удалось возобновить вывод: %s", exc)
+                return PlaybackReason.ERROR
+            if reason != PlaybackReason.COMPLETED:
+                return reason
+        return PlaybackReason.COMPLETED
+
+    def _drain_request(self, request: SpeechRequest) -> str:
+        """Подтвердить целые фрагменты после drain, без пауз между предложениями.
+
+        RenderTap хранит оценку DAC clock для AEC. Она не доказывает, что
+        буфер действительно доиграл: прерванный хвост остаётся неизвестным.
+        Старый backend без drain сохраняет эту неизвестность и при completed.
+        """
+        stream = self._stream
+        if stream is None:
+            return PlaybackReason.ERROR
+        drain = getattr(stream.stream, "drain", None)
+        if not callable(drain):
+            return PlaybackReason.COMPLETED
+        try:
+            drained = drain() is True
+        except Exception:
+            _log.exception("tts: не удалось подтвердить конец воспроизведения")
+            drained = False
+        if drained and not request.playback_has_signal:
+            request.playback_tail_unknown = request.synthesis_incomplete
+        elif drained and not request.playback_discontinuous:
+            fragments = (
+                tuple(request.synthesized_fragments)
+                if request.fragment_boundaries
+                else (request.text,) if request.text else ()
+            )
+            request.spoken_fragments = fragments
+            request.playback_tail_unknown = request.synthesis_incomplete
+        # Успешный drain подтверждает вывод даже при отмене сразу после него.
+        # Сам backend обязан отличать завершённый drain от прерванного abort.
+        if self._cancel.is_set():
+            return PlaybackReason.CANCELLED
+        if not drained:
+            return PlaybackReason.ERROR
+        if stream.tap is not None:
+            stream.tap.idle()
+        # stop/drain оставляет устройство открытым; начать следующую реплику
+        # можно тем же stream, без повторной инициализации PortAudio.
+        with self._condition:
+            if self._cancel.is_set():
+                return PlaybackReason.CANCELLED
+            stream.stream.start()
         return PlaybackReason.COMPLETED
 
     def _announce(self, request: SpeechRequest, first: AudioChunk | None) -> None:
         """Report that sound is starting, once per phrase."""
+        if first is not None:
+            self._output(True)
+        # Mix requests use their private completion callback; they must not
+        # publish a public TtsStarted with no matching TtsFinished.
+        if request.mix:
+            return
         duration = request.duration_estimate_ms
         if duration <= 0 and first is not None:
             duration = int(first.duration_ms)
@@ -531,6 +901,7 @@ class TtsPlayer:
 
     def _finish(self, request: SpeechRequest, reason: str) -> None:
         """Clear the current phrase and report how it ended."""
+        self._mark_playback_finished(request, reason)
         with self._condition:
             self._current = None
             if request.mix:
@@ -550,7 +921,13 @@ class TtsPlayer:
         except Exception:
             _log.exception("tts: обработчик конца озвучки упал")
 
-    def _write_chunk(self, chunk: AudioChunk, request: SpeechRequest) -> bool:
+    def _write_chunk(
+        self,
+        chunk: AudioChunk,
+        request: SpeechRequest,
+        *,
+        prefetch: Callable[[], None] | None = None,
+    ) -> bool:
         """Write one sentence, in blocks, checking for cancel between them.
 
         Returns:
@@ -562,37 +939,62 @@ class TtsPlayer:
         Raises:
             AudioError: The device could not be opened at all.
         """
+        previous = self._stream
         stream = self._ensure_stream(chunk)
-        converter = stream.converter_for(chunk)
-        pcm = converter.process(chunk.pcm) if converter is not None else chunk.pcm
-        block = _block_bytes(stream.sample_rate, stream.channels)
-        for offset in range(0, len(pcm), block):
+        if request.audio_submitted and stream is not previous:
+            # Drain нового устройства не подтверждает буфер прежнего потока.
+            request.playback_discontinuous = True
+        if prefetch is not None:
+            prefetch()
+        for piece in stream.convert_blocks(chunk):
             if self._cancel.is_set():
                 return False
-            piece = pcm[offset : offset + block]
             gain = self._volume if request.gain is None else _clamp_volume(request.gain)
+            speech_pcm = _with_volume(piece, gain)
+            if any(piece) and not any(speech_pcm):
+                request.playback_discontinuous = True
+            if any(speech_pcm):
+                request.playback_has_signal = True
+                request.playback_tail_unknown = True
+            mixed = self._mix_piece(speech_pcm, stream, speech=not request.mix)
             try:
-                stream.stream.write(
-                    self._mix_piece(_with_volume(piece, gain), stream, speech=not request.mix)
-                )
+                if self._write_output(stream, mixed):
+                    request.playback_discontinuous = True
             except AudioError as exc:
                 if self._cancel.is_set():
                     # Writing into a stream that cancel() just aborted. Expected.
+                    self._fail_mix_write(PlaybackReason.CANCELLED)
                     return False
                 _log.warning("tts: устройство вывода потеряно: %s", exc)
                 self._stats.underruns += 1
+                request.playback_discontinuous = True
+                geometry = (stream.sample_rate, stream.channels)
                 self._close_stream()
                 # One retry: an unplugged headset usually means the audio should
                 # continue on the built-in speakers, and the user would rather
                 # hear the rest of the answer there than lose it.
-                stream = self._ensure_stream(chunk)
-                stream.stream.write(
-                    self._mix_piece(_with_volume(piece, gain), stream, speech=not request.mix)
-                )
+                try:
+                    stream = self._ensure_stream(chunk)
+                    if (stream.sample_rate, stream.channels) != geometry:
+                        raise AudioError(
+                            "output format changed during playback",
+                            user_message="Устройство вывода изменилось. Повторите озвучку.",
+                        )
+                    if self._write_output(stream, mixed):
+                        request.playback_discontinuous = True
+                except AudioError:
+                    self._fail_mix_write(PlaybackReason.ERROR)
+                    raise
+            self._mark_mix_write()
+            if not request.audio_submitted:
+                request.audio_submitted = True
+                if request.trace is not None:
+                    request.trace.mark("first_audio_submitted", link_id=request.request_id)
         return True
 
     def _mix_piece(self, base: bytes, stream: _Stream, *, speech: bool) -> bytes:
         """Add all eligible macro sounds to one device block."""
+        self._mix_write_marks.clear()
         self._activate_mix_voices(stream, allow_deferred=not speech)
         if not self._mix_voices:
             return base
@@ -608,6 +1010,7 @@ class TtsPlayer:
             end = min(len(voice.pcm), voice.offset + len(base))
             part = voice.pcm[voice.offset : end]
             voice.offset = end
+            self._mix_write_marks.append((request, voice.offset >= len(voice.pcm)))
             gain = _clamp_volume(request.gain if request.gain is not None else 1.0)
             if speech:
                 gain *= max(0.0, request.duck_gain)
@@ -617,11 +1020,28 @@ class TtsPlayer:
                 mixed[index] = max(-32768, min(32767, mixed[index] + sample))
             if voice.offset >= len(voice.pcm):
                 finished.append(voice)
-                self._notify_private_finish(request, PlaybackReason.COMPLETED)
+                self._notify_private_finish(request, PlaybackReason.COMPLETED, mark=False)
         for voice in finished:
             self._mix_voices.remove(voice)
             self._cancelled_mix.discard(voice.request.request_id)
         return mixed.tobytes()
+
+    def _mark_mix_write(self) -> None:
+        """Отметки относятся к успешной записи блока, а не к подготовке микса."""
+        for request, finished in self._mix_write_marks:
+            if request.trace is None:
+                continue
+            if not request.audio_submitted:
+                request.audio_submitted = True
+                request.trace.mark("first_audio_submitted", link_id=request.request_id)
+            if finished:
+                self._mark_playback_finished(request, PlaybackReason.COMPLETED)
+        self._mix_write_marks.clear()
+
+    def _fail_mix_write(self, reason: str) -> None:
+        for request, _finished in self._mix_write_marks:
+            self._mark_playback_finished(request, reason)
+        self._mix_write_marks.clear()
 
     def _activate_mix_voices(self, stream: _Stream, *, allow_deferred: bool) -> None:
         """Materialise queued mixable requests that may start in this block."""
@@ -636,19 +1056,48 @@ class TtsPlayer:
                 request for request in self._mixed if id(request) not in selected_ids
             )
         for request in selected:
+            if request.trace is not None:
+                request.trace.mark("tts_dequeued", link_id=request.request_id)
             try:
-                pcm = _materialise_for_stream(request, stream)
+                trace_context = (
+                    request.trace.bound() if request.trace is not None else contextlib.nullcontext()
+                )
+                with trace_context, bind_lifetime(request.lifetime):
+                    if request.lifetime is not None and request.lifetime.cancelled:
+                        self._notify_private_finish(request, PlaybackReason.CANCELLED)
+                        continue
+                    pcm = _materialise_for_stream(request, stream)
             except Exception:
                 _log.exception("tts: не удалось подготовить звук для микширования")
                 self._notify_private_finish(request, PlaybackReason.ERROR)
                 continue
+            if request.lifetime is not None and request.lifetime.cancelled:
+                self._notify_private_finish(request, PlaybackReason.CANCELLED)
+                continue
             if pcm:
+                if request.trace is not None:
+                    request.trace.mark("first_pcm", link_id=request.request_id)
                 self._mix_voices.append(_MixVoice(request, pcm))
             else:
                 self._notify_private_finish(request, PlaybackReason.COMPLETED)
 
     @staticmethod
-    def _notify_private_finish(request: SpeechRequest, reason: str) -> None:
+    def _mark_playback_finished(request: SpeechRequest, reason: str) -> None:
+        if request.trace is not None and not request.playback_marked:
+            request.playback_marked = True
+            request.trace.mark(
+                "playback_finished",
+                link_id=request.request_id,
+                ok=reason == PlaybackReason.COMPLETED,
+            )
+
+    @staticmethod
+    def _notify_private_finish(request: SpeechRequest, reason: str, *, mark: bool = True) -> None:
+        if request.remove_cancel is not None:
+            request.remove_cancel()
+            request.remove_cancel = None
+        if mark:
+            TtsPlayer._mark_playback_finished(request, reason)
         if request.on_finished is None:
             return
         try:
@@ -667,9 +1116,11 @@ class TtsPlayer:
                 return
             silence = bytes(_block_bytes(stream.sample_rate, stream.channels))
             try:
-                stream.stream.write(self._mix_piece(silence, stream, speech=False))
+                self._write_output(stream, self._mix_piece(silence, stream, speech=False))
+                self._mark_mix_write()
             except AudioError:
                 _log.exception("tts: вывод смешанного звука прерван")
+                self._fail_mix_write(PlaybackReason.ERROR)
                 for voice in self._mix_voices:
                     self._notify_private_finish(voice.request, PlaybackReason.ERROR)
                 self._mix_voices.clear()
@@ -685,7 +1136,14 @@ class TtsPlayer:
         """
         with self._condition:
             stream = self._stream
-        if stream is not None and stream.channels == chunk.channels and stream.stream.active:
+        if (
+            stream is not None
+            and (stream.raw or stream.channels == chunk.channels)
+            and stream.device_spec == self._device_spec
+            and stream.raw == self._raw
+            and stream.stream.active
+            and (stream.tap is None or not stream.tap.closed)
+        ):
             return stream
         if stream is not None:
             self._close_stream()
@@ -705,25 +1163,33 @@ class TtsPlayer:
         Raises:
             AudioError: Every rate was refused, or the device is gone.
         """
+        device_spec, raw = self._device_spec, self._raw
         device = resolve_device(
             self._backend,
-            self._device_spec,
+            device_spec,
             direction=DeviceDirection.OUTPUT,
-            fallback=True,
+            fallback=not raw,
         )
         channels = max(1, min(chunk.channels, max(1, device.channels)))
+        if raw:
+            channels = max(1, min(2, device.channels))
         errors: list[str] = []
-        for rate in _rate_candidates(chunk.sample_rate):
+        rates = (int(device.default_sample_rate),) if raw else _rate_candidates(chunk.sample_rate)
+        for rate in rates:
             request = PlaybackRequest(
                 device_index=device.index,
                 sample_rate=rate,
                 channels=channels,
                 block_frames=max(1, rate * BLOCK_MS // 1000),
+                raw=raw,
             )
+            stream = None
             try:
                 stream = self._backend.open_output_stream(request)
                 stream.start()
             except AudioError as exc:
+                if stream is not None:
+                    stream.close()
                 errors.append(f"{rate} Hz: {exc}")
                 continue
             _log.info(
@@ -737,6 +1203,15 @@ class TtsPlayer:
                 device_id=device.id,
                 sample_rate=stream.sample_rate,
                 channels=stream.channels,
+                device_spec=device_spec,
+                raw=raw,
+                tap=RenderTap(
+                    "tts",
+                    stream.sample_rate,
+                    stream.channels,
+                    self._render,
+                    route_snapshot=getattr(stream, "route_snapshot", None),
+                ),
             )
         raise AudioError(
             f"cannot open output device {device.id!r}: {'; '.join(errors)}",
@@ -751,7 +1226,15 @@ class TtsPlayer:
         with self._condition:
             stream = self._stream
         if stream is not None:
-            stream.stream.stop()
+            if stream.tap is not None:
+                stream.tap.begin_stop()
+            try:
+                stopped = stream.stream.stop() is not False
+            except Exception:
+                stopped = False
+                _log.exception("tts: не удалось остановить устройство вывода")
+            if stream.tap is not None:
+                stream.tap.end(reason="output_abort" if stopped else "output_error")
 
     def _close_stream(self) -> None:
         """Release the device if one is open."""
@@ -759,8 +1242,26 @@ class TtsPlayer:
             stream = self._stream
             self._stream = None
         if stream is not None:
-            stream.stream.stop()
-            stream.stream.close()
+            if stream.tap is not None:
+                stream.tap.begin_stop()
+            stopped = closed = False
+            try:
+                stopped = stream.stream.stop() is not False
+            except Exception:
+                _log.exception("tts: не удалось остановить устройство вывода")
+            if stopped and stream.tap is not None:
+                # Observer ещё открыт: terminal marker сохраняет реальный тракт.
+                stream.tap.end(reason="output_abort")
+            try:
+                closed = stream.stream.close() is not False
+            except Exception:
+                _log.exception("tts: не удалось закрыть устройство вывода")
+            if not stopped and not closed:
+                # Старое устройство могло продолжить звучать. Новый stream или
+                # observer не подтверждает тишину старого: bypass до перезапуска.
+                self._reference_failed = True
+            if stream.tap is not None:
+                stream.tap.end(reason="output_abort" if stopped or closed else "output_error")
 
     # ------------------------------------------------------------------ queues
 
@@ -827,19 +1328,13 @@ def chunks_from(audio: AudioChunk) -> Iterator[AudioChunk]:
 def _materialise_for_stream(request: SpeechRequest, stream: _Stream) -> bytes:
     """Convert every chunk of a mixable request to the open stream format."""
     result = bytearray()
-    resamplers: dict[int, Resampler] = {}
+    converter = _Stream(stream.stream, stream.device_id, stream.sample_rate, stream.channels)
     for chunk in request.chunks:
+        if request.lifetime is not None and request.lifetime.cancelled:
+            return b""
         if chunk.empty:
             continue
-        if chunk.channels != stream.channels:
-            raise AudioError("mixed audio channel count differs from output")
-        pcm = chunk.pcm
-        if chunk.sample_rate != stream.sample_rate:
-            converter = resamplers.setdefault(
-                chunk.sample_rate, Resampler(chunk.sample_rate, stream.sample_rate)
-            )
-            pcm = converter.process(pcm)
-        result.extend(pcm)
+        result.extend(converter.convert(chunk))
     return bytes(result)
 
 

@@ -533,6 +533,8 @@ class PendingRequest:
     known: Mapping[str, Any] = field(default_factory=dict)
     attempts: int = 0
     at: datetime = field(default_factory=utc_now)
+    request_id: str = ""
+    owner_request_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -999,20 +1001,36 @@ class DialogContext:
             self._persist()
             return answer
 
-    def set_pending(self, request: PendingRequest) -> PendingRequest:
+    def set_pending(self, request: PendingRequest, *, continuation: bool = False) -> PendingRequest:
         """Record that a question was asked and its answer is due next."""
         with self._lock:
-            stamped = replace(request, at=self._now())
+            # A retry belongs to the original question and keeps its deadline.
+            stamped = (
+                request if request.attempts or continuation else replace(request, at=self._now())
+            )
             self._pending = stamped
             self._touched_at = stamped.at
             return stamped
 
-    def clear_pending(self) -> PendingRequest | None:
-        """Stop waiting for an answer. Returns what was dropped, if anything."""
+    def clear_pending(self, *, request_id: str | None = None) -> PendingRequest | None:
+        """Снять вопрос, при указанном request_id — только с его текущего владельца."""
         with self._lock:
             pending = self._pending
+            if (
+                request_id is not None
+                and pending is not None
+                and (pending.owner_request_id or pending.request_id) != request_id
+            ):
+                return None
             self._pending = None
             return pending
+
+    def claim_pending(self, request_id: str) -> None:
+        """Передать вопрос следующему ходу до захвата речи, не продлевая TTL."""
+        with self._lock:
+            self._prune(self._now())
+            if self._pending is not None:
+                self._pending = replace(self._pending, owner_request_id=request_id)
 
     def set_variable(self, name: str, value: Any) -> None:
         """Publish a variable into the context, for conditions and templates."""
@@ -1127,6 +1145,11 @@ class DialogContext:
             unsubscribe()
 
     def _on_cancel(self, event: CancelRequested) -> None:
+        if event.scope.active:
+            if event.completed_turn:
+                return
+            self.clear_pending(request_id=event.scope.session_id)
+            return
         self.cancel(reason=event.reason)
 
     def _on_tts_started(self, event: TtsStarted) -> None:

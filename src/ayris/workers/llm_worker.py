@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 
 from ayris.core.errors import LlmError
 from ayris.core.models import JsonObject
+from ayris.core.pipeline_trace import current_trace, timing_span
 from ayris.nlu.llm.base import (
     NOT_CONFIGURED_MESSAGE,
     FinishReason,
@@ -220,7 +221,8 @@ class LlmWorker(Worker):
         self._cancelled.clear()
         self._assembler.reset()
         self._calls += 1
-        client = self._ensure_client()
+        with timing_span("model_load"):
+            client = self._ensure_client()
         provider = self._provider()
         model_used = getattr(client, "model", "") or self._model()
 
@@ -233,6 +235,8 @@ class LlmWorker(Worker):
         reported = LlmUsage()
         finish = FinishReason.STOP
         index = 0
+        first_text = True
+        trace = current_trace()
 
         # Held for the length of the stream so the idle watcher never unloads a
         # local model out from under a generation in flight.
@@ -246,6 +250,13 @@ class LlmWorker(Worker):
                 cancel=self._should_cancel,
             ):
                 if isinstance(delta, LlmTextDelta):
+                    if first_text and delta.text:
+                        first_text = False
+                        if trace is not None:
+                            trace.mark(
+                                "first_model_text",
+                                streaming=getattr(client, "streaming_transport", None),
+                            )
                     text_parts.append(delta.text)
                     for sentence in self._assembler.feed(delta.text):
                         self._emit_sentence(sentence, index, provider, request_id, final=False)
@@ -262,6 +273,8 @@ class LlmWorker(Worker):
                 elif isinstance(delta, LlmDoneDelta):
                     finish = delta.finish_reason
 
+            # Клиент может выбрать резервную модель уже во время запроса.
+            model_used = getattr(client, "model", "") or model_used
             return self._finish_chat(
                 provider=provider,
                 model_used=model_used,
@@ -385,12 +398,12 @@ class LlmWorker(Worker):
     @method()
     def status(self, _params: JsonObject) -> JsonObject:
         """Session totals and identity, for the «ИИ» tab and DevTools."""
-        client = self._client
+        client = self._ensure_client()
         snapshot = self._meter.snapshot()
         return {
             "provider": self._provider(),
-            "model": (getattr(client, "model", "") or self._model()) if client else self._model(),
-            "configured": client.configured if client is not None else False,
+            "model": getattr(client, "model", "") or self._model(),
+            "configured": client.configured,
             "calls": self._calls,
             **snapshot,
         }
@@ -623,7 +636,9 @@ class LlmWorker(Worker):
         Handing a branded provider the local-server ``host`` would point its
         traffic at the wrong place, so it gets nothing and keeps its pinned default.
         """
-        if self._provider() in HOST_PROVIDERS:
+        if self._provider() in HOST_PROVIDERS or (
+            self._provider() == "gemini" and self.params.get("host")
+        ):
             return str(self.params.get("host", "")).strip()
         return ""
 

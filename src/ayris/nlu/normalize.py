@@ -55,6 +55,7 @@ __all__ = [
     "DEFAULT_ADDRESS_FORMS",
     "FILLER_WORDS",
     "SCALE_WORDS",
+    "TEXT_ADDRESS_FORMS",
     "NormalizedText",
     "fold_letters",
     "fold_yo",
@@ -68,7 +69,29 @@ __all__ = [
 #: How the assistant is addressed. Mirrors the wake word variants shipped in
 #: :class:`ayris.core.config.WakeConfig`, because the recogniser transcribes
 #: whichever one was said and the phrase behind it is the command either way.
-DEFAULT_ADDRESS_FORMS: Final[tuple[str, ...]] = ("айрис", "аирис", "эйрис", "ирис")
+DEFAULT_ADDRESS_FORMS: Final[tuple[str, ...]] = (
+    "айрис",
+    "аирис",
+    "эйрис",
+    "ирис",
+    "айрит",
+    "айрист",
+    "айрыс",
+    "айрет",
+    "айри",
+    "ayris",
+)
+
+# Ошибки расшифровки уже активированного обращения. Не добавлять их в
+# DEFAULT_ADDRESS_FORMS: тот список также проверяет акустический wake word.
+TEXT_ADDRESS_FORMS: Final[tuple[str, ...]] = (
+    *DEFAULT_ADDRESS_FORMS,
+    "айрид",
+    "айлис",
+    "хайрис",
+    "хайлис",
+    "айлиса",
+)
 
 #: Words that may precede the address and carry no meaning of their own. Only
 #: removed together with an address form: «слушай» on its own is a command.

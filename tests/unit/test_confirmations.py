@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,10 +19,12 @@ from ayris.actions.registry import ActionRegistry, ConfirmationRequest
 from ayris.actions.result import ActionResult
 from ayris.core.config import PrivacyConfig
 from ayris.core.database import Database, reset_database
-from ayris.core.errors import ActionNotConfirmed
+from ayris.core.errors import ActionError, ActionNotConfirmed
 from ayris.core.migrations import apply_migrations
 from ayris.core.models import ExecutionResult
 from ayris.core.repositories import Repositories
+from ayris.core.request_scope import RequestLifetime, RequestScope, bind_lifetime
+from ayris.security import confirmation
 from ayris.security.confirmation import ConfirmationManager
 from ayris.security.hello import WindowsHello
 from ayris.security.pin import PinManager
@@ -217,3 +223,117 @@ def test_registry_end_to_end_yes_executes_and_no_is_audited(tmp_path: Any) -> No
         registry.shutdown()
         db.close()
         reset_database()
+
+
+def test_cancel_while_confirming_ignores_late_yes_and_audits_once(tmp_path: Any) -> None:
+    entered, release, answered = (threading.Event() for _ in range(3))
+    lifetime = RequestLifetime(RequestScope("confirmation-A", 4))
+    errors: list[ActionError] = []
+
+    def voice(_question: str, _timeout: float) -> str:
+        entered.set()
+        assert release.wait(5)
+        answered.set()
+        return "да"
+
+    with Database.open(tmp_path / "cancel-confirm.db") as db:
+        audit = Repositories(db).audit
+        registry = ActionRegistry(audit=audit, audit_enabled=lambda: True)
+        registry.add(Dangerous)
+        registry.set_confirmation(
+            ConfirmationManager(privacy(confirmation_method="voice"), voice=voice)
+        )
+
+        def execute() -> None:
+            with bind_lifetime(lifetime):
+                try:
+                    registry.execute("Dangerous", request_id=lifetime.scope.session_id)
+                except ActionError as exc:
+                    errors.append(exc)
+
+        worker = threading.Thread(target=execute)
+        worker.start()
+        try:
+            assert entered.wait(3)
+            assert lifetime.cancel()
+            worker.join(3)
+            assert not worker.is_alive()
+            assert len(errors) == 1
+            action = registry.get("Dangerous")
+            assert isinstance(action, Dangerous)
+            assert action.calls == 0
+            release.set()
+            assert answered.wait(3)
+            assert action.calls == 0
+            entries = audit.recent(10)
+            assert len(entries) == 1
+            assert entries[0].result is ExecutionResult.CANCELLED
+            assert entries[0].session_id == lifetime.scope.session_id
+            assert entries[0].request_generation == lifetime.scope.generation
+        finally:
+            release.set()
+            worker.join(3)
+            registry.shutdown()
+
+
+def test_native_confirmation_dismisses_only_owned_dialog(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_threads: list[int] = []
+    titles = {
+        1: "Чужое окно",
+        2: "Другой диалог",
+        3: "Подтверждение Ayris",
+        4: "Подтверждение Ayris",
+    }
+    labels = {103: "Другая операция?", 104: "Закрыть приложение?"}
+
+    def enum_windows(owner: int, callback: Any, param: int) -> bool:
+        seen_threads.append(owner)
+        for hwnd in titles:
+            callback(hwnd, param)
+        return True
+
+    def get_class(hwnd: int, buffer: Any, _size: int) -> int:
+        buffer.value = "Application" if hwnd == 1 else "#32770"
+        return len(buffer.value)
+
+    def get_text(hwnd: int, buffer: Any, _size: int) -> int:
+        buffer.value = titles.get(hwnd, labels.get(hwnd, ""))
+        return len(buffer.value)
+
+    api = SimpleNamespace(
+        EnumThreadWindows=Mock(side_effect=enum_windows),
+        GetWindowTextW=Mock(side_effect=get_text),
+        GetClassNameW=Mock(side_effect=get_class),
+        GetDlgItem=Mock(side_effect=lambda hwnd, _item: hwnd + 100),
+        PostMessageW=Mock(),
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: api, raising=False)
+    monkeypatch.setattr(
+        ctypes, "WINFUNCTYPE", lambda *_args: lambda callback: callback, raising=False
+    )
+    confirmation._dismiss_confirmation_dialog(37, "Закрыть приложение?")
+    assert seen_threads == [37]
+    api.PostMessageW.assert_called_once_with(4, 0x0111, 7, 0)
+
+
+def test_native_confirmation_cancel_rejects_late_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    cancelled, dismissed = threading.Event(), threading.Event()
+    owner = threading.get_native_id()
+    calls: list[tuple[int, str]] = []
+
+    def native(*args: object) -> int:
+        cancelled.set()
+        assert dismissed.wait(3)
+        return 6
+
+    def dismiss(thread_id: int, question: str) -> None:
+        calls.append((thread_id, question))
+        dismissed.set()
+
+    monkeypatch.setattr(confirmation.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: object(), raising=False)
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *_args: lambda _export: native, raising=False)
+    monkeypatch.setattr(confirmation, "_dismiss_confirmation_dialog", dismiss)
+    request = ConfirmationRequest(action="Dangerous", title_ru="Выполнить", cancel=cancelled.is_set)
+    assert confirmation.windows_dialog_prompt(request, 5) is None
+    assert calls and all(call == (owner, request.question_ru) for call in calls)

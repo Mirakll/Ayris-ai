@@ -341,5 +341,13 @@ def install_watchdog(
                 timer.stop()
         timers.clear()
 
-    app.add_component(Component(name="watchdog", stage=LifecycleStage.GUI, start=start, stop=stop))
+    app.add_component(
+        Component(
+            name="watchdog",
+            stage=LifecycleStage.GUI,
+            start=start,
+            stop=stop,
+            stop_timeout=0.0,
+        )
+    )
     return dog

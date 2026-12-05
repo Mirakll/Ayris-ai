@@ -23,6 +23,7 @@ JSON, где каждый чанк несёт ответ целиком, а не
 
 from __future__ import annotations
 
+import gzip
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +48,7 @@ from ayris.nlu.llm.base import (
 )
 from ayris.nlu.llm.cloud import CloudOptions
 from ayris.nlu.llm.factory import create_llm_client
+from ayris.nlu.llm.gemini_client import GeminiLlmClient
 from ayris.nlu.llm.openai_client import OpenAiLlmClient
 
 if TYPE_CHECKING:
@@ -85,6 +87,22 @@ def _isolate_secrets() -> Iterator[None]:
     reset_secrets(SecretsStore("Ayris-test-empty", backend=FakeKeyring()))
     yield
     reset_secrets()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gemini_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(GeminiLlmClient, "_active_gateway", None)
+
+
+def gemini_json(text: str = "ok", *, finish: str = "stop") -> bytes:
+    """Пул Gemini отвечает цельным JSON; произвольный endpoint сохраняет SSE."""
+    return json.dumps(
+        {
+            "model": "gemini-3.1-flash-lite",
+            "choices": [{"message": {"content": text}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 2},
+        }
+    ).encode("utf-8")
 
 
 # ----------------------------------------------------------------------------
@@ -327,11 +345,15 @@ def make_client() -> Iterator[Callable[..., LlmClient]]:
         api_key: str = KEY,
         max_retries: int = 0,
         extra: Mapping[str, Any] | None = None,
+        base_url: str | None = None,
     ) -> LlmClient:
+        if base_url is None:
+            base_url = GeminiLlmClient.DEFAULT_GATEWAYS[0] if provider == "gemini" else ""
         client = create_llm_client(
             provider,
             model=model,
             api_key=api_key,
+            base_url=base_url,
             transport=httpx.MockTransport(handler),
             max_retries=max_retries,
             extra=dict(extra or {}),
@@ -396,26 +418,35 @@ class TestOpenAiCompatible:
         assert request.url.host == "api.deepseek.com"
         assert recorder.body_of(request)["model"] == "deepseek-chat"
 
-    def test_gemini_pins_googles_openai_endpoint_and_default_model(
+    @pytest.mark.parametrize("base_url", ["", "https://other-server.example/v1"])
+    def test_gemini_uses_google_without_an_explicit_ayris_gateway(
+        self, make_client: Callable[..., LlmClient], base_url: str
+    ) -> None:
+        recorder = Recorder(stream=openai_sse(("ok",)))
+        client = make_client(recorder, provider="gemini", base_url=base_url)
+        assert client.complete([LlmMessage.user("hi")]).text == "ok"
+        assert recorder.last.url.host == "generativelanguage.googleapis.com"
+        assert recorder.body_of(recorder.last)["model"] == "gemini-flash-latest"
+
+    def test_gemini_uses_the_configured_gateway_pool_and_default_model(
         self, make_client: Callable[..., LlmClient]
     ) -> None:
-        # Gemini is just another OpenAI-compatible host: Google's /v1beta/openai
-        # endpoint, a bearer key and a Gemini default model.
-        recorder = Recorder(stream=openai_sse(("ok",)))
+        recorder = Recorder(stream=gemini_json())
         client = make_client(recorder, provider="gemini", model="")
         list(client.stream([LlmMessage.user("hi")]))
         request = recorder.last
-        assert request.url.host == "generativelanguage.googleapis.com"
+        assert request.url.host == httpx.URL(GeminiLlmClient.DEFAULT_GATEWAYS[0]).host
         assert request.url.path == "/v1beta/openai/chat/completions"
         assert request.headers["authorization"] == f"Bearer {KEY}"
-        assert recorder.body_of(request)["model"] == "gemini-flash-latest"
+        assert recorder.body_of(request)["model"] == "gemini-3.1-flash-lite"
+        assert recorder.body_of(request)["stream"] is False
 
     def test_gemini_strips_the_models_prefix_from_the_picked_name(
         self, make_client: Callable[..., LlmClient]
     ) -> None:
         # Google's /models list names them "models/gemini-flash-latest"; the OpenAI
         # endpoint 404s on the prefixed form, so the client sends the bare id.
-        recorder = Recorder(stream=openai_sse(("ok",)))
+        recorder = Recorder(stream=gemini_json())
         client = make_client(recorder, provider="gemini", model="models/gemini-3.8-flash")
         list(client.stream([LlmMessage.user("hi")]))
         assert recorder.body_of(recorder.last)["model"] == "gemini-3.8-flash"
@@ -426,12 +457,12 @@ class TestOpenAiCompatible:
         # Switching provider keeps the single ai.model field, so Gemini can inherit
         # a local model name (Vikhr-…). Google 404s on it; the client answers with
         # its default instead of carrying the stale id over.
-        recorder = Recorder(stream=openai_sse(("ok",)))
+        recorder = Recorder(stream=gemini_json())
         client = make_client(
             recorder, provider="gemini", model="Vikhr-Qwen-2.5-1.5b-Instruct-Q4_K_M"
         )
         list(client.stream([LlmMessage.user("hi")]))
-        assert recorder.body_of(recorder.last)["model"] == "gemini-flash-latest"
+        assert recorder.body_of(recorder.last)["model"] == "gemini-3.1-flash-lite"
 
     def test_openrouter_sends_attribution_headers(
         self, make_client: Callable[..., LlmClient]
@@ -701,6 +732,461 @@ class TestErrorMapping:
         client.complete([LlmMessage.user("hi")])
         assert delays == [1.0]
         client.close()
+
+
+class TestGeminiGateways:
+    """Обрывы, отмена и ошибки JSON-пути, который использует профиль Ayris."""
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_large_context_and_all_tool_schemas_survive_compression(
+        self, make_client: Callable[..., LlmClient], stream: bool
+    ) -> None:
+        messages = [
+            LlmMessage.system("Контекст диалога с кириллицей и символом 🎵. " * 600),
+            LlmMessage.user("Открой Блокнот"),
+        ]
+        tools = [
+            LlmTool(
+                name=f"action_{index}",
+                description=f"Действие {index}",
+                parameters={"type": "object", "properties": {"name": {"type": "string"}}},
+            )
+            for index in range(35)
+        ]
+        recorder = Recorder(stream=gemini_json("готово"))
+        client = make_client(recorder, provider="gemini")
+        if stream:
+            deltas = list(client.stream(messages, tools, temperature=0.3, max_tokens=42))
+            assert LlmTextDelta(text="готово") in deltas
+            assert deltas[-1] == LlmDoneDelta(finish_reason=FinishReason.STOP)
+        else:
+            assert client.complete(messages, tools, temperature=0.3, max_tokens=42).text == "готово"
+        request = recorder.last
+        assert request.headers["Connection"] == "close"
+        assert request.headers["Content-Encoding"] == "gzip"
+        assert request.headers["Content-Type"] == "application/json"
+        assert int(request.headers["Content-Length"]) == len(request.content)
+        decoded = gzip.decompress(request.content)
+        assert len(request.content) < len(decoded)
+        assert json.loads(decoded) == {
+            "model": "gemini-3.1-flash-lite",
+            "messages": [message.as_payload() for message in messages],
+            "tools": [tool.as_payload() for tool in tools],
+            "stream": False,
+            "temperature": 0.3,
+            "max_tokens": 42,
+        }
+
+    @pytest.mark.parametrize("large", [False, True])
+    def test_broken_connection_moves_to_backup_once_and_keeps_the_model(
+        self, make_client: Callable[..., LlmClient], large: bool
+    ) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if len(requests) == 1:
+                raise httpx.RemoteProtocolError("connection dropped")
+            return httpx.Response(200, content=gemini_json("готово"))
+
+        client = make_client(handler, provider="gemini", model="gemini-3.8-flash", max_retries=2)
+        response = client.complete([LlmMessage.user("hi" * (10000 if large else 1))])
+        assert response.text == "готово"
+        assert response.engine == "gemini"
+        assert response.usage.total_tokens == 9
+        assert [request.url.host for request in requests] == [
+            httpx.URL(gateway).host for gateway in GeminiLlmClient.DEFAULT_GATEWAYS
+        ]
+        assert {
+            json.loads(gzip.decompress(request.content) if large else request.content)["model"]
+            for request in requests
+        } == {"gemini-3.8-flash"}
+        assert {request.headers.get("Content-Encoding") for request in requests} == {
+            "gzip" if large else None
+        }
+        assert requests[0].content == requests[1].content
+        assert GeminiLlmClient._active_gateway == GeminiLlmClient.DEFAULT_GATEWAYS[1]
+
+    def test_all_connections_broken_do_not_restart_the_gateway_cycle(
+        self, make_client: Callable[..., LlmClient]
+    ) -> None:
+        recorder = RaisingRecorder(httpx.RemoteProtocolError("Authorization: private-value"))
+        client = make_client(recorder, provider="gemini", max_retries=5)
+        with pytest.raises(LlmError) as error:
+            client.complete([LlmMessage.user("hi")])
+        assert len(recorder.requests) == 2
+        assert "Соединение с Gemini прервалось" in error.value.user_message
+        assert "private-value" not in error.value.technical
+        assert GeminiLlmClient._active_gateway is None
+        timeout = recorder.requests[-1].extensions["timeout"]
+        assert timeout["connect"] == 5.0
+        assert timeout["read"] == 25.0
+
+    def test_disabled_retries_do_not_contact_a_backup(
+        self, make_client: Callable[..., LlmClient]
+    ) -> None:
+        recorder = RaisingRecorder(httpx.ReadTimeout("stalled"))
+        client = make_client(recorder, provider="gemini", max_retries=0)
+        with pytest.raises(LlmError) as error:
+            client.complete([LlmMessage.user("hi")])
+        assert len(recorder.requests) == 1
+        assert "не ответил вовремя" in error.value.user_message
+
+    @pytest.mark.parametrize("status", [429, 503])
+    @pytest.mark.parametrize("large", [False, True])
+    def test_model_fallback_can_answer_after_a_quota_or_capacity_error(
+        self, make_client: Callable[..., LlmClient], status: int, large: bool
+    ) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if len(requests) == 1:
+                return httpx.Response(status, content=b'{"error":"unavailable"}')
+            return httpx.Response(200, content=gemini_json("готово"))
+
+        client = make_client(handler, provider="gemini", model="gemini-3.8-flash", max_retries=2)
+        assert client.complete([LlmMessage.user("hi" * (10000 if large else 1))]).text == "готово"
+        assert [
+            json.loads(gzip.decompress(request.content) if large else request.content)["model"]
+            for request in requests
+        ] == ["gemini-3.8-flash", "gemini-3.1-flash-lite"]
+        assert {request.headers.get("Content-Encoding") for request in requests} == {
+            "gzip" if large else None
+        }
+
+    @pytest.mark.parametrize("large", [False, True])
+    @pytest.mark.parametrize("failure", ["overload", "read_timeout"])
+    def test_unavailable_default_uses_reserve_with_full_agent_context(
+        self, make_client: Callable[..., LlmClient], large: bool, failure: str
+    ) -> None:
+        bodies: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers["Connection"] == "close"
+            raw = (
+                gzip.decompress(request.content)
+                if request.headers.get("Content-Encoding") == "gzip"
+                else request.content
+            )
+            body = json.loads(raw)
+            bodies.append(body)
+            if len(bodies) == 1:
+                if failure == "read_timeout":
+                    raise httpx.ReadTimeout("stalled")
+                return httpx.Response(503, json={"error": {"message": "high demand"}})
+            reply = json.loads(gemini_json(finish="tool_calls"))
+            reply["model"] = body["model"]
+            reply["choices"][0]["message"] = {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "create-1",
+                        "type": "function",
+                        "function": {
+                            "name": "CreateFolder",
+                            "arguments": json.dumps({"path": "Desktop/моя папка"}),
+                        },
+                    }
+                ],
+            }
+            return httpx.Response(200, json=reply)
+
+        client = make_client(handler, provider="gemini", max_retries=1)
+        messages = [
+            LlmMessage.system("Синтетический контекст. " * (600 if large else 1)),
+            LlmMessage.user("Создай папку на рабочем столе с именем моя папка"),
+        ]
+        tools = [LlmTool(name="CreateFolder", description="Создать папку")]
+        reply = client.complete(messages, tools, temperature=0.1, max_tokens=150)
+        assert [body["model"] for body in bodies] == [
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+        ]
+        assert bodies[1] == {**bodies[0], "model": "gemini-3.5-flash-lite"}
+        assert bodies[1]["messages"] == [message.as_payload() for message in messages]
+        assert bodies[1]["tools"] == [tool.as_payload() for tool in tools]
+        assert bodies[1]["temperature"] == 0.1
+        assert bodies[1]["max_tokens"] == 150
+        assert reply.model == "gemini-3.5-flash-lite"
+        assert reply.finish_reason is FinishReason.TOOL_CALLS
+        assert reply.tool_calls[0].name == "CreateFolder"
+        assert reply.tool_calls[0].arguments == {"path": "Desktop/моя папка"}
+
+    def test_successful_reserve_is_temporary_and_not_extended_by_each_turn(
+        self, make_client: Callable[..., LlmClient], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        now = 1000.0
+        monkeypatch.setattr(
+            "ayris.nlu.llm.gemini_client.time", SimpleNamespace(monotonic=lambda: now)
+        )
+        models: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            models.append(json.loads(request.content)["model"])
+            if len(models) == 1:
+                return httpx.Response(503, json={"error": {"message": "high demand"}})
+            reply = json.loads(gemini_json())
+            reply["model"] = models[-1]
+            return httpx.Response(200, json=reply)
+
+        client = make_client(handler, provider="gemini", max_retries=1)
+        messages = [LlmMessage.user("привет")]
+        assert client.complete(messages).model == "gemini-3.5-flash-lite"
+        now += 240
+        assert client.complete(messages).model == "gemini-3.5-flash-lite"
+        now += 61
+        assert client.complete(messages).model == "gemini-3.1-flash-lite"
+        assert models == [
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+        ]
+
+    @pytest.mark.parametrize("retries", [0, 5])
+    @pytest.mark.parametrize("failure", ["overload", "read_timeout"])
+    def test_failed_reserve_does_not_change_selected_model_or_extend_attempt_budget(
+        self, make_client: Callable[..., LlmClient], retries: int, failure: str
+    ) -> None:
+        recorder = (
+            RaisingRecorder(httpx.ReadTimeout("stalled"))
+            if failure == "read_timeout"
+            else Recorder(
+                stream=b'{"error":{"message":"This model is experiencing high demand"}}',
+                chat_status=503,
+            )
+        )
+        client = make_client(recorder, provider="gemini", max_retries=retries)
+        with pytest.raises(LlmError) as error:
+            client.complete([LlmMessage.user("привет")])
+        assert len(recorder.requests) == (1 if retries == 0 else 2)
+        assert client.model == "gemini-3.1-flash-lite"
+        expected = "не ответил вовремя" if failure == "read_timeout" else "перегружен"
+        assert expected in error.value.user_message
+        assert "интернет" not in error.value.user_message
+
+        from ayris.workers.protocol import ErrorInfo
+
+        restored = ErrorInfo.from_exception(error.value).to_exception()
+        assert isinstance(restored, LlmError)
+        assert restored.user_message == error.value.user_message
+
+    @pytest.mark.parametrize(
+        "error_type", [httpx.ConnectTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError]
+    )
+    def test_other_transport_errors_keep_default_model(
+        self, make_client: Callable[..., LlmClient], error_type: type[httpx.TransportError]
+    ) -> None:
+        recorder = RaisingRecorder(error_type("unavailable"))
+        client = make_client(recorder, provider="gemini", max_retries=1)
+        with pytest.raises(LlmError):
+            client.complete([LlmMessage.user("привет")])
+        assert [json.loads(request.content)["model"] for request in recorder.requests] == [
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite",
+        ]
+
+    @pytest.mark.parametrize("status", [429, 500, 502, 504])
+    def test_other_default_model_errors_do_not_trigger_capacity_reserve(
+        self, make_client: Callable[..., LlmClient], status: int
+    ) -> None:
+        recorder = Recorder(stream=b'{"error":"unavailable"}', chat_status=status)
+        client = make_client(recorder, provider="gemini", max_retries=1)
+        with pytest.raises(LlmError) as error:
+            client.complete([LlmMessage.user("привет")])
+        assert [recorder.body_of(r)["model"] for r in recorder.requests] == [
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite",
+        ]
+        if status == 429:
+            assert isinstance(error.value, LlmQuotaError)
+        else:
+            assert "на стороне сервиса" in error.value.user_message
+            assert "интернет" not in error.value.user_message
+
+    @pytest.mark.parametrize("status", [200, 503])
+    def test_cancelled_capacity_fallback_is_not_remembered(
+        self, make_client: Callable[..., LlmClient], status: int
+    ) -> None:
+        cancelled = False
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled
+            requests.append(request)
+            if len(requests) == 1:
+                return httpx.Response(503, json={"error": {"message": "high demand"}})
+            cancelled = True
+            return httpx.Response(status, content=gemini_json("устаревший ответ"))
+
+        client = make_client(handler, provider="gemini", max_retries=5)
+        reply = client.complete([LlmMessage.user("привет")], cancel=lambda: cancelled)
+        assert reply.cancelled
+        assert len(requests) == 2
+        assert client.model == "gemini-3.1-flash-lite"
+
+    @pytest.mark.parametrize("failure", ["overload", "read_timeout"])
+    def test_cancel_after_failure_does_not_send_reserve(
+        self, make_client: Callable[..., LlmClient], failure: str
+    ) -> None:
+        cancelled = False
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled
+            requests.append(request)
+            cancelled = True
+            if failure == "read_timeout":
+                raise httpx.ReadTimeout("stalled")
+            return httpx.Response(503, json={"error": {"message": "high demand"}})
+
+        client = make_client(handler, provider="gemini", max_retries=5)
+        reply = client.complete([LlmMessage.user("привет")], cancel=lambda: cancelled)
+        assert reply.cancelled
+        assert len(requests) == 1
+        assert client.model == "gemini-3.1-flash-lite"
+
+    @pytest.mark.parametrize(
+        ("status", "error_type", "attempts"),
+        [
+            (401, LlmAuthError, 1),
+            (403, LlmAuthError, 1),
+            (400, LlmError, 1),
+            (429, LlmQuotaError, 2),
+            (503, LlmError, 2),
+        ],
+    )
+    def test_http_errors_are_typed_and_never_become_an_empty_success(
+        self,
+        make_client: Callable[..., LlmClient],
+        status: int,
+        error_type: type[LlmError],
+        attempts: int,
+    ) -> None:
+        recorder = Recorder(stream=b'{"error":"unavailable"}', chat_status=status)
+        client = make_client(recorder, provider="gemini", max_retries=2)
+        with pytest.raises(error_type):
+            client.complete([LlmMessage.user("hi")])
+        assert len(recorder.requests) == attempts
+
+    def test_cancel_before_send_never_opens_a_connection(
+        self, make_client: Callable[..., LlmClient]
+    ) -> None:
+        recorder = Recorder(stream=gemini_json())
+        client = make_client(recorder, provider="gemini", max_retries=2)
+        deltas = list(client.stream([LlmMessage.user("hi")], cancel=lambda: True))
+        assert deltas == [LlmDoneDelta(finish_reason=FinishReason.CANCELLED)]
+        assert recorder.requests == []
+
+    @pytest.mark.parametrize("broken", [False, True])
+    def test_cancel_during_request_discards_reply_and_does_not_retry(
+        self, make_client: Callable[..., LlmClient], broken: bool
+    ) -> None:
+        cancelled = False
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled
+            requests.append(request)
+            cancelled = True
+            if broken:
+                raise httpx.RemoteProtocolError("closed")
+            return httpx.Response(200, content=gemini_json("устаревший ответ"))
+
+        client = make_client(handler, provider="gemini", max_retries=2)
+        deltas = list(client.stream([LlmMessage.user("hi")], cancel=lambda: cancelled))
+        assert deltas == [LlmDoneDelta(finish_reason=FinishReason.CANCELLED)]
+        assert len(requests) == 1
+
+    def test_default_options_and_completion_metadata_survive_json_path(self) -> None:
+        recorder = Recorder(stream=gemini_json("длинный ответ", finish="length"))
+        client = GeminiLlmClient(
+            CloudOptions(
+                api_key=KEY,
+                base_url=GeminiLlmClient.DEFAULT_GATEWAYS[0],
+                temperature=0.3,
+                max_tokens=42,
+                read_timeout_sec=3,
+                transport=httpx.MockTransport(recorder),
+            )
+        )
+        try:
+            response = client.complete([LlmMessage.user("hi")])
+            assert response.finish_reason is FinishReason.LENGTH
+            assert response.model == "gemini-3.1-flash-lite"
+            assert response.usage.total_tokens == 9
+            assert recorder.body_of(recorder.last)["temperature"] == 0.3
+            assert recorder.body_of(recorder.last)["max_tokens"] == 42
+            assert "Content-Encoding" not in recorder.last.headers
+            assert recorder.last.headers["Connection"] == "close"
+            assert recorder.last.extensions["timeout"]["read"] == 3
+        finally:
+            client.close()
+
+    def test_json_tool_calls_survive_complete_and_stream(
+        self, make_client: Callable[..., LlmClient]
+    ) -> None:
+        from ayris.nlu.llm.base import LlmToolCallDelta
+
+        data = json.loads(gemini_json(finish="tool_calls"))
+        data["choices"][0]["message"] = {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "open_app",
+                        "arguments": json.dumps({"name": "Блокнот"}),
+                    },
+                }
+            ],
+        }
+        recorder = Recorder(stream=json.dumps(data).encode("utf-8"))
+        client = make_client(recorder, provider="gemini")
+        tool = LlmTool(name="open_app", description="Открыть")
+        response = client.complete([LlmMessage.user("открой блокнот")], tools=[tool])
+        assert response.finish_reason is FinishReason.TOOL_CALLS
+        assert response.tool_calls[0].arguments == {"name": "Блокнот"}
+        assert response.tool_calls[0].call_id == "c1"
+        assert recorder.body_of(recorder.last)["tools"][0]["function"]["name"] == "open_app"
+        deltas = list(client.stream([LlmMessage.user("открой блокнот")], tools=[tool]))
+        call = next(delta for delta in deltas if isinstance(delta, LlmToolCallDelta))
+        assert call.name == "open_app"
+        assert json.loads(call.arguments) == {"name": "Блокнот"}
+        assert deltas[-1] == LlmDoneDelta(finish_reason=FinishReason.TOOL_CALLS)
+
+    @pytest.mark.parametrize("body", [b"not json", b"[]", b"{}", b'{"choices":[7]}'])
+    def test_invalid_response_is_reported_without_repeating_the_prompt(
+        self, make_client: Callable[..., LlmClient], body: bytes
+    ) -> None:
+        recorder = Recorder(stream=body)
+        client = make_client(recorder, provider="gemini", max_retries=2)
+        with pytest.raises(LlmError, match="invalid JSON response"):
+            client.complete([LlmMessage.user("hi")])
+        assert len(recorder.requests) == 1
+
+    def test_explicit_endpoint_keeps_streaming_and_never_uses_the_pool(self) -> None:
+        recorder = Recorder(stream=openai_sse(("ok",)))
+        client = GeminiLlmClient(
+            CloudOptions(
+                api_key=KEY,
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                transport=httpx.MockTransport(recorder),
+            )
+        )
+        try:
+            assert client.complete([LlmMessage.user("hi" * 10000)]).text == "ok"
+            assert recorder.last.url.host == "generativelanguage.googleapis.com"
+            assert recorder.body_of(recorder.last)["stream"] is True
+            assert "Content-Encoding" not in recorder.last.headers
+            assert recorder.last.headers.get("Connection") != "close"
+            assert len(recorder.requests) == 1
+        finally:
+            client.close()
 
 
 class TestCatalogueErrors:

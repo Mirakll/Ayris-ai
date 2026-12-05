@@ -296,6 +296,12 @@ def install_power_events(
         filters.clear()
 
     app.add_component(
-        Component(name="события питания", stage=LifecycleStage.GUI, start=start, stop=stop)
+        Component(
+            name="события питания",
+            stage=LifecycleStage.GUI,
+            start=start,
+            stop=stop,
+            stop_timeout=0.0,
+        )
     )
     return coordinator
