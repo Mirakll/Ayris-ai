@@ -1090,6 +1090,70 @@ def test_webrtc_barge_in_accepts_live_route_without_a_receipt(webrtc_barge_harne
     assert h.aec_status["physical_acceptance"] is False
 
 
+def test_voice_stop_is_independent_of_the_name_and_music_shortcuts(webrtc_barge_harness):
+    h = webrtc_barge_harness
+    worker = h.worker
+    worker._wake_verifier = None
+    worker._music_enabled = False
+    h.aec_status["sources"]["ym"]["ended"] = False
+    pcm = bytes(3200)
+    fed = []
+    worker._music.push = fed.append
+    h.feed(pcm)
+    assert fed == [pcm]
+
+    generation = worker._music.generation
+    worker._on_music(WakeDetection("стоп", 0.95, generation=generation))
+    worker._on_music(WakeDetection("стоп", 0.95, generation=generation))
+    events = [(kind, scope) for kind, _, scope in h.scoped_events]
+    assert events == [("voice_stop", RequestScope("old", 1))]
+    assert worker._listen_until == 0
+    assert worker._barge_in_pending is None
+
+
+@pytest.mark.parametrize(
+    "failure", ["untrusted", "discontinuity", "route", "mute", "epoch", "drops"]
+)
+def test_voice_stop_drops_a_candidate_if_the_input_changes(webrtc_barge_harness, failure):
+    h = webrtc_barge_harness
+    worker = h.worker
+    h.feed(bytes(3200))
+    detection = WakeDetection("стоп", 0.95, generation=worker._music.generation)
+    if failure == "untrusted":
+        h.feed(bytes(3200), trusted=False)
+    elif failure == "discontinuity":
+        h.feed(bytes(3200), discontinuity=True)
+    elif failure == "route":
+        h.aec_status["route_revision"] += 1
+    elif failure == "mute":
+        worker._microphone_muted = True
+    elif failure == "epoch":
+        worker.voice_context({"tts": True, "render_epoch": 2})
+    else:
+        worker._music.stats = replace(worker._music.stats, dropped=1)
+    worker._on_music(detection)
+    assert not any(kind == "voice_stop" for kind, _ in h.events)
+
+
+@pytest.mark.parametrize("mode,armed", [("hybrid", True), ("ptt", False)])
+def test_voice_stop_respects_ptt_while_waiting_for_activation(harness, mode, armed):
+    worker = harness.worker
+    worker.params["mic_mode"] = mode
+    worker.voice_context({"generation": 2, "music": False})
+    harness.feed(bytes(3200))
+    worker._on_music(WakeDetection("стоп", 0.95, generation=worker._music.generation))
+    assert any(kind == "voice_stop" for kind, _ in harness.events) is armed
+
+
+def test_ptt_music_shortcut_still_pauses_music_outside_a_turn(harness):
+    worker = harness.worker
+    worker.params["mic_mode"] = "ptt"
+    worker.voice_context({"generation": 2, "music": True})
+    harness.feed(bytes(3200))
+    worker._on_music(WakeDetection("стоп", 0.95, generation=worker._music.generation))
+    assert [kind for kind, _ in harness.events if kind != "input_ready"] == ["music_command"]
+
+
 @pytest.mark.parametrize("change", ["endpoint", "reference", "music", "probe_expired"])
 def test_webrtc_barge_in_blocks_unverified_input(webrtc_barge_harness, change):
     h = webrtc_barge_harness
@@ -1866,16 +1930,27 @@ def test_ready_verifier_and_ptt_status(harness):
     assert not status["error"]
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_verifier_load_retries_without_music_only_when_wake_is_enabled(
-    harness, monkeypatch, enabled
+@pytest.mark.parametrize(
+    "mode, wake_enabled, active, expected",
+    [
+        ("hybrid", True, False, True),
+        ("hybrid", False, False, True),
+        ("ptt", False, False, False),
+        ("ptt", False, True, True),
+    ],
+)
+def test_shortcut_detector_retries_without_music(
+    harness, monkeypatch, mode, wake_enabled, active, expected
 ):
     from ayris.workers import audio_worker
 
     attempts = []
     monkeypatch.setattr(audio_worker, "monotonic", lambda: 100.0)
     worker = harness.worker
-    worker._wake.settings = WakeWordSettings(enabled=enabled)
+    worker.params["mic_mode"] = mode
+    worker._wake.settings = WakeWordSettings(enabled=wake_enabled)
+    if active:
+        worker._input_scope = RequestScope("command", 1)
     worker._music_enabled = False
     worker._music = None
     worker._wake_verifier = None
@@ -1885,7 +1960,7 @@ def test_verifier_load_retries_without_music_only_when_wake_is_enabled(
     assert attempts == []
     worker._music_retry_at = 100.0
     harness.feed(bytes(640))
-    assert attempts == ([True] if enabled else [])
+    assert attempts == ([True] if expected else [])
 
 
 @pytest.mark.parametrize("incomplete", ["missing", "empty", "gap", "changed"])

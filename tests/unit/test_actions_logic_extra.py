@@ -553,10 +553,12 @@ def test_wasapi_supported_without_pycaw(monkeypatch: pytest.MonkeyPatch) -> None
     assert audio.WasapiAudio().supported() is False
 
 
-def test_read_state_falls_back_when_readback_fails() -> None:
-    fallback = VolumeState(level=42, muted=True, kind=DeviceKind.OUTPUT)
+def test_read_state_rejects_when_readback_fails() -> None:
+    expected = VolumeState(level=42, muted=True, kind=DeviceKind.OUTPUT)
     backend = _FakeAudio(VolumeState(), read_error=ActionError("readback boom"))
-    assert audio._read_state(backend, DeviceKind.OUTPUT, "", fallback) is fallback
+    with pytest.raises(ActionError, match="could not verify volume") as info:
+        audio._read_state(backend, DeviceKind.OUTPUT, "", expected)
+    assert "не смогла проверить громкость" in info.value.user_message
 
 
 def test_mute_toggle_reports_microphone_already_muted() -> None:

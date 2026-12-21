@@ -43,6 +43,7 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from time import monotonic
 from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
@@ -511,6 +512,8 @@ class TtsRouter:
         "_bus",
         "_cache",
         "_cloud",
+        "_cloud_retry_at",
+        "_cloud_retry_sec",
         "_default_voice",
         "_history",
         "_local",
@@ -539,6 +542,7 @@ class TtsRouter:
         on_spoken: Callable[[SpokenPhrase], None] | None = None,
         cache: PhraseCache | None = None,
         default_voice: VoiceSpec | None = None,
+        cloud_retry_sec: float | None = None,
     ) -> None:
         self._player = player
         self._mode = mode
@@ -554,6 +558,8 @@ class TtsRouter:
         self._pending: dict[str, SpeechHandle] = {}
         self._history: deque[SpokenPhrase] = deque(maxlen=_HISTORY_LIMIT)
         self._use_secondary = False
+        self._cloud_retry_at = 0.0
+        self._cloud_retry_sec = cloud_retry_sec
         self._preload: threading.Thread | None = None
         self._wired: tuple[Unsubscribe, ...] = ()
         if bus is not None:
@@ -895,7 +901,7 @@ class TtsRouter:
             return None
         return voice
 
-    def _route(self) -> tuple[_Slot | None, _Slot | None]:
+    def _route(self, *, retry_cloud: bool = False) -> tuple[_Slot | None, _Slot | None]:
         """The engine to try and the one to fall back to, in that order.
 
         Offline is decided here rather than by letting the request time out:
@@ -913,7 +919,11 @@ class TtsRouter:
             secondary = None
         if primary is not None and not primary.configured:
             primary, secondary = secondary, None
-        if primary is not None and secondary is not None and self._skip_primary(primary):
+        if (
+            primary is not None
+            and secondary is not None
+            and self._skip_primary(primary, retry_cloud=retry_cloud)
+        ):
             return secondary, None
         return primary, secondary
 
@@ -927,7 +937,7 @@ class TtsRouter:
             return self._local, self._cloud
         return self._cloud, self._local
 
-    def _skip_primary(self, primary: _Slot | None) -> bool:
+    def _skip_primary(self, primary: _Slot, *, retry_cloud: bool) -> bool:
         """Whether to go straight to the fallback for this phrase.
 
         Only ever true for a cloud primary. The reverse - sticking to the cloud
@@ -935,11 +945,14 @@ class TtsRouter:
         character for a hiccup they never heard about, so ``local_first`` retries
         the local voice on every phrase instead.
         """
-        if primary is None or not primary.cloud:
+        if not primary.cloud:
             return False
         with self._lock:
             if self._use_secondary:
-                return True
+                if self._cloud_retry_sec is None:
+                    return True
+                if not retry_cloud and monotonic() < self._cloud_retry_at:
+                    return True
         return self._monitor is not None and not self._monitor.online
 
     def _nothing_configured(self) -> TtsError:
@@ -1032,7 +1045,7 @@ class TtsRouter:
             TtsError: The sentence could not be spoken at all. The player turns
                 that into :attr:`~ayris.audio.tts.player.PlaybackReason.ERROR`.
         """
-        primary, secondary = self._route()
+        primary, secondary = self._route(retry_cloud=handle.preview and not handle.engine)
         if primary is None:
             raise self._nothing_configured()
 
@@ -1110,7 +1123,7 @@ class TtsRouter:
                 if close is not None:
                     close()
             if slot.cloud:
-                self._note_success()
+                self._note_success(slot)
             if produced_audio and produced_signal:
                 request.synthesized_fragments.append(sentence)
             else:
@@ -1132,8 +1145,14 @@ class TtsRouter:
         """Remember the failure, tell the monitor, and tell the user once."""
         if primary.cloud:
             with self._lock:
+                if primary is not self._cloud:
+                    return
                 first = not self._use_secondary
                 self._use_secondary = True
+                if self._cloud_retry_sec is not None:
+                    self._cloud_retry_at = monotonic() + self._cloud_retry_sec
+                    if isinstance(exc, TtsAuthError):
+                        primary.close()
             if self._monitor is not None and not isinstance(exc, TtsQuotaError | TtsAuthError):
                 self._monitor.report_failure(type(exc).__name__)
         else:
@@ -1154,8 +1173,11 @@ class TtsRouter:
             level="warning",
         )
 
-    def _note_success(self) -> None:
+    def _note_success(self, slot: _Slot) -> None:
         """A cloud sentence came back: the network is up, whatever we thought."""
+        with self._lock:
+            if slot is self._cloud and self._cloud_retry_sec is not None:
+                self._use_secondary = False
         if self._monitor is not None:
             self._monitor.report_success()
 

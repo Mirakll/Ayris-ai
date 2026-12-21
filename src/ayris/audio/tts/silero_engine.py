@@ -31,6 +31,8 @@ that a Piper user has no reason to have, and it is not on the CI runner.
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Final
@@ -51,6 +53,231 @@ __all__ = [
 ]
 
 _log = logging.getLogger(__name__)
+
+# Silero Russian drops Latin words. Piper already supplies an English
+# phonemizer, whose output can be approximated with Russian spelling.
+_LATIN_LETTERS: Final = r"A-Za-zÀ-ÖØ-öø-ɏḀ-ỿ"
+_LATIN_WORD: Final = rf"[{_LATIN_LETTERS}]+(?:['’][{_LATIN_LETTERS}]+)*"
+_LATIN_TEXT: Final = re.compile(rf"{_LATIN_WORD}(?:[ \t]+{_LATIN_WORD})*")
+_EN_PHONES: Final = {
+    "aɪ": "ай",
+    "aʊ": "ау",
+    "eɪ": "эй",
+    "ɔɪ": "ой",
+    "oʊ": "оу",
+    "tʃ": "ч",
+    "dʒ": "дж",
+    "ɪɹ": "ир",
+    "ʊɹ": "ор",
+    "ɑɹ": "ар",
+    "æ": "э",
+    "ə": "э",
+    "ɐ": "а",
+    "ɚ": "эр",
+    "ɝ": "ёр",
+    "ɛ": "э",
+    "ɪ": "и",
+    "ɨ": "ы",
+    "ʊ": "у",
+    "ɑ": "а",
+    "ɒ": "о",
+    "ɔ": "о",
+    "ʌ": "а",
+    "ɜ": "э",
+    "ʃ": "ш",
+    "ʒ": "ж",
+    "θ": "с",
+    "ð": "з",
+    "ŋ": "нг",
+    "ɡ": "г",
+    "ɹ": "р",
+    "ɾ": "д",
+    "j": "й",
+    "w": "у",
+    "ʔ": "",
+    "ˈ": "",
+    "ˌ": "",
+    "ˑ": "",
+}
+_EN_PHONE_RE: Final = re.compile("|".join(map(re.escape, _EN_PHONES)))
+_PHONE_LETTERS: Final = str.maketrans("abcdefghijklmnopqrstuvwxyz", "абкдэфгхийклмнопкрстувукыз")
+
+
+_ONES_M: Final = (
+    "",
+    "один",
+    "два",
+    "три",
+    "четыре",
+    "пять",
+    "шесть",
+    "семь",
+    "восемь",
+    "девять",
+)
+_ONES_F: Final = (
+    "",
+    "одна",
+    "две",
+    "три",
+    "четыре",
+    "пять",
+    "шесть",
+    "семь",
+    "восемь",
+    "девять",
+)
+_TEENS: Final = (
+    "десять",
+    "одиннадцать",
+    "двенадцать",
+    "тринадцать",
+    "четырнадцать",
+    "пятнадцать",
+    "шестнадцать",
+    "семнадцать",
+    "восемнадцать",
+    "девятнадцать",
+)
+_TENS: Final = (
+    "",
+    "",
+    "двадцать",
+    "тридцать",
+    "сорок",
+    "пятьдесят",
+    "шестьдесят",
+    "семьдесят",
+    "восемьдесят",
+    "девяносто",
+)
+_HUNDREDS: Final = (
+    "",
+    "сто",
+    "двести",
+    "триста",
+    "четыреста",
+    "пятьсот",
+    "шестьсот",
+    "семьсот",
+    "восемьсот",
+    "девятьсот",
+)
+_NUMBER_RE: Final = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё0-9])([+-]?)(\d+)(?:[.,](\d+))?(?![A-Za-zА-Яа-яЁё0-9])"
+)
+
+
+def _plural_ru(n: int, forms: tuple[str, str, str]) -> str:
+    rem100 = n % 100
+    rem10 = n % 10
+    if 11 <= rem100 <= 19:
+        return forms[2]
+    if rem10 == 1:
+        return forms[0]
+    if 2 <= rem10 <= 4:
+        return forms[1]
+    return forms[2]
+
+
+def _triad_ru(n: int, *, feminine: bool = False) -> str:
+    parts: list[str] = []
+    hundreds, rest = divmod(n, 100)
+    if hundreds:
+        parts.append(_HUNDREDS[hundreds])
+    if 10 <= rest <= 19:
+        parts.append(_TEENS[rest - 10])
+    else:
+        tens, ones = divmod(rest, 10)
+        if tens:
+            parts.append(_TENS[tens])
+        if ones:
+            parts.append((_ONES_F if feminine else _ONES_M)[ones])
+    return " ".join(parts)
+
+
+def _int_to_russian(n: int) -> str:
+    if n == 0:
+        return "ноль"
+    if n >= 1_000_000_000:
+        return " ".join(_int_to_russian(int(ch)) for ch in str(n))
+    parts: list[str] = []
+    millions, rem = divmod(n, 1_000_000)
+    thousands, units = divmod(rem, 1_000)
+    if millions:
+        parts.append(_triad_ru(millions))
+        parts.append(_plural_ru(millions, ("миллион", "миллиона", "миллионов")))
+    if thousands:
+        parts.append(_triad_ru(thousands, feminine=True))
+        parts.append(_plural_ru(thousands, ("тысяча", "тысячи", "тысяч")))
+    if units:
+        parts.append(_triad_ru(units))
+    return " ".join(parts)
+
+
+def _numbers_to_russian(text: str) -> str:
+    """Преобразовать цифры в русские слова: Silero пропускает ASCII-цифры."""
+    if not any(ch.isdigit() for ch in text):
+        return text
+
+    def replace(match: re.Match[str]) -> str:
+        sign, whole_s, frac_s = match.group(1), match.group(2), match.group(3)
+        parts: list[str] = []
+        if sign == "-":
+            parts.append("минус")
+        elif sign == "+":
+            parts.append("плюс")
+        if len(whole_s) > 1 and whole_s.startswith("0"):
+            parts.extend(_int_to_russian(int(ch)) for ch in whole_s)
+        else:
+            parts.append(_int_to_russian(int(whole_s)))
+        if frac_s is not None:
+            parts.append("целых")
+            parts.append(_int_to_russian(int(frac_s)))
+        return " ".join(parts)
+
+    return _NUMBER_RE.sub(replace, text)
+
+
+def _prepare_russian_text(text: str) -> str:
+    text = _numbers_to_russian(text)
+    if _LATIN_TEXT.search(text) is None:
+        return text
+
+    from ayris.nlu.apps import lat_to_cyr
+
+    def fallback(spelling: str) -> str:
+        plain = unicodedata.normalize("NFKD", spelling)
+        return lat_to_cyr("".join(char for char in plain if not unicodedata.combining(char)))
+
+    try:
+        from piper import voice
+        from piper.phonemize_espeak import ESPEAK_DATA_DIR, EspeakPhonemizer
+
+        from ayris.audio.tts.piper_engine import espeak_data_path
+
+        # The native eSpeak voice is process-global and Piper may use it too.
+        with voice._ESPEAK_PHONEMIZER_LOCK:
+            if voice._ESPEAK_PHONEMIZER is None:
+                directory = espeak_data_path(ESPEAK_DATA_DIR, create=True)
+                if directory is None:
+                    return _LATIN_TEXT.sub(lambda match: fallback(match[0]), text)
+                voice._ESPEAK_PHONEMIZER = EspeakPhonemizer(directory)
+            phonemizer: EspeakPhonemizer = voice._ESPEAK_PHONEMIZER
+
+            def pronounce(match: re.Match[str]) -> str:
+                sentences = phonemizer.phonemize("en-us", match[0])
+                phones = " ".join("".join(phrase) for phrase in sentences)
+                # Drop length marks before matching multi-symbol phonemes.
+                phones = phones.replace("ː", "")
+                cyrillic = _EN_PHONE_RE.sub(lambda phone: _EN_PHONES[phone[0]], phones)
+                return cyrillic.translate(_PHONE_LETTERS) if phones else fallback(match[0])
+
+            return _LATIN_TEXT.sub(pronounce, text)
+    except (ImportError, RuntimeError, OSError, ValueError) as exc:
+        _log.debug("silero: английский фонемизатор недоступен: %s", exc)
+        return _LATIN_TEXT.sub(lambda match: fallback(match[0]), text)
+
 
 #: Rate Silero v4 is asked for. 48 kHz is its best quality and the one every
 #: speaker supports; the player resamples down if the device wants less.
@@ -244,7 +471,7 @@ class SileroTtsEngine(TtsEngine):
 
         try:
             tensor = model.apply_tts(
-                text=text,
+                text=_prepare_russian_text(text),
                 speaker=self._speaker,
                 sample_rate=SILERO_SAMPLE_RATE,
             )

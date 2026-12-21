@@ -855,7 +855,10 @@ class TestRegistry:
     def test_online_recognition_does_not_preload_the_local_model(self):
         plan = plan_workers(
             settings_with(
-                {"performance": {"eco_mode": True}, "voice": {"stt": {"mode": "online"}}}
+                {
+                    "performance": {"eco_mode": True},
+                    "voice": {"stt": {"mode": "online", "cloud_enabled": True}},
+                }
             ),
             include_unavailable=True,
         )

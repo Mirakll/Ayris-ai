@@ -17,7 +17,7 @@ import pytest
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
 from ayris.actions.registry import ActionRegistry, ConfirmationRequest
 from ayris.actions.result import ActionResult
-from ayris.core.config import PrivacyConfig
+from ayris.core.config import FilesActionsConfig, PrivacyConfig
 from ayris.core.database import Database, reset_database
 from ayris.core.errors import ActionError, ActionNotConfirmed
 from ayris.core.migrations import apply_migrations
@@ -79,6 +79,82 @@ REQUEST = ConfirmationRequest(action="Dangerous", title_ru="Опасное де�
 
 def privacy(**changes: Any) -> PrivacyConfig:
     return PrivacyConfig.model_validate(changes)
+
+
+@pytest.mark.parametrize(
+    "force,explicit,expected",
+    [
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+    ],
+)
+def test_regular_window_close_reuses_consent_but_explicit_barriers_remain(
+    force: bool,
+    explicit: bool,
+    expected: bool,
+) -> None:
+    prompts: list[str] = []
+    manager = ConfirmationManager(
+        privacy(
+            confirmation_method="voice", confirmation_actions=("CloseApp",) if explicit else ()
+        ),
+        voice=lambda question, _timeout: prompts.append(question) or "нет",
+    )
+    request = ConfirmationRequest(
+        action="CloseApp", title_ru="Закрыть окно", params={"force": force}
+    )
+    assert manager(request).confirmed is expected
+    assert len(prompts) == (0 if expected else 1)
+
+
+@pytest.mark.parametrize(
+    "action,params",
+    [("DeleteFile", {"permanent": False}), ("MoveFile", {"overwrite": False})],
+)
+def test_file_consent_can_be_granted_and_revoked_live(action: str, params: dict) -> None:
+    config = FilesActionsConfig()
+    prompts: list[str] = []
+    manager = ConfirmationManager(
+        privacy(confirmation_method="voice"),
+        files=lambda: config,
+        voice=lambda question, _timeout: prompts.append(question) or "нет",
+    )
+    request = ConfirmationRequest(action=action, title_ru=action, params=params)
+    assert not manager(request).confirmed
+    config = config.model_copy(update={"allow_safe_without_confirmation": True})
+    assert manager(request).confirmed
+    assert len(prompts) == 1
+    config = config.model_copy(update={"allow_safe_without_confirmation": False})
+    assert not manager(request).confirmed
+    assert len(prompts) == 2
+
+
+@pytest.mark.parametrize(
+    "action,params,files,confirmation_actions",
+    [
+        ("DeleteFile", {"permanent": True}, {}, ()),
+        ("DeleteFile", {}, {}, ()),
+        ("DeleteFile", {"permanent": 0}, {}, ()),
+        ("DeleteFile", {"permanent": False}, {"delete_to_trash": False}, ()),
+        ("DeleteFile", {"permanent": False}, {}, ("DeleteFile",)),
+        ("MoveFile", {"overwrite": True}, {}, ()),
+        ("MoveFile", {}, {}, ()),
+        ("MoveFile", {"overwrite": False}, {}, ("MoveFile",)),
+        ("Dangerous", {}, {}, ()),
+    ],
+)
+def test_file_consent_does_not_skip_other_confirmations(
+    action: str, params: dict, files: dict, confirmation_actions: tuple[str, ...]
+) -> None:
+    prompts: list[str] = []
+    manager = ConfirmationManager(
+        privacy(confirmation_method="voice", confirmation_actions=confirmation_actions),
+        files=FilesActionsConfig.model_validate({"allow_safe_without_confirmation": True, **files}),
+        voice=lambda question, _timeout: prompts.append(question) or "нет",
+    )
+    assert not manager(ConfirmationRequest(action=action, title_ru=action, params=params)).confirmed
+    assert len(prompts) == 1
 
 
 def test_voice_yes_no_timeout_and_pipeline_guard() -> None:

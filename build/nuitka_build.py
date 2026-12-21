@@ -249,6 +249,13 @@ def nuitka_arguments(options: BuildOptions) -> list[str]:
     build. The icon flag is appended only when the ``.ico`` exists, so the list is
     otherwise identical run to run.
     """
+    mockups = "design/mockups"
+    obsidian_files = (
+        "redesign2/2c-obsidian-chat.html",
+        "redesign2/_icosa-app.html",
+        "home/_sphere.html",
+    )
+    three_vendor = f"{mockups}/redesign/sphere/vendor"
     args = [
         "--standalone",
         "--assume-yes-for-downloads",
@@ -259,6 +266,11 @@ def nuitka_arguments(options: BuildOptions) -> list[str]:
         f"--output-dir={options.output_dir}",
         f"--output-filename={version_info.EXECUTABLE_NAME}",
         f"--include-data-dir={options.resources_dir}=resources",
+        f"--include-data-dir={options.project_root / three_vendor}={three_vendor}",
+        *(
+            f"--include-data-files={options.project_root / mockups / page}={mockups}/{page}"
+            for page in obsidian_files
+        ),
         *(f"--include-package={name}" for name in INCLUDE_PACKAGES),
         *(f"--include-package-data={name}" for name in INCLUDE_PACKAGE_DATA),
         *(f"--nofollow-import-to={name}" for name in NOFOLLOW_PACKAGES),

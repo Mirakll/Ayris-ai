@@ -51,6 +51,7 @@ asked once more and then abandoned rather than looping — and it may be a plain
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
@@ -58,7 +59,9 @@ from typing import TYPE_CHECKING, Any, Final
 from ayris.core.events import CancelRequested
 from ayris.nlu.context import PendingKind, PendingRequest
 from ayris.nlu.normalize import normalize
+from ayris.nlu.numbers import tokenize
 from ayris.nlu.slot_types import BuiltinSlotType, SlotContext
+from ayris.nlu.timeparse import parse_duration
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -86,6 +89,7 @@ __all__ = [
     "ask_slot",
     "confirm_command",
     "is_cancel_phrase",
+    "looks_like_new_command",
     "publish_cancel",
     "repeat_mode",
     "resolve_followup",
@@ -335,6 +339,46 @@ def is_cancel_phrase(text: str | NormalizedText) -> bool:
     return _key(text) in CANCEL_PHRASES
 
 
+def looks_like_new_command(text: str | NormalizedText, *, matched: bool = False) -> bool:
+    """A matched command or an explicit new imperative ends clarification.
+
+    ``matched`` comes from the existing trigger index or built-in Matcher. Bare
+    application names and slot values stay answers; checking this function does
+    not enumerate windows or resolve an application.
+    """
+    key = _key(text)
+    if not key or key in CANCEL_PHRASES | YES_PHRASES | NO_PHRASES:
+        return False
+    if matched or repeat_mode(key) is not None:
+        return True
+    first, _, rest = key.partition(" ")
+    return bool(rest) and first in {
+        "открой",
+        "запусти",
+        "закрой",
+        "покажи",
+        "переключись",
+        "поставь",
+        "установи",
+        "сделай",
+        "убавь",
+        "прибавь",
+        "увеличь",
+        "уменьши",
+        "снизь",
+        "включи",
+        "выключи",
+        "отмени",
+        "останови",
+        "возобнови",
+        "найди",
+        "расскажи",
+        "объясни",
+        "создай",
+        "удали",
+    }
+
+
 def repeat_mode(text: str | NormalizedText) -> RepeatMode | None:
     """Which repeat a phrase is asking for, or ``None`` when it is not one.
 
@@ -389,7 +433,12 @@ def _repeat_answer(phrase: str, snapshot: ContextSnapshot) -> FollowUp:
             message=snapshot.answer.text,
         )
     command = snapshot.command
-    if command is not None and snapshot.follow_up_active and not command.dangerous:
+    if (
+        command is not None
+        and snapshot.follow_up_active
+        and not command.dangerous
+        and _repeat_target_is_current(command, snapshot)
+    ):
         return FollowUp(kind=FollowUpKind.REPEAT_ACTION, phrase=phrase, command=command)
     return FollowUp(kind=FollowUpKind.UNAVAILABLE, phrase=phrase, message=NOTHING_TO_REPEAT)
 
@@ -397,7 +446,11 @@ def _repeat_answer(phrase: str, snapshot: ContextSnapshot) -> FollowUp:
 def _repeat_action(phrase: str, snapshot: ContextSnapshot) -> FollowUp:
     """«Ещё раз». The last command, with a confirmation if it is dangerous."""
     command = snapshot.command
-    if command is None or not snapshot.follow_up_active:
+    if (
+        command is None
+        or not snapshot.follow_up_active
+        or not _repeat_target_is_current(command, snapshot)
+    ):
         return FollowUp(kind=FollowUpKind.UNAVAILABLE, phrase=phrase, message=NOTHING_TO_REDO)
     if command.dangerous:
         return FollowUp(
@@ -409,7 +462,33 @@ def _repeat_action(phrase: str, snapshot: ContextSnapshot) -> FollowUp:
     return FollowUp(kind=FollowUpKind.REPEAT_ACTION, phrase=phrase, command=command)
 
 
-def confirm_command(command: LastCommand, *, question: str = "") -> PendingRequest:
+def _repeat_target_is_current(command: LastCommand, snapshot: ContextSnapshot) -> bool:
+    """A persisted built-in command cannot acquire a new target on repetition.
+
+    User macros carry ``command_id`` and still go through their own registry
+    and confirmations. Built-in actions that operate on a target may only reuse
+    the verified observation made for the original command.
+    """
+    if command.target is not None:
+        return snapshot.target_is_current(command.target)
+    return command.command_id is not None or command.action not in {
+        "AdjustVolume",
+        "SetVolume",
+        "YMPause",
+        "YMPlay",
+        "YMNext",
+        "YMPrev",
+        "RunApp",
+        "FocusWindow",
+        "CloseWindow",
+        "FileInfo",
+        "CancelTimer",
+    }
+
+
+def confirm_command(
+    command: LastCommand, *, question: str = "", request_id: str = ""
+) -> PendingRequest:
     """The question to ask before repeating ``command``.
 
     ``known`` carries the slots across, because the point of a repeat is that the
@@ -422,6 +501,12 @@ def confirm_command(command: LastCommand, *, question: str = "") -> PendingReque
         command_id=command.command_id,
         intent=command.intent,
         known=dict(command.slots),
+        action=command.action,
+        phrase=command.phrase,
+        request_id=request_id,
+        target=command.target,
+        profile_id=command.target.profile_id if command.target else None,
+        window_identity=command.target.window_identity if command.target else None,
     )
 
 
@@ -448,6 +533,7 @@ def ask_slot(
     known: Mapping[str, Any] | None = None,
     question: str = "",
     attempts: int = 0,
+    remaining_slots: tuple[tuple[str, str], ...] = (),
 ) -> PendingRequest:
     """The pending request for a missing slot, with the question already worded.
 
@@ -465,6 +551,7 @@ def ask_slot(
         slot_type=slot_type,
         known=dict(known or {}),
         attempts=attempts,
+        remaining_slots=remaining_slots,
     )
 
 
@@ -525,6 +612,7 @@ def answer_pending(
     *,
     registry: SlotTypeRegistry | None = None,
     context: SlotContext | None = None,
+    new_command: bool = False,
 ) -> PendingAnswer:
     """Read the next utterance as the answer to an outstanding question.
 
@@ -542,6 +630,8 @@ def answer_pending(
             right for a free-text slot and the best available otherwise.
         context: Clock and application dictionary for the parser, exactly as
             :meth:`ayris.nlu.slots.SlotTemplate.extract` takes it.
+        new_command: The caller recognised another command with its Matcher.
+            The question is released without consuming another answer attempt.
 
     Returns:
         A :class:`PendingAnswer`. :attr:`~PendingAnswer.handled` says whether the
@@ -557,7 +647,71 @@ def answer_pending(
         return PendingAnswer(status=AnswerStatus.CANCELLED, request=pending)
     if pending.kind is PendingKind.CONFIRM:
         return _answer_confirm(pending, key)
-    return _answer_slot(pending, key, registry=registry, context=context)
+    if looks_like_new_command(text, matched=new_command):
+        return PendingAnswer(status=AnswerStatus.NEW_COMMAND, request=pending)
+    if pending.kind is PendingKind.CHOICE:
+        return _answer_choice(pending, key)
+    return _answer_slot(pending, key, text=text, registry=registry, context=context)
+
+
+def _answer_choice(pending: PendingRequest, key: str) -> PendingAnswer:
+    """A choice is a numbered, immutable observation, never a new search."""
+    if key in NO_PHRASES:
+        return PendingAnswer(status=AnswerStatus.DECLINED, request=pending)
+    ordinals = {
+        "первый": 1,
+        "первое": 1,
+        "первую": 1,
+        "второй": 2,
+        "второе": 2,
+        "вторую": 2,
+        "третий": 3,
+        "третье": 3,
+        "третью": 3,
+        "четвертый": 4,
+        "четвертое": 4,
+        "четвертую": 4,
+        "пятый": 5,
+        "пятая": 5,
+        "пятое": 5,
+        "пятую": 5,
+        "пятого": 5,
+        "шестой": 6,
+        "шестая": 6,
+        "шестое": 6,
+        "шестую": 6,
+        "шестого": 6,
+        "седьмой": 7,
+        "седьмая": 7,
+        "седьмое": 7,
+        "седьмую": 7,
+        "седьмого": 7,
+        "восьмой": 8,
+        "восьмая": 8,
+        "восьмое": 8,
+        "восьмую": 8,
+        "восьмого": 8,
+    }
+    number = int(key) if key.isdecimal() else ordinals.get(key, 0)
+    matches = [
+        item
+        for index, item in enumerate(pending.choices, 1)
+        if index == number or _key(item.name) == key
+    ]
+    if len(matches) == 1:
+        target = matches[0]
+        return PendingAnswer(
+            status=AnswerStatus.FILLED,
+            request=pending,
+            value=target,
+            slots={**pending.known, **target.params},
+        )
+    attempts = pending.attempts + 1
+    if attempts >= MAX_CLARIFY_ATTEMPTS:
+        return PendingAnswer(status=AnswerStatus.EXHAUSTED, request=pending, message=GAVE_UP)
+    return PendingAnswer(
+        status=AnswerStatus.RETRY, request=pending, retry=replace(pending, attempts=attempts)
+    )
 
 
 def _answer_confirm(pending: PendingRequest, key: str) -> PendingAnswer:
@@ -582,14 +736,30 @@ def _answer_slot(
     pending: PendingRequest,
     key: str,
     *,
+    text: str | NormalizedText,
     registry: SlotTypeRegistry | None,
     context: SlotContext | None,
 ) -> PendingAnswer:
     """Parse an answer into the missing slot, or ask once more."""
     value: object | None = key
     slot_type = registry.get(pending.slot_type) if registry is not None else None
+    if registry is not None and slot_type is None:
+        value = None
     if slot_type is not None:
         value = slot_type.safe_parse(key, context or SlotContext())
+    if pending.action == "SetTimer" and pending.slot_type == "duration":
+        # Общий слот читает префикс ради шаблонов. Ответ таймеру целиком
+        # должен быть длительностью: «пять минут и открой браузер» не ответ.
+        raw = text if isinstance(text, str) else text.raw
+        parsed = parse_duration(key)
+        if (
+            re.search(r"(?<!\w)[+−–-]\s*\d", raw)
+            or parsed is None
+            or parsed.words != len(tokenize(key))
+            or not 1 <= parsed.seconds <= 86400 * 30
+            or parsed.seconds % 1
+        ):
+            value = None
     if value is None:
         attempts = pending.attempts + 1
         if attempts >= MAX_CLARIFY_ATTEMPTS:

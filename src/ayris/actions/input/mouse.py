@@ -28,11 +28,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
 from ayris.actions.input.backend import ABSOLUTE_MAX, MouseButton, get_input_backend
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.core.errors import ActionError
 from ayris.utils import winapi
@@ -345,6 +345,7 @@ def _move_to(
 ) -> tuple[int, int]:
     """Send one absolute move and return the normalised coordinates used."""
     nx, ny = normalize_point(point[0], point[1], layout.virtual)
+    check_action_active()
     backend.mouse_move(nx, ny)
     return (nx, ny)
 
@@ -398,6 +399,19 @@ class MouseClick(Action):
             default=False,
             description="Сначала переместить курсор в указанную точку",
         )
+        expected_hwnd: int = Field(default=0, ge=0, description="Окно, которому адресован клик")
+        expected_pid: int = Field(
+            default=0, ge=0, description="Процесс окна, которому адресован клик"
+        )
+        surface_hwnd: int = Field(default=0, ge=0, description="Проверенное всплывающее окно")
+
+        @model_validator(mode="after")
+        def _window_identity(self) -> MouseClick.Params:
+            if bool(self.expected_hwnd) != bool(self.expected_pid):
+                raise ValueError("expected_hwnd и expected_pid должны быть указаны вместе")
+            if self.surface_hwnd and not self.expected_hwnd:
+                raise ValueError("Укажите основное окно всплывающего элемента")
+            return self
 
     def run(self, params: Params) -> ActionResult[str]:
         backend = get_input_backend()
@@ -406,15 +420,53 @@ class MouseClick(Action):
             screen = get_screen_backend()
             layout = screen.layout()
             position = params.resolve(screen, layout)
+            if params.origin is Origin.WINDOW:
+                rect = screen.active_window()
+                if rect is None or not (
+                    rect.left <= position[0] < rect.right and rect.top <= position[1] < rect.bottom
+                ):
+                    raise ActionError(
+                        "click falls outside the foreground window",
+                        user_message="Точка находится за пределами окна. Клик отменён.",
+                    )
             _move_to(position, backend=backend, layout=layout)
             _pause(_mouse_timings()[2])
         hold = _key_hold_ms()
         for index in range(params.clicks):
             if index:
                 _pause(hold)
+            check_action_active()
+            if params.expected_hwnd:
+                from ayris.actions.system.windows import _checked_window, get_window_backend
+
+                windows = get_window_backend()
+                current = _checked_window(windows, params.expected_hwnd, params.expected_pid)
+                cursor = winapi.cursor_position()
+                foreground = windows.foreground()
+                surface = params.surface_hwnd or params.expected_hwnd
+                if (
+                    not current.visible
+                    or not winapi.window_is_owned_by(
+                        foreground, params.expected_hwnd, params.expected_pid
+                    )
+                    or not winapi.window_is_owned_by(
+                        surface, params.expected_hwnd, params.expected_pid
+                    )
+                    or winapi.window_root_at(*cursor) != surface
+                    or (
+                        position is not None
+                        and max(abs(a - b) for a, b in zip(cursor, position, strict=True)) > 2
+                    )
+                ):
+                    raise ActionError(
+                        "another window covers the click target",
+                        user_message="Цель сейчас перекрыта другим окном. Клик отменён.",
+                    )
             backend.mouse_button(params.button, pressed=True)
-            _pause(hold)
-            backend.mouse_button(params.button, pressed=False)
+            try:
+                _pause(hold)
+            finally:
+                backend.mouse_button(params.button, pressed=False)
         kind = {1: "Щёлкнул", 2: "Дважды щёлкнул", 3: "Трижды щёлкнул"}[params.clicks]
         where = f" в точке {position[0]}, {position[1]}" if position else ""
         return ActionResult.done(
@@ -476,6 +528,7 @@ class MouseDrag(Action):
         _move_to(origin, backend=backend, layout=layout)
         _pause(settle)
         path = drag_path(origin, target, step_px=step)
+        check_action_active()
         backend.mouse_button(params.button, pressed=True)
         try:
             _pause(settle)
@@ -539,6 +592,7 @@ class MouseWheel(Action):
         for index in range(abs(params.clicks)):
             if index:
                 _pause(delay)
+            check_action_active()
             backend.mouse_wheel(step, horizontal=params.horizontal)
         axis = "по горизонтали" if params.horizontal else "по вертикали"
         return ActionResult.done(

@@ -241,8 +241,9 @@ class GeneralTab(SettingsTab):
         self._theme_combo = ThemedComboBox()
         for value, text in (
             ("dark_purple", "Тёмная фиолетовая"),
-            ("light", "Светлая"),
+            ("dark", "Тёмная"),
             ("system", "Системная"),
+            ("light", "Светлая"),
         ):
             self._theme_combo.addItem(text, value)
         self.bind_combo(self._theme_combo, "general.theme", "Тема оформления")
@@ -491,12 +492,10 @@ class GeneralTab(SettingsTab):
             self._apply_theme(value)
 
     def _apply_theme(self, value: str) -> None:
-        if value == "light":
-            self._theme.set_mode("light")
-        elif value == "system":
-            self._theme.set_mode("system")
+        if value in ("dark", "dark_purple", "light", "system"):
+            self._theme.set_mode(value)
         else:
-            self._theme.set_mode("dark")
+            self._theme.set_mode("dark_purple")
 
     def _on_process_priority_changed(self) -> None:
         value = self._process_combo.currentData()

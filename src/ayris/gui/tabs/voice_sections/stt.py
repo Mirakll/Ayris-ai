@@ -19,7 +19,7 @@ from ayris.core.config import RestartScope, SttConfig
 from ayris.core.errors import SecretsError
 from ayris.core.secrets import SecretsStore, is_valid_ref
 from ayris.gui.tabs.voice import AsyncRunner, combo_options
-from ayris.gui.widgets import BusyIndicator, InlineNotice, ThemedComboBox
+from ayris.gui.widgets import BusyIndicator, InlineNotice, ThemedComboBox, ToggleSwitch
 
 if TYPE_CHECKING:
     from ayris.gui.tabs.voice import VoiceTab
@@ -171,14 +171,22 @@ class SttSection:
         tab = self._tab
         tab.add_header("Распознавание речи (STT)")
 
+        cloud_toggle = ToggleSwitch(tab.theme, label="Облачное распознавание")
+        tab.bind_toggle(cloud_toggle, "voice.stt.cloud_enabled", "Облачное распознавание")
+        tab.add_card(
+            "Разрешить облачное распознавание",
+            "В режимах «Авто» и «Только облако» провайдер получает запись команды, "
+            "в том числе после перебивания. Имя для перебивания проверяется локально.",
+            cloud_toggle,
+        )
         self._mode_combo = ThemedComboBox()
         for value, label in combo_options(SttConfig, "mode", _MODE_LABELS):
             self._mode_combo.addItem(label, value)
         tab.bind_combo(self._mode_combo, "voice.stt.mode", "Режим распознавания")
         tab.add_card(
             "Режим",
-            "Онлайн точнее и без моделей на диске, офлайн работает без сети. "
-            "Авто начинает с облака и откатывается на офлайн при потере связи.",
+            "В режиме «Авто» локальная модель распознаёт фразу, если облако вернуло "
+            "ошибку или пустой текст.",
             self._mode_combo,
         )
 
@@ -245,12 +253,19 @@ class SttSection:
         tab.bind_line_edit(self._model_edit, "voice.stt.online_model", "Модель распознавания")
         self._model_card = tab.add_card(
             "Модель",
-            "Идентификатор модели распознавания у сервиса. "
-            "Пусто — модель по умолчанию (whisper-1).",
+            "Пусто — модель по умолчанию провайдера.",
             self._model_edit,
         )
 
-        for card in (self._endpoint_card, self._model_card):
+        folder_edit = QLineEdit()
+        tab.bind_line_edit(folder_edit, "voice.stt.online_folder_id", "Каталог SpeechKit")
+        self._folder_card = tab.add_card(
+            "Каталог SpeechKit",
+            "Идентификатор каталога AI Studio.",
+            folder_edit,
+        )
+
+        for card in (self._endpoint_card, self._model_card, self._folder_card):
             card.setVisible(False)
 
         self._ref_edit = QLineEdit()
@@ -277,7 +292,7 @@ class SttSection:
         )
 
         self._cloud_notice = InlineNotice(
-            "Облачный движок выбран, но ключ не задан — команды будут молча отклоняться.",
+            "Ключ облачного распознавания отсутствует. В режиме «Авто» доступен локальный резерв.",
             tab.theme,
             kind="warning",
         )
@@ -328,20 +343,16 @@ class SttSection:
         self._secret.refresh()
 
     def _update_cloud_visibility(self) -> None:
-        """Show the endpoint and model fields only for the OpenAI-compatible provider.
-
-        They are the paste-your-own-service settings: the OpenAI recogniser sends its
-        request to whatever address is set, so any OpenAI-compatible transcription API
-        works. Yandex, Google and Azure have their address and model fixed for them, so
-        the fields would only confuse there.
-        """
+        """Показывает параметры выбранного облачного провайдера."""
         provider = str(
             self._provider_combo.currentData()
             or self._tab.manager.settings.voice.stt.online_provider
         )
         is_openai = provider == "openai"
         self._endpoint_card.setVisible(is_openai)
-        self._model_card.setVisible(is_openai)
+        self._model_card.setVisible(is_openai or provider == "yandex")
+        self._model_edit.setPlaceholderText("general" if provider == "yandex" else "whisper-1")
+        self._folder_card.setVisible(provider == "yandex")
 
     def _reload_models(self) -> None:
         settings = self._tab.manager.settings.voice.stt
@@ -364,12 +375,12 @@ class SttSection:
 
     def _update_notices(self) -> None:
         settings = self._tab.manager.settings.voice.stt
-        uses_offline = settings.mode in ("offline", "auto")
+        uses_offline = settings.active_mode in ("offline", "auto")
         installed = self._tab.installed_models("stt")
         missing = bool(installed) and settings.offline_model not in installed
         self._model_notice.setVisible(uses_offline and missing)
 
-        uses_online = settings.mode in ("online", "auto")
+        uses_online = settings.active_mode in ("online", "auto")
         has_key = self._tab.services.secrets.status(settings.credential_ref).stored
         self._cloud_notice.setVisible(uses_online and not has_key)
 
@@ -392,9 +403,10 @@ class SttSection:
 
     def _on_test_done(self, result: object) -> None:
         self._finish_test()
-        if isinstance(result, tuple) and len(result) == 2:
-            text, elapsed_ms = result
-            self._test_result.setText(f"«{text}»  ·  {int(elapsed_ms)} мс")
+        if isinstance(result, tuple) and len(result) in (2, 3):
+            text, elapsed_ms, *engines = result
+            engine = f"  ·  {engines[0]}" if engines and engines[0] else ""
+            self._test_result.setText(f"«{text}»  ·  {int(elapsed_ms)} мс{engine}")
         else:
             self._test_result.setText(str(result))
 

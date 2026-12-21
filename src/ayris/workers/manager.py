@@ -1154,11 +1154,15 @@ class WorkerManager:
             else:
                 future.add_done_callback(finished)
 
-    def cancel_all(self) -> None:
+    def cancel_all(self, *, keep_capture: bool = False) -> None:
         """Cancel everything in flight everywhere. The stop word ends up here."""
         with self._lock:
             handles = tuple(self._handles.values())
         for handle in handles:
+            # The voice stop already cleared capture at the source. Keep the
+            # input context and AEC reference RPCs for the next utterance.
+            if keep_capture and handle.spec.name == "audio":
+                continue
             if handle.status is WorkerStatus.READY:
                 with handle.lock:
                     generation = handle.generation
@@ -1820,7 +1824,7 @@ def install_workers(app: AyrisApp) -> WorkerManager:
     # and a worker child must not drag the whole lifecycle module into its process.
     from ayris.core.app import Component, LifecycleStage
     from ayris.core.config import RestartScope
-    from ayris.core.events import CancelRequested, ConfigChanged
+    from ayris.core.events import VOICE_STOP_REASON, CancelRequested, ConfigChanged, MicToggled
     from ayris.workers.registry import event_translator, plan_workers
 
     manager = WorkerManager(app.bus, log_dir=app.paths.logs_dir, profile_root=app.paths.root)
@@ -1866,11 +1870,38 @@ def install_workers(app: AyrisApp) -> WorkerManager:
 
     unsub_config = app.bus.subscribe(ConfigChanged, _on_settings_changed, weak=False)
 
+    mic_lock = threading.Lock()
+
+    def _sync_microphone(event: MicToggled | WorkerReady) -> None:
+        if isinstance(event, WorkerReady) and event.worker != "audio":
+            return
+        # Read the current state under the same lock used to send it. A Ready
+        # from a restarting worker can race with a toggle from the GUI.
+        with mic_lock:
+            generation = manager.worker_generation("audio")
+            if generation is None:
+                return
+            try:
+                with bind_lifetime(None):
+                    future = manager.call(
+                        "audio",
+                        "mute",
+                        {"muted": not app.state.mic_enabled},
+                        autostart=False,
+                        worker_generation=generation,
+                    )
+            except WorkerUnavailableError:
+                return  # The next Ready event restores the current mute state.
+        future.add_done_callback(functools.partial(_log_configure, "audio"))
+
+    unsub_mic = app.bus.subscribe(MicToggled, _sync_microphone, weak=False)
+    unsub_audio_ready = app.bus.subscribe(WorkerReady, _sync_microphone, weak=False)
+
     def _on_cancel(event: CancelRequested) -> None:
         if event.scope.active:
             manager.cancel_scope(event.scope)
         else:
-            manager.cancel_all()
+            manager.cancel_all(keep_capture=event.reason == VOICE_STOP_REASON)
 
     unsub_cancel = app.bus.subscribe(CancelRequested, _on_cancel, weak=False)
 
@@ -1907,6 +1938,8 @@ def install_workers(app: AyrisApp) -> WorkerManager:
     def stop() -> None:
         unsub_config()
         unsub_cancel()
+        unsub_mic()
+        unsub_audio_ready()
         manager.shutdown()
 
     app.add_component(
@@ -1927,15 +1960,24 @@ def install_workers(app: AyrisApp) -> WorkerManager:
         RestartScope.TTS,
         RestartScope.LLM,
     ):
-        app.register_restart_handler(scope, _scope_handler(manager, scope))
+        app.register_restart_handler(scope, _scope_handler(manager, scope, app.paths.logs_dir))
     return manager
 
 
-def _scope_handler(manager: WorkerManager, scope: RestartScope) -> Callable[[Settings], None]:
+def _scope_handler(
+    manager: WorkerManager, scope: RestartScope, log_dir: Path | None = None
+) -> Callable[[Settings], None]:
     """Build the restart handler for one settings scope."""
 
     def handler(settings: Settings) -> None:
-        del settings  # The plan is rebuilt from the application's settings.
+        if scope.value == "llm":
+            from ayris.workers.registry import plan_workers
+
+            # The app's restart handler runs before the supervisor's config
+            # subscriber. Start the replacement with the newly chosen connection.
+            llm = plan_workers(settings, log_dir=log_dir).by_kind("llm")
+            if llm is not None:
+                manager.refresh_spec(llm.spec.name, llm.spec)
         manager.restart_scope(scope)
 
     return handler

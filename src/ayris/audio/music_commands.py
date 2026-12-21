@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import re
-from typing import Final
+from dataclasses import dataclass
+from typing import Final, Literal
+
+from ayris.nlu.normalize import normalize
+from ayris.nlu.numbers import number_to_words
+
+STOP_WORD: Final = "стоп"
 
 NEXT: Final[frozenset[str]] = frozenset(
     {
@@ -45,7 +51,7 @@ PREV: Final[frozenset[str]] = frozenset(
 
 PAUSE: Final[frozenset[str]] = frozenset(
     {
-        "стоп",
+        STOP_WORD,
         "пауза",
         "останови",
         "останови музыку",
@@ -94,10 +100,22 @@ LIKE: Final[frozenset[str]] = frozenset(
     }
 )
 
+MUSIC_VOLUME_STEP: Final = 5
+_LOUDER: Final = frozenset({"громче", "погромче", "сделай громче", "сделай погромче"})
+_QUIETER: Final = frozenset({"тише", "потише", "сделай тише", "сделай потише"})
+_LEVEL_PHRASES: Final = frozenset(
+    f"громкость музыки {number_to_words(level)}" for level in range(0, 101, MUSIC_VOLUME_STEP)
+)
+_MUSIC_VOLUME_RE: Final = re.compile(
+    r"(?:(?:поставь|установи|сделай) )?громкость музыки(?: на)?(?: (.+))?"
+)
+_PERCENT_RE: Final = re.compile(r"(\d{1,3})(?: процент(?:а|ов)?)?")
+_SIGNED_RE: Final = re.compile(r"[+−–—-]\s*\d")
+
 
 # Keep conversational fragments available after «Айрис», but do not turn them
 # into room-wide shortcuts while a song is playing.
-MUSIC_PHRASES: Final = (NEXT | PREV | PAUSE | RESUME | LIKE) - {
+_PLAYBACK_PHRASES: Final = (NEXT | PREV | PAUSE | RESUME | LIKE) - {
     "хватит",
     "тишина",
     "верни",
@@ -109,6 +127,33 @@ MUSIC_PHRASES: Final = (NEXT | PREV | PAUSE | RESUME | LIKE) - {
     "следующее",
     "предыдущее",
 }
+MUSIC_PHRASES: Final = _PLAYBACK_PHRASES | _LOUDER | _QUIETER | _LEVEL_PHRASES
+
+
+@dataclass(frozen=True, slots=True)
+class MusicVolumeIntent:
+    kind: Literal["up", "down", "level"]
+    level: int | None = None
+
+
+def parse_music_volume(text: str) -> MusicVolumeIntent | None:
+    """Различить команды встроенного плеера и явную громкость Windows."""
+    if text.lstrip().startswith(('"', "'", "«", "“", "„", "`")):
+        return None
+    phrase = normalize(text).text
+    if phrase in _LOUDER:
+        return MusicVolumeIntent("up")
+    if phrase in _QUIETER:
+        return MusicVolumeIntent("down")
+    command = _MUSIC_VOLUME_RE.fullmatch(phrase)
+    if command is None:
+        return None
+    number = _PERCENT_RE.fullmatch(command[1] or "")
+    if number is not None and not _SIGNED_RE.search(text):
+        level = int(number[1])
+        if level <= 100 and level % MUSIC_VOLUME_STEP == 0:
+            return MusicVolumeIntent("level", level)
+    return MusicVolumeIntent("level")
 
 
 def normalize_shortcut(text: str) -> str:

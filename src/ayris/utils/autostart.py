@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from ayris.core.config import ConfigManager
 
+from ayris.core.paths import is_frozen
+
 __all__ = ["command", "disable", "enable", "is_enabled", "reconcile"]
 
 RUN_KEY: Final = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -18,7 +20,7 @@ VALUE_NAME: Final = "Ayris"
 
 def command() -> str:
     """Exact command Windows should run for this build or source checkout."""
-    if getattr(sys, "frozen", False):
+    if is_frozen():
         arguments = [str(Path(sys.executable).resolve()), "--minimized"]
     else:
         arguments = [str(Path(sys.executable).resolve()), "-m", "ayris", "--minimized"]

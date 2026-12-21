@@ -12,11 +12,14 @@ drive it directly. Closing only hides it; :meth:`exit` is the real shutdown.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
+import re
+import sys
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter,
@@ -28,12 +31,16 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    Signal,
+    Slot,
 )
 from PySide6.QtGui import (
     QCloseEvent,
     QGuiApplication,
     QKeyEvent,
+    QMouseEvent,
     QMoveEvent,
+    QRegion,
     QResizeEvent,
     QShowEvent,
 )
@@ -57,6 +64,7 @@ from ayris.core.events import (
     AudioLevelChanged,
     CancelRequested,
     ConfigChanged,
+    Event,
     EventBus,
     MacroFailed,
     MicToggled,
@@ -66,11 +74,14 @@ from ayris.core.events import (
     OpenCommandRequested,
     OverlayToggleRequested,
     OverlayVisibilityRequested,
+    PipelineStateChanged,
     TranscriptReady,
+    TtsFinished,
     TtsStarted,
     WakeWordDetected,
 )
 from ayris.core.models import JsonObject, Profile
+from ayris.core.pipeline import mode_from_config
 from ayris.core.profile import ProfileSwitched
 from ayris.core.state import AssistantState, MicMode, StatusSnapshot
 from ayris.gui.dashboard import DialogView, SettingsLayer, ShowcasePanel
@@ -89,6 +100,7 @@ if TYPE_CHECKING:
     from ayris.core.pipeline import Pipeline
     from ayris.core.profile import ProfileManager
     from ayris.gui.obsidian.view import ObsidianView
+    from ayris.gui.qml.view import QmlView  # type: ignore[import-not-found]
 
 __all__ = ["MainWindow", "ShowWindowNativeEventFilter", "restored_geometry"]
 
@@ -96,6 +108,18 @@ _log = get_logger(__name__)
 
 _STATE_DEBOUNCE_MS = 500
 _WINDOWS_EVENT_TYPE: Final = b"windows_generic_MSG"
+_RESIZE_BORDER = 8
+_RESIZE_CORNER = 16
+_RESIZE_CURSORS: Final = {
+    Qt.Edge.LeftEdge: Qt.CursorShape.SizeHorCursor,
+    Qt.Edge.RightEdge: Qt.CursorShape.SizeHorCursor,
+    Qt.Edge.TopEdge: Qt.CursorShape.SizeVerCursor,
+    Qt.Edge.BottomEdge: Qt.CursorShape.SizeVerCursor,
+    Qt.Edge.TopEdge | Qt.Edge.LeftEdge: Qt.CursorShape.SizeFDiagCursor,
+    Qt.Edge.BottomEdge | Qt.Edge.RightEdge: Qt.CursorShape.SizeFDiagCursor,
+    Qt.Edge.TopEdge | Qt.Edge.RightEdge: Qt.CursorShape.SizeBDiagCursor,
+    Qt.Edge.BottomEdge | Qt.Edge.LeftEdge: Qt.CursorShape.SizeBDiagCursor,
+}
 
 #: Status line shown for each assistant state; SPEAKING keeps the spoken line.
 _STATE_STATUS: Final[dict[AssistantState, str]] = {
@@ -112,6 +136,23 @@ _ROLE_KIND: Final[dict[str, DialogKind]] = {
     "answer": DialogKind.ANSWER,
     "error": DialogKind.ERROR,
 }
+
+_SILENT_AGENT_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "UiInspect",
+        "WindowInspect",
+        "ListWindows",
+        "GetWindowList",
+        "WindowState",
+        "FocusWindow",
+        "OcrScreen",
+        "ScreenshotWindow",
+        "FindFiles",
+        "ListDir",
+        "ReadTextFile",
+        "NowPlaying",
+    }
+)
 
 
 class _NativeMessage(ctypes.Structure):
@@ -169,8 +210,93 @@ def restored_geometry(state: WindowConfig, screens: Iterable[QRect], primary: QR
     return fallback
 
 
+class _WindowResizeFrame(QWidget):
+    """Give the frameless window resize borders above the dashboard and WebEngine."""
+
+    def __init__(self, window: QWidget) -> None:
+        super().__init__(window)
+        self._window = window
+        self._drag_edges = Qt.Edge(0)
+        self._drag_origin = QPoint()
+        self._drag_geometry = QRect()
+        self.setMouseTracking(True)
+        self.setStyleSheet("background: transparent; border: none;")
+        self.setGeometry(window.rect())
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        border = _RESIZE_BORDER
+        outside = self.rect()
+        inside = outside.adjusted(border, border, -border, -border)
+        self.setMask(QRegion(outside).subtracted(QRegion(inside)))
+
+    def _edges_at(self, point: QPoint) -> Qt.Edge:
+        # Only the masked border receives mouse events. Extend corner targets along it.
+        edges = Qt.Edge(0)
+        if point.x() < _RESIZE_CORNER:
+            edges |= Qt.Edge.LeftEdge
+        elif point.x() >= self.width() - _RESIZE_CORNER:
+            edges |= Qt.Edge.RightEdge
+        if point.y() < _RESIZE_CORNER:
+            edges |= Qt.Edge.TopEdge
+        elif point.y() >= self.height() - _RESIZE_CORNER:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        edges = self._edges_at(event.position().toPoint())
+        if event.button() != Qt.MouseButton.LeftButton or not edges:
+            super().mousePressEvent(event)
+            return
+        self._drag_edges = edges
+        self._drag_origin = event.globalPosition().toPoint()
+        self._drag_geometry = self._window.geometry()
+        self.setCursor(_RESIZE_CURSORS[edges])
+        event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if not self._drag_edges or not event.buttons() & Qt.MouseButton.LeftButton:
+            self._drag_edges = Qt.Edge(0)
+            edges = self._edges_at(event.position().toPoint())
+            self.setCursor(_RESIZE_CURSORS.get(edges, Qt.CursorShape.ArrowCursor))
+            return
+
+        # Resize in Qt coordinates so the custom frame works without a Windows title bar.
+        delta = event.globalPosition().toPoint() - self._drag_origin
+        original = self._drag_geometry
+        edges = self._drag_edges
+        width, height = original.width(), original.height()
+        if edges & Qt.Edge.LeftEdge:
+            width -= delta.x()
+        elif edges & Qt.Edge.RightEdge:
+            width += delta.x()
+        if edges & Qt.Edge.TopEdge:
+            height -= delta.y()
+        elif edges & Qt.Edge.BottomEdge:
+            height += delta.y()
+
+        size = QSize(width, height).expandedTo(self._window.minimumSize())
+        size = size.boundedTo(self._window.maximumSize())
+        geometry = QRect(original.topLeft(), size)
+        if edges & Qt.Edge.LeftEdge:
+            geometry.moveRight(original.right())
+        if edges & Qt.Edge.TopEdge:
+            geometry.moveBottom(original.bottom())
+        self._window.setGeometry(geometry)
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_edges:
+            self._drag_edges = Qt.Edge(0)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class MainWindow(QMainWindow):
     """Frameless dashboard window; closing hides it, :meth:`exit` shuts down."""
+
+    _ym_status_updated = Signal(dict)
 
     def __init__(
         self,
@@ -181,6 +307,7 @@ class MainWindow(QMainWindow):
         bus: EventBus | None = None,
         timer_provider: TimerProvider | None = None,
         submit_text: Callable[[str], None] | None = None,
+        submit_chat_text: Callable[[str, str], None] | None = None,
         profiles: Callable[[], list[Profile]] | None = None,
         switch_profile: Callable[[Profile], object] | None = None,
         profile_manager: ProfileManager | None = None,
@@ -197,6 +324,7 @@ class MainWindow(QMainWindow):
         self._manager = manager or ConfigManager()
         self._bus = bus
         self._submit_text = submit_text
+        self._submit_chat_text = submit_chat_text
         self._profiles = profiles
         self._switch_profile = switch_profile
         self._profile_manager = profile_manager
@@ -205,16 +333,21 @@ class MainWindow(QMainWindow):
         self._allow_close = False
         self._fullscreen = False
         self._pending_fullscreen = False
+        self._windowed_geometry = QRect()
         self._restoring = True
         self._search_index = SettingsSearchIndex()
         self._unsubscribers: list[Callable[[], None]] = []
         # Last phrase printed from ``AssistantReplied``, so the ``TtsStarted``
         # that follows the same answer does not double the chat line.
-        self._last_reply = ""
-        self._obsidian_view: ObsidianView | None = None
+        self._last_reply = ("", "")
+        self._last_media_error = ""
+        self._ym_status_updated.connect(self._apply_ym_status, Qt.ConnectionType.QueuedConnection)
+        self._last_step_bubble: str | None = None
+        self._agent_request_id = ""
+        self._obsidian_view: ObsidianView | QmlView | None = None
         self._pipeline: Pipeline | None = None
         self._current_state = "idle"
-        self._current_mode_name = "hybrid"
+        self._current_mode_name = mode_from_config(self._manager.settings).value
         self._current_profile_name = "По умолчанию"
         self._wake_detections = 0
         self._wake_false_positives = 0
@@ -226,9 +359,20 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(__app_name__)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        backend = os.environ.get("AYRIS_GUI_BACKEND", "obsidian").lower()
+        self._use_modern = (
+            backend != "classic"
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and not os.environ.get("AYRIS_TEST_OFFSCREEN")
+            and QGuiApplication.platformName() != "offscreen"
+        )
+        if not self._use_modern:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
         self.setMinimumSize(theme.metric("window_min_width"), theme.metric("window_min_height"))
         self.setCentralWidget(self._build_central_widget(timer_provider))
+        self._resize_frame = _WindowResizeFrame(self)
 
         self._state_timer = QTimer(self)
         self._state_timer.setSingleShot(True)
@@ -287,20 +431,27 @@ class MainWindow(QMainWindow):
         if self._obsidian_view is not None:
             self._obsidian_view.set_status(text)
 
-    def add_message(self, role: DialogKind | str, text: str) -> None:
+    def add_message(self, role: DialogKind | str, text: str, request_id: str = "") -> None:
         if isinstance(role, DialogKind):
             kind = role
         else:
             kind = _ROLE_KIND.get(str(role), DialogKind.ANSWER)
         self._dialog.add_message(kind, text)
         if self._obsidian_view is not None:
-            self._obsidian_view.add_message(kind.value, text)
+            self._obsidian_view.add_message(kind.value, text, request_id)
 
-    def set_level(self, level: float) -> None:
+    def set_level(
+        self,
+        level: float,
+        *,
+        gate_db: float | None = None,
+        is_speech: bool = False,
+        vad_db: float | None = None,
+    ) -> None:
         rms = max(0.0, min(1.0, level))
         self._showcase.set_level(rms)
         if self._obsidian_view is not None:
-            self._obsidian_view.set_level(rms)
+            self._obsidian_view.set_level(rms, gate_db=gate_db, is_speech=is_speech, vad_db=vad_db)
 
     def set_mic(self, *, enabled: bool, mode: MicMode) -> None:
         self._mic_enabled = enabled
@@ -388,6 +539,8 @@ class MainWindow(QMainWindow):
             self.open_settings()
 
     def _on_settings_closed(self) -> None:
+        for page in self._pages.values():
+            page.flush_pending()
         # Restore the sphere hidden in open_settings, then return focus to input.
         self._showcase.set_sphere_visible(True)
         self._dialog.focus_command()
@@ -399,7 +552,7 @@ class MainWindow(QMainWindow):
         return self._fullscreen
 
     def toggle_fullscreen(self) -> None:
-        self.set_fullscreen(not self._fullscreen)
+        self.set_fullscreen(not self.isFullScreen())
 
     def set_fullscreen(self, active: bool) -> None:
         """Enter or leave full screen, flattening the frameless card's corners.
@@ -409,13 +562,17 @@ class MainWindow(QMainWindow):
         rounded corners. The panels and the root card drop their radius and
         border while full-screen, then restore them on the way back.
         """
-        if active == self._fullscreen:
+        if active == self.isFullScreen():
             return
+        if active:
+            self._windowed_geometry = self.normalGeometry()
         self._apply_fullscreen_chrome(active)
         if active:
             self.showFullScreen()
         else:
             self.showNormal()
+            if self._windowed_geometry.isValid():
+                self.setGeometry(self._windowed_geometry)
         # A deliberate toggle is worth persisting at once, not on the debounce.
         self._save_window_state()
 
@@ -427,22 +584,37 @@ class MainWindow(QMainWindow):
         self._dialog.set_flat(active)
         self._refresh_theme()
         if self._obsidian_view is not None:
-            active_js = "true" if active else "false"
-            js = (
-                f"document.body.classList.toggle('full', {active_js});"
-                f"const a=document.getElementById('app');"
-                f"if(a)a.classList.toggle('full', {active_js});"
+            self._obsidian_view.run_js(f"window.ayrisAPI?.setFullscreen?.({json.dumps(active)});")
+        if self._use_modern:
+            self._apply_dwm_corners()
+
+    def _apply_dwm_corners(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import byref, c_int
+
+            # 33 = DWMWA_WINDOW_CORNER_PREFERENCE: 1 = DWMWCP_DONOTROUND, 2 = DWMWCP_ROUND
+            val = c_int(1 if self._fullscreen else 2)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                int(self.winId()), 33, byref(val), ctypes.sizeof(val)
             )
-            self._obsidian_view.run_js(js)
+        except Exception:
+            pass
 
     # -- lifecycle ----------------------------------------------------------
 
     def exit(self) -> None:
         # Closing is accepted only during explicit application shutdown.
+        if self._allow_close:
+            return
         self._allow_close = True
         self._state_timer.stop()
         if hasattr(self, "_telemetry_timer"):
             self._telemetry_timer.stop()
+        for page in self._pages.values():
+            page.flush_pending()
         self._save_window_state()
         for unsubscribe in self._unsubscribers:
             unsubscribe()
@@ -452,6 +624,8 @@ class MainWindow(QMainWindow):
         self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        for page in self._pages.values():
+            page.flush_pending()
         self._save_window_state()
         if self._allow_close:
             event.accept()
@@ -466,6 +640,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._settings_layer.setGeometry(self._root.rect())
+        self._resize_frame.setGeometry(self.rect())
         self._schedule_state_save()
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
@@ -473,6 +648,8 @@ class MainWindow(QMainWindow):
         if self._pending_fullscreen and not self._fullscreen:
             self._pending_fullscreen = False
             self.set_fullscreen(True)
+        if self._use_modern:
+            self._apply_dwm_corners()
 
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -481,6 +658,12 @@ class MainWindow(QMainWindow):
         # keeps the full-screen intent so restoring from the taskbar returns to it.
         if event.type() == QEvent.Type.WindowStateChange:
             state = self.windowState()
+            non_windowed = (
+                Qt.WindowState.WindowMinimized
+                | Qt.WindowState.WindowMaximized
+                | Qt.WindowState.WindowFullScreen
+            )
+            self._resize_frame.setVisible(not (state & non_windowed))
             if state & Qt.WindowState.WindowMinimized:
                 return
             is_fullscreen = bool(state & Qt.WindowState.WindowFullScreen)
@@ -562,13 +745,7 @@ class MainWindow(QMainWindow):
         self._container.setStyleSheet("background: transparent; border: none;")
         self._container.addWidget(self._root)
 
-        use_obsidian = (
-            os.environ.get("AYRIS_GUI_BACKEND") == "obsidian"
-            and not os.environ.get("PYTEST_CURRENT_TEST")
-            and not os.environ.get("AYRIS_TEST_OFFSCREEN")
-            and QGuiApplication.platformName() != "offscreen"
-        )
-        if use_obsidian:
+        if self._use_modern:
             try:
                 from ayris.gui.obsidian.server import ensure_obsidian_server
                 from ayris.gui.obsidian.view import ObsidianView
@@ -580,6 +757,13 @@ class MainWindow(QMainWindow):
                 self._container.addWidget(self._obsidian_view)
                 self._container.setCurrentWidget(self._obsidian_view)
                 self._telemetry_timer.start()
+                self._update_telemetry()
+                try:
+                    from ayris.actions.media.ym_player import get_ym_player
+
+                    get_ym_player().add_listener(self._on_ym_status_update)
+                except Exception:
+                    pass
             except Exception:
                 _log.exception(
                     "Не удалось запустить ObsidianView, используется классический интерфейс"
@@ -625,6 +809,7 @@ class MainWindow(QMainWindow):
             return
         self._unsubscribers = [
             bus.subscribe(ModeChanged, self._on_mode),
+            bus.subscribe(PipelineStateChanged, self._on_pipeline_stage),
             bus.subscribe(AudioLevelChanged, self._on_level),
             bus.subscribe(MicToggled, self._on_mic),
             bus.subscribe(OnlineStatusChanged, self._on_online),
@@ -635,6 +820,7 @@ class MainWindow(QMainWindow):
             bus.subscribe(AgentStepFinished, self._on_agent_step_finished),
             bus.subscribe(AgentTurnFinished, self._on_agent_turn_finished),
             bus.subscribe(TtsStarted, self._on_answer),
+            bus.subscribe(TtsFinished, self._on_tts_finished),
             bus.subscribe(ActionFailed, self._on_action_failed),
             bus.subscribe(MacroFailed, self._on_macro_failed),
             bus.subscribe(OverlayToggleRequested, self._on_toggle_visibility),
@@ -642,12 +828,17 @@ class MainWindow(QMainWindow):
             bus.subscribe(OpenCommandRequested, self._on_open_command),
             bus.subscribe(ConfigChanged, self._on_config_changed),
             bus.subscribe(WakeWordDetected, self._on_wake_detected),
+            bus.subscribe(CancelRequested, self._on_cancel_requested),
         ]
 
     def _on_config_changed(self, event: ConfigChanged) -> None:
         """Reflect a live «Панель / Сфера» edit in the running window."""
         from ayris.audio.endpoint_runtime import ENDPOINT_PATHS, endpoint_values
 
+        if event.touches("ai"):
+            self._current_mode_name = mode_from_config(event.settings).value
+            if self._obsidian_view is not None:
+                self._obsidian_view.set_mode(self._current_mode_name)
         if self._obsidian_view is not None and ENDPOINT_PATHS.intersection(event.diff.paths):
             values = endpoint_values(event.settings.voice.audio_input)
             self._obsidian_view.run_js(f"window.syncEndpointFromConfig?.({json.dumps(values)});")
@@ -659,18 +850,25 @@ class MainWindow(QMainWindow):
             self._apply_theme_follow(overlay.follow_system_theme)
 
     def _on_mode(self, event: ModeChanged) -> None:
-        self._current_mode_name = (
-            event.mic_mode.value if hasattr(event.mic_mode, "value") else str(event.mic_mode)
-        )
-        self.set_state(event.state.value)
+        if not self._accept_conversation_event(event):
+            return
+        self._set_conversation_state(event.state)
         self.set_mic(enabled=self._current_mic_enabled(), mode=event.mic_mode)
-        if self._obsidian_view is not None:
-            self._obsidian_view.set_mode(self._current_mode_name)
         if event.state is AssistantState.ERROR and event.detail:
             self.set_status(event.detail)
 
     def _on_level(self, event: AudioLevelChanged) -> None:
-        self.set_level(event.rms)
+        self.set_level(
+            event.rms, gate_db=event.gate_db, is_speech=event.is_speech, vad_db=event.vad_db
+        )
+
+    def _on_pipeline_stage(self, event: PipelineStateChanged) -> None:
+        if (
+            self._obsidian_view is not None
+            and self._accept_conversation_event(event)
+            and event.state.value in {"listening", "understanding"}
+        ):
+            self._obsidian_view.bind_voice_request(event.session_id)
 
     def _on_mic(self, event: MicToggled) -> None:
         mode = event.mic_mode if event.mic_mode is not None else MicMode.HYBRID
@@ -685,8 +883,10 @@ class MainWindow(QMainWindow):
         self._reload_profiles()
 
     def _on_transcript(self, event: TranscriptReady) -> None:
+        if not self._accept_conversation_event(event):
+            return
         if event.is_final and self._show_transcript():
-            self.add_message(DialogKind.HEARD, event.text)
+            self.add_message(DialogKind.HEARD, event.text, event.scope.session_id)
 
     def _on_reply(self, event: AssistantReplied) -> None:
         """Print what Ayris has to say, whether or not it will be spoken.
@@ -695,31 +895,68 @@ class MainWindow(QMainWindow):
         chat no longer depends on a working voice — and failures reach the window
         at all, which they never did while the only channel was the speakers.
         """
-        self._last_reply = event.text
+        if not self._accept_conversation_event(event):
+            return
+        request_id = event.scope.session_id
+        self._last_reply = (request_id, event.text)
         if event.failed:
             if self._show_errors():
-                self.add_message(DialogKind.ERROR, event.text)
+                self.add_message(DialogKind.ERROR, event.text, request_id)
         elif self._show_answers():
-            self.add_message(DialogKind.ANSWER, event.text)
+            self.add_message(DialogKind.ANSWER, event.text, request_id)
         self.set_status(event.text)
+        if not event.spoken:
+            self._set_conversation_state("idle")
 
     def _on_agent_step_started(self, event: AgentStepStarted) -> None:
-        """Live line as the agent reaches for a tool, muted and one per step."""
-        if self._show_answers():
-            self.add_message(DialogKind.STEP, f"→ {event.tool}{self._fmt_args(event.args_preview)}")
+        """Update live status line as agent reaches for a tool without spamming chat bubbles."""
+        if not self._accept_conversation_event(event):
+            return
+        self._agent_request_id = event.scope.session_id
+        self.set_status(f"Выполняю: {event.tool}...")
 
     def _on_agent_step_finished(self, event: AgentStepFinished) -> None:
+        if not self._accept_conversation_event(event):
+            return
         if not self._show_answers():
             return
-        mark = "✓" if event.ok else "✗"
-        tail = f" {event.result_preview}" if event.result_preview else ""
-        self.add_message(DialogKind.STEP, f"   {mark}{tail}")
+        if event.tool in _SILENT_AGENT_TOOLS:
+            # Internal inspection/reading tool: don't clutter the user chat
+            return
+        if not event.ok:
+            # Итог запроса придёт через AssistantReplied.
+            return
+        msg = self._format_clean_step(event.tool, event.ok, event.result_preview)
+        if msg == self._last_step_bubble:
+            return
+        self._last_step_bubble = msg
+        self.add_message(DialogKind.STEP, msg, event.scope.session_id)
 
     def _on_agent_turn_finished(self, event: AgentTurnFinished) -> None:
+        if not self._accept_conversation_event(event):
+            return
+        self._last_step_bubble = None
+        self._agent_request_id = ""
         # The final answer is printed by :class:`AssistantReplied`; printing
         # ``answer`` here too would double it. Only a quiet note on a cut-off run.
         if event.stop_reason == "max_steps":
             self.set_status("Остановилась: достигнут предел шагов агента.")
+
+    @staticmethod
+    def _format_clean_step(tool: str, ok: bool, result_preview: str) -> str:
+        """Produce a clean, user-friendly single-line description of an agent action."""
+        mark = "✓" if ok else "✗"
+        if not result_preview:
+            return f"{mark} {tool}"
+        first_line = result_preview.split("\n")[0].strip()
+        clean = re.sub(r"\.\s*\d+\s*$", "", first_line)
+        clean = re.sub(r"\.\s*(?:True|False|None)\b", "", clean)
+        clean = re.sub(r"\s*\{.*?$", "", clean)
+        clean = re.sub(r"\s*\[.*?$", "", clean)
+        clean = clean.strip().rstrip(".")
+        if not clean:
+            clean = tool
+        return f"{mark} {clean}"
 
     @staticmethod
     def _fmt_args(args: JsonObject) -> str:
@@ -732,24 +969,59 @@ class MainWindow(QMainWindow):
         return f" ({joined})"
 
     def _on_answer(self, event: TtsStarted) -> None:
+        if not self._accept_conversation_event(event):
+            return
+        self._set_conversation_state("speaking")
         # Anything the pipeline answers is already on screen from
         # :class:`AssistantReplied`; printing it again on the echo would double
         # every line. What is left here is speech that belongs to no session —
         # the «скажи» action, a voice sample — which still deserves a line.
-        if event.text and event.text == self._last_reply:
+        request_id = event.scope.session_id
+        if event.text and (request_id, event.text) == self._last_reply:
             self.set_status(event.text)
             return
         if self._show_answers():
-            self.add_message(DialogKind.ANSWER, event.text)
+            self.add_message(DialogKind.ANSWER, event.text, request_id)
         self.set_status(event.text)
 
+    def _accept_conversation_event(self, event: Event) -> bool:
+        """Поздняя реплика не меняет текущий диалог; глобальные события совместимы."""
+        return (
+            self._pipeline is None
+            or not event.scope.active
+            or event.scope == self._pipeline.latest_scope
+        )
+
+    def _set_conversation_state(self, fallback: AssistantState | str) -> None:
+        self.set_state(self._pipeline.visual_state if self._pipeline is not None else fallback)
+
+    def _on_tts_finished(self, event: TtsFinished) -> None:
+        if self._accept_conversation_event(event):
+            self._set_conversation_state("idle")
+
+    def _on_cancel_requested(self, event: CancelRequested) -> None:
+        if self._accept_conversation_event(event):
+            self._set_conversation_state("idle")
+
     def _on_action_failed(self, event: ActionFailed) -> None:
+        if not self._accept_conversation_event(event):
+            return
+        if event.scope.active and event.scope.session_id == self._agent_request_id:
+            return
         if self._show_errors():
-            self.add_message(DialogKind.ERROR, event.user_message or event.error)
+            self.add_message(
+                DialogKind.ERROR, event.user_message or event.error, event.scope.session_id
+            )
+        self._set_conversation_state("idle")
 
     def _on_macro_failed(self, event: MacroFailed) -> None:
+        if not self._accept_conversation_event(event):
+            return
         if self._show_errors():
-            self.add_message(DialogKind.ERROR, event.user_message or event.error)
+            self.add_message(
+                DialogKind.ERROR, event.user_message or event.error, event.scope.session_id
+            )
+        self._set_conversation_state("idle")
 
     def _on_toggle_visibility(self, _event: OverlayToggleRequested) -> None:
         if self.isVisible():
@@ -775,10 +1047,24 @@ class MainWindow(QMainWindow):
 
     # -- interaction --------------------------------------------------------
 
-    def _on_command(self, text: str) -> None:
-        self.add_message(DialogKind.HEARD, text)
-        if self._submit_text is not None:
+    def _on_command(self, text: str, request_id: str = "") -> None:
+        _log.info("Получена текстовая команда: %s", text)
+        self._set_conversation_state("thinking")
+        self._dialog.add_message(DialogKind.HEARD, text)
+        if request_id and self._submit_chat_text is not None:
+            self._submit_chat_text(text, request_id)
+        elif self._submit_text is not None:
             self._submit_text(text)
+
+    def cancel_current_action(self) -> None:
+        """Cancel current session, speech, macros, and reset UI state."""
+        _log.info("Отмена текущего действия по запросу пользователя")
+        if self._bus is not None:
+            self._bus.publish(CancelRequested(reason="user"))
+        if self._pipeline is not None:
+            with contextlib.suppress(Exception):
+                self._pipeline.cancel(reason="user")
+        self._set_conversation_state("idle")
 
     def _on_voice(self) -> None:
         if self._bus is not None:
@@ -808,6 +1094,8 @@ class MainWindow(QMainWindow):
     def _on_wake_reset(self) -> None:
         self._wake_detections = 0
         self._wake_false_positives = 0
+        self._last_wake_phrase = ""
+        self._last_wake_confidence = 0.0
         if self._obsidian_view is not None:
             self._obsidian_view.on_wake_detected("", 0.0, 0, 0)
 
@@ -907,17 +1195,76 @@ class MainWindow(QMainWindow):
             if self._obsidian_view is not None:
                 self._obsidian_view.set_profiles([p.name for p in profs])
 
+    def _on_ym_status_update(self, st: dict[str, Any]) -> None:
+        """Deliver worker notifications to the Qt UI thread."""
+        self._ym_status_updated.emit(dict(st))
+
+    # The pinned PySide6 stub accepts only unary callables, including self.
+    @Slot(dict)  # type: ignore[arg-type]
+    def _apply_ym_status(self, st: dict[str, Any]) -> None:
+        error = str(st.get("error", ""))
+        if error and error != self._last_media_error:
+            self.add_message(DialogKind.ERROR, error)
+        self._last_media_error = error
+        if self._obsidian_view is not None:
+            self._obsidian_view.set_media(
+                title=str(st.get("title", "")),
+                artist=str(st.get("artist", "")),
+                pos_s=float(st.get("position_s", 0.0)),
+                dur_s=float(st.get("duration_s", 0.0)),
+                playing=bool(st.get("playing", False)),
+                has_media=bool(st.get("has_media", False)),
+                cover_url=str(st.get("cover_url", "")),
+            )
+
     def _update_telemetry(self) -> None:
         if self._obsidian_view is None:
             return
         try:
-            import psutil
+            from ayris.utils.telemetry import collect_telemetry
 
-            cpu = int(psutil.cpu_percent())
-            ram = int(psutil.virtual_memory().percent)
-            self._obsidian_view.set_telemetry(cpu, ram, 0)
+            snap = collect_telemetry()
+            self._obsidian_view.set_telemetry(
+                snap.app_cpu,
+                snap.app_ram_mb,
+                snap.gpu,
+                snap.sys_cpu,
+                snap.sys_ram,
+                snap.sys_ram_used_gb,
+                snap.sys_ram_total_gb,
+            )
+
+            try:
+                from ayris.actions.media.ym_player import get_ym_player
+
+                ym = get_ym_player()
+                if ym.has_current_track:
+                    st = ym.get_status()
+                    self._obsidian_view.set_media(
+                        title=st["title"],
+                        artist=st["artist"],
+                        pos_s=float(st["position_s"]),
+                        dur_s=float(st["duration_s"]),
+                        playing=bool(st["playing"]),
+                        has_media=bool(st["has_media"]),
+                        cover_url=str(st.get("cover_url", "")),
+                    )
+                    return
+            except Exception:
+                pass
+
+            # In this app session, the widget only reflects music started via Ayris (YMPlayer).
+            # External OS sounds / other applications are not captured here.
+            self._obsidian_view.set_media(
+                title="",
+                artist="",
+                pos_s=0.0,
+                dur_s=0.0,
+                playing=False,
+                has_media=False,
+            )
         except Exception:
-            pass
+            _log.debug("Telemetry/media update failed", exc_info=True)
 
     def _start_system_move(self) -> None:
         handle = self.windowHandle()
@@ -1021,10 +1368,8 @@ class MainWindow(QMainWindow):
             "window.section": self._current_section,
             "window.fullscreen": self._fullscreen,
         }
-        # A full screen has no meaningful position or size to remember; keep the
-        # last normal geometry so leaving full screen returns to it.
-        if not self._fullscreen:
-            geometry = self.normalGeometry()
+        geometry = self._windowed_geometry if self._fullscreen else self.normalGeometry()
+        if geometry.isValid():
             values.update(
                 {
                     "window.x": geometry.x(),

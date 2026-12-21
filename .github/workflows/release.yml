@@ -98,6 +98,29 @@ jobs:
           python -c "from pathlib import Path; from build.portable_spec import make_portable; make_portable(Path('dist/ayris-portable'))"
           Compress-Archive -Path dist/ayris-portable -DestinationPath "ayris-$v-windows-x64-portable.zip" -Force
 
+      - name: Проверить Obsidian из распакованного portable ZIP
+        shell: pwsh
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP "Проверка Ayris portable"
+          Expand-Archive "ayris-$env:AYRIS_VERSION-windows-x64-portable.zip" $destination
+          $portable = Join-Path $destination "ayris-portable"
+          $exe = Join-Path $portable "ayris.exe"
+          $report = Join-Path $portable "obsidian-smoke.json"
+          $env:QTWEBENGINE_CHROMIUM_FLAGS = "--use-angle=swiftshader --enable-unsafe-swiftshader --enable-logging=stderr"
+          $process = Start-Process -FilePath $exe -ArgumentList "--obsidian-self-test obsidian-smoke.json" -WorkingDirectory $portable -WindowStyle Hidden -PassThru
+          if (-not $process.WaitForExit(60000)) {
+            $process.Kill()
+            throw "Проверка Obsidian не завершилась за 60 секунд"
+          }
+          if (-not (Test-Path -LiteralPath $report)) {
+            throw "QtWebEngine не создал отчёт. Код выхода $($process.ExitCode)"
+          }
+          $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($process.ExitCode -ne 0 -or -not $result.ok) {
+            throw "Obsidian не запустился. $($result.detail)"
+          }
+          Write-Host "Obsidian, икосаэдр и сфера загружены из portable ZIP"
+
       - name: Выгрузить сборку в артефакты
         # Артефакт делаем всегда — так workflow_dispatch без тега тоже даёт
         # скачиваемые zip и отчёт о размере, а не только релизный путь.

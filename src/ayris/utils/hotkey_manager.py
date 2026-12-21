@@ -177,6 +177,17 @@ class HotkeyManager:
         result.update(self._registration_errors)
         return result
 
+    def registered_hotkey(self, action: str) -> Hotkey | None:
+        """Return the shortcut accepted by the backend for a system action."""
+        return next(
+            (
+                binding.hotkey
+                for binding in self._bindings.copy().values()
+                if binding.action == action
+            ),
+            None,
+        )
+
     @property
     def registration_errors(self) -> Mapping[str, str]:
         """Canonical combos the OS refused us, mapped to the reason to show.

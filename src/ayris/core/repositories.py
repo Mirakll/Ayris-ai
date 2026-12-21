@@ -22,6 +22,7 @@ calls in a transaction of its own and still get all-or-nothing behaviour.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -55,6 +56,7 @@ from ayris.core.models import (
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
+    from ayris.core.config import PrivacyConfig
     from ayris.core.database import Database
     from ayris.core.paths import ModelKind
 
@@ -959,6 +961,28 @@ class HistoryRepository(_Repository):
 # ----------------------------------------------------------------------
 
 
+def _redact_audit_value(value: object) -> object:
+    """Mask leaves before JSON encoding so a numeric match cannot break the row."""
+    from ayris.utils.logger import SECRET_PLACEHOLDER
+    from ayris.utils.redaction import redact_text
+
+    if isinstance(value, str):
+        return redact_text(value)
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int | float):
+        text = json.dumps(value)
+        return value if redact_text(text) == text else SECRET_PLACEHOLDER
+    if isinstance(value, dict):
+        return {
+            redact_text(key if isinstance(key, str) else json.dumps(key)): _redact_audit_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [_redact_audit_value(item) for item in value]
+    return value
+
+
 class AuditRepository(_Repository):
     """Security journal: what ran, with which rights."""
 
@@ -968,8 +992,6 @@ class AuditRepository(_Repository):
     )
 
     def add(self, entry: AuditEntry) -> AuditEntry:
-        from ayris.utils.redaction import redact_text
-
         ts = entry.ts if entry.ts is not None else utc_now()
         entry_id = self._db.insert(
             """
@@ -981,7 +1003,7 @@ class AuditRepository(_Repository):
             (
                 to_db_timestamp(ts),
                 entry.command_name,
-                redact_text(dump_json(entry.params)),
+                dump_json(_redact_audit_value(entry.params)),
                 str(entry.result),
                 int(entry.require_admin),
                 int(entry.elevated),
@@ -1613,6 +1635,15 @@ class CleanupReport:
 
 class MaintenanceRepository(_Repository):
     """Retention, cleanup and backup — the Privacy tab's engine room."""
+
+    def apply_privacy_retention(self, privacy: PrivacyConfig) -> int:
+        """Apply the same saved rules for startup and both settings interfaces."""
+        return self.apply_retention(
+            history_days=privacy.retention_history_days,
+            history_limit=privacy.history_limit,
+            clipboard_days=privacy.retention_clipboard_days,
+            audit_days=privacy.retention_audit_days,
+        )
 
     def apply_retention(
         self,

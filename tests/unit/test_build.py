@@ -136,9 +136,16 @@ def test_pyside6_plugin_and_qt_plugins_enabled(options: BuildOptions) -> None:
 
 @pytest.mark.unit
 def test_resources_are_shipped_beside_exe(options: BuildOptions) -> None:
-    data_dirs = [a for a in nuitka_arguments(options) if a.startswith("--include-data-dir=")]
-    assert len(data_dirs) == 1
-    assert data_dirs[0].endswith("=resources"), data_dirs[0]
+    args = nuitka_arguments(options)
+    for relative in ("resources", "design/mockups/redesign/sphere/vendor"):
+        assert f"--include-data-dir={options.project_root / relative}={relative}" in args
+    for page in (
+        "redesign2/2c-obsidian-chat.html",
+        "redesign2/_icosa-app.html",
+        "home/_sphere.html",
+    ):
+        relative = f"design/mockups/{page}"
+        assert f"--include-data-files={options.project_root / relative}={relative}" in args
 
 
 @pytest.mark.unit

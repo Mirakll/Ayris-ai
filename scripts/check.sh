@@ -164,7 +164,9 @@ if ((${#OUTSIDE[@]})); then
     )")
     # black и mypy принимают не список путей, а регулярное выражение поверх
     # пути. Разделитель делаем любым: у mypy он зависит от платформы.
-    rx=$(printf '%s\n' "${OUTSIDE[@]}" | sed -e 's/\./\\./g' -e 's#/#[/\\\\]#g' | paste -sd'|' -)
+    rx=$(printf '%s\n' "${OUTSIDE[@]}" | sed -e 's/\./\\./g' -e 's#/#[/\\\\]#g')
+    # Минимальный Git Bash (например, встроенный в Codex) не содержит paste.
+    rx=${rx//$'\n'/|}
     BLACK_X=(--extend-exclude "$rx")
     MYPY_X=(--exclude "$rx")
     for f in "${OUTSIDE[@]}"; do
@@ -345,6 +347,9 @@ TOTAL=$(($(date +%s) - STARTED))
 # Сам скрипт весов не качает: он ходит на huggingface за faster-whisper при
 # каждом запуске и стоит полторы минуты, а в CI эти тесты идут отдельным джобом.
 if ((RUN_TESTS)) && ((FULL)); then
+    if [[ ${AYRIS_TEST_MICROPHONE:-} == 0 ]]; then
+        echo "не проверено здесь: AYRIS_TEST_MICROPHONE=0 — запись с микрофона явно отключена"
+    fi
     if [[ ${AYRIS_TEST_SPEAKERS:-} != 1 ]]; then
         echo "не проверено здесь: колонки явно отключены — включить:"
         echo "  AYRIS_TEST_SPEAKERS=1 scripts/check.sh   # будет короткий писк"

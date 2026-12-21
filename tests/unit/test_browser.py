@@ -39,12 +39,15 @@ Groups:
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from ayris.actions.registry import ActionRegistry
 from ayris.actions.system.app_index import AppCandidate, AppNotFound, IndexedApp, IndexSource
 from ayris.actions.system.browser import (
     BROWSER_FLAGS,
@@ -536,6 +539,59 @@ class TestOpenURL:
 class TestSearchWeb:
     """The search action: a phrase in, a URL opened."""
 
+    @pytest.mark.parametrize(
+        ("provider", "host", "path", "parameter"),
+        [
+            ("google", "www.google.com", "/search", "q"),
+            ("yandex", "yandex.ru", "/images/search", "text"),
+            ("duckduckgo", "duckduckgo.com", "/", "q"),
+        ],
+    )
+    def test_images_open_image_results_with_query_escaped_once(
+        self, opener: RecordingOpener, provider: str, host: str, path: str, parameter: str
+    ) -> None:
+        query = "кот + пёс & 50% #фото"
+        result = SearchWeb().run(SearchWeb.Params(query=query, provider=provider, mode="images"))
+        url = urlparse(opener.last.url)
+        params = parse_qs(url.query)
+        assert result.ok and result.data["mode"] == "images"
+        assert url.hostname == host and url.path == path
+        assert params[parameter] == [query]
+        if provider == "google":
+            assert params["tbm"] == ["isch"]
+        elif provider == "duckduckgo":
+            assert params["ia"] == ["images"]
+        assert not url.fragment
+
+    @pytest.mark.parametrize("action", [OpenURL, SearchWeb])
+    def test_cancel_during_browser_resolution_never_opens_a_late_window(
+        self,
+        action: type,
+        index: FakeIndex,
+        opener: RecordingOpener,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        stopped = [False]
+        resolve = index.resolve
+
+        def resolve_then_cancel(phrase: str) -> AppCandidate:
+            candidate = resolve(phrase)
+            stopped[0] = True
+            return candidate
+
+        monkeypatch.setattr(index, "resolve", resolve_then_cancel)
+        registry = ActionRegistry(audit_enabled=lambda: False)
+        registry.add(action)
+        params = {"url": "example.com"} if action is OpenURL else {"query": "коты"}
+        try:
+            with pytest.raises(ActionError):
+                registry.execute(
+                    action.meta.name, {**params, "browser": "хром"}, cancel=lambda: stopped[0]
+                )
+            assert not opener.requests
+        finally:
+            registry.shutdown()
+
     def test_default_provider(self, opener: RecordingOpener) -> None:
         """«найди погоду» goes to the configured engine."""
         result = SearchWeb().run(SearchWeb.Params(query="погода"))
@@ -575,6 +631,10 @@ class TestSearchWeb:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="открывает настоящий браузер")
+@pytest.mark.skipif(
+    os.environ.get("AYRIS_TEST_DESKTOP") != "1",
+    reason="Нужен AYRIS_TEST_DESKTOP=1: тест меняет реальный рабочий стол",
+)
 class TestRealBrowser:
     """The one inch of this that cannot be checked anywhere else.
 

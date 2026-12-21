@@ -59,6 +59,8 @@ from __future__ import annotations
 
 import logging
 import sys
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -103,6 +105,7 @@ from ayris.actions.system.desktops import (
 )
 from ayris.actions.system.windows import (
     MAX_LISTED,
+    CloseWindow,
     FocusOutcome,
     FocusStep,
     FocusWindow,
@@ -123,7 +126,7 @@ from ayris.actions.system.windows import (
     set_window_backend,
     snap_rect,
 )
-from ayris.core.errors import ActionError, ActionUnavailable
+from ayris.core.errors import ActionError, ActionTimeout, ActionUnavailable
 from ayris.nlu.apps import DEFAULT_ALIAS_THRESHOLD, load_apps
 from ayris.utils import winapi
 from ayris.utils.logger import ROOT_LOGGER_NAME
@@ -134,6 +137,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from ayris.actions.result import ActionResult
+    from ayris.actions.system.windows import WindowBackend
 
 pytestmark = pytest.mark.unit
 
@@ -526,6 +530,7 @@ class TestWindowRecord:
             "monitor": 2,
             "placement": "maximized",
             "foreground": False,
+            "visible": True,
             "rect": {"left": 1920, "top": 0, "width": 1920, "height": 1080},
         }
 
@@ -707,7 +712,7 @@ class TestFocusLadder:
         assert outcome.step is FocusStep.ALREADY
         assert outcome.attempts == 0
         assert outcome.ok
-        assert backend.calls == []
+        assert all(call == "describe" for call in backend.calls)
 
     def test_a_minimized_window_in_front_is_still_restored(self) -> None:
         """Windows keeps the foreground handle on a window it has just iconified,
@@ -728,7 +733,7 @@ class TestFocusLadder:
         outcome = focus_window(TELEGRAM, backend=backend)
         assert outcome.step is FocusStep.DIRECT
         assert outcome.attempts == 1
-        assert backend.calls == ["set_foreground"]
+        assert [call for call in backend.calls if call != "describe"] == ["set_foreground"]
 
     def test_the_second_rung_attaches_the_input_queue(self) -> None:
         """The thread asked about is the one holding the foreground, not ours."""
@@ -769,7 +774,7 @@ class TestFocusLadder:
         """The order is the contract: each step is uglier than the one before it."""
         backend = FakeWindows(grant_after=None)
         focus_window(TELEGRAM, backend=backend)
-        assert backend.calls == [
+        assert [call for call in backend.calls if call != "describe"] == [
             "set_foreground",
             "thread_of",
             "attach",
@@ -1037,6 +1042,273 @@ class TestFocusWindowAction:
         assert result.value == CHROME
 
 
+class TestAddressedWindows:
+    """У выбранного окна проверяется пара HWND/PID перед каждым эффектом."""
+
+    def test_focus_targets_second_window_of_the_same_process(
+        self, windows_backend: FakeWindows
+    ) -> None:
+        result = FocusWindow().run(FocusWindow.Params(hwnd=CHROME_DOCS.hwnd, pid=CHROME_DOCS.pid))
+        assert result.ok and result.data["verified"] is True
+        assert windows_backend.foreground() == CHROME_DOCS.hwnd
+        assert result.data["hwnd"] == CHROME_DOCS.hwnd
+        assert result.data["pid"] == CHROME_DOCS.pid
+        assert result.data["title"] == CHROME_DOCS.title
+        assert result.data["process"] == CHROME_DOCS.process
+        assert "list_windows" not in windows_backend.calls
+
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_focus_refuses_missing_or_reused_handle(
+        self, windows_backend: FakeWindows, missing: bool
+    ) -> None:
+        windows_backend.records = [] if missing else [replace(TELEGRAM, pid=TELEGRAM.pid + 1)]
+        with pytest.raises(WindowNotFound):
+            FocusWindow().run(FocusWindow.Params(hwnd=TELEGRAM.hwnd, pid=TELEGRAM.pid))
+        assert windows_backend.shown == []
+        assert windows_backend.set_foreground_calls == 0
+
+    def test_focus_cancelled_before_effect(
+        self, windows_backend: FakeWindows, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def cancelled() -> None:
+            raise ActionTimeout("cancelled before focusing")
+
+        monkeypatch.setattr("ayris.actions.system.windows.check_action_active", cancelled)
+        with pytest.raises(ActionTimeout):
+            FocusWindow().run(FocusWindow.Params(hwnd=CODE.hwnd, pid=CODE.pid))
+        assert windows_backend.shown == []
+        assert windows_backend.set_foreground_calls == 0
+
+    def test_focus_cancellation_detaches_borrowed_input_queue(
+        self, windows_backend: FakeWindows, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        windows_backend.grant_after = None
+        state = SimpleNamespace(cancelled=False)
+        original_attach = windows_backend.attach
+
+        def attach(thread_id: int, *, attach: bool) -> bool:
+            ok = original_attach(thread_id, attach=attach)
+            if attach:
+                state.cancelled = True
+            return ok
+
+        def check() -> None:
+            if state.cancelled:
+                raise ActionTimeout("cancelled after attaching input queue")
+
+        monkeypatch.setattr(windows_backend, "attach", attach)
+        monkeypatch.setattr("ayris.actions.system.windows.check_action_active", check)
+        with pytest.raises(ActionTimeout):
+            FocusWindow().run(FocusWindow.Params(hwnd=TELEGRAM.hwnd, pid=TELEGRAM.pid))
+        assert windows_backend.attached == [(CHROME.hwnd * 10, True), (CHROME.hwnd * 10, False)]
+        assert windows_backend.set_foreground_calls == 1
+        assert windows_backend.alt_taps == 0
+        assert windows_backend.raised == []
+
+    def test_focus_rechecks_identity_after_set_foreground(
+        self, windows_backend: FakeWindows, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        original = windows_backend.set_foreground
+
+        def reused(hwnd: int) -> bool:
+            ok = original(hwnd)
+            windows_backend.records = [replace(TELEGRAM, pid=9999)]
+            return ok
+
+        monkeypatch.setattr(windows_backend, "set_foreground", reused)
+        with pytest.raises(WindowNotFound):
+            FocusWindow().run(FocusWindow.Params(hwnd=TELEGRAM.hwnd, pid=TELEGRAM.pid))
+        assert windows_backend.set_foreground_calls == 1
+        assert windows_backend.attached == []
+
+    def test_focus_verifies_foreground_after_detaching(
+        self, windows_backend: FakeWindows, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        windows_backend.grant_after = 2
+        original = windows_backend.attach
+
+        def detach_changes_foreground(thread_id: int, *, attach: bool) -> bool:
+            ok = original(thread_id, attach=attach)
+            if not attach:
+                windows_backend._foreground = CODE.hwnd
+            return ok
+
+        monkeypatch.setattr(windows_backend, "attach", detach_changes_foreground)
+        with pytest.raises(WindowNotFound):
+            FocusWindow().run(FocusWindow.Params(hwnd=TELEGRAM.hwnd, pid=TELEGRAM.pid))
+
+    @pytest.mark.parametrize("params", [{"hwnd": 100}, {"pid": 200}])
+    def test_focus_requires_both_parts_of_identity(self, params: dict[str, int]) -> None:
+        with pytest.raises(ValidationError):
+            FocusWindow.Params(**params)
+
+    @pytest.mark.parametrize("bind_foreground", [False, True])
+    def test_close_only_selected_window_and_never_terminates(
+        self,
+        windows_backend: FakeWindows,
+        launcher: FakeLauncher,
+        monkeypatch: pytest.MonkeyPatch,
+        bind_foreground: bool,
+    ) -> None:
+        def close(hwnd: int) -> bool:
+            launcher.closed.append(hwnd)
+            windows_backend.records = [r for r in windows_backend.records if r.hwnd != hwnd]
+            return True
+
+        monkeypatch.setattr(launcher, "close_window", close)
+        result = CloseWindow().run(
+            CloseWindow.Params(
+                hwnd=CHROME_DOCS.hwnd,
+                pid=CHROME_DOCS.pid,
+                expected_foreground_hwnd=CHROME.hwnd if bind_foreground else 0,
+                expected_foreground_pid=CHROME.pid if bind_foreground else 0,
+                timeout_ms=0,
+            )
+        )
+        assert CloseWindow.meta.is_dangerous
+        assert result.ok and result.data["closed"] and result.data["verified"]
+        assert launcher.closed == [CHROME_DOCS.hwnd]
+        assert CHROME in windows_backend.records
+        assert launcher.terminated == []
+
+    def test_close_save_dialog_is_not_reported_as_success(
+        self, windows_backend: FakeWindows, launcher: FakeLauncher
+    ) -> None:
+        result = CloseWindow().run(
+            CloseWindow.Params(hwnd=CHROME_DOCS.hwnd, pid=CHROME_DOCS.pid, timeout_ms=0)
+        )
+        assert not result.ok
+        assert result.data["verified"] is False and result.data["closed"] is False
+        assert "сохранить" in result.message_ru
+        assert launcher.closed == [CHROME_DOCS.hwnd]
+        assert launcher.terminated == []
+
+    def test_close_accepts_reuse_only_after_original_was_closed(
+        self,
+        windows_backend: FakeWindows,
+        launcher: FakeLauncher,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        replacement = replace(TELEGRAM, pid=9999)
+
+        def close(hwnd: int) -> bool:
+            launcher.closed.append(hwnd)
+            windows_backend.records = [replacement]
+            return True
+
+        monkeypatch.setattr(launcher, "close_window", close)
+        result = CloseWindow().run(
+            CloseWindow.Params(hwnd=TELEGRAM.hwnd, pid=TELEGRAM.pid, timeout_ms=0)
+        )
+        assert result.ok and result.data["closed"]
+        assert launcher.closed == [TELEGRAM.hwnd]
+        assert windows_backend.records == [replacement]
+        assert launcher.terminated == []
+
+    @pytest.mark.parametrize("changed", ["pid", "foreground"])
+    def test_close_refuses_stale_context_without_sending_wm_close(
+        self, windows_backend: FakeWindows, launcher: FakeLauncher, changed: str
+    ) -> None:
+        if changed == "pid":
+            windows_backend.records = [replace(CHROME, pid=9999)]
+        else:
+            windows_backend._foreground = TELEGRAM.hwnd
+        with pytest.raises(WindowNotFound):
+            CloseWindow().run(
+                CloseWindow.Params(hwnd=CHROME.hwnd, pid=CHROME.pid, require_foreground=True)
+            )
+        assert launcher.closed == []
+        assert launcher.terminated == []
+
+    def test_close_cancellation_after_validation_prevents_wm_close(
+        self,
+        windows_backend: FakeWindows,
+        launcher: FakeLauncher,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        state = SimpleNamespace(cancelled=False)
+        original = windows_backend.describe
+
+        def describe(hwnd: int) -> WindowRecord | None:
+            current = original(hwnd)
+            state.cancelled = True
+            return current
+
+        def check() -> None:
+            if state.cancelled:
+                raise ActionTimeout("cancelled while validating target")
+
+        monkeypatch.setattr(windows_backend, "describe", describe)
+        monkeypatch.setattr("ayris.actions.system.windows.check_action_active", check)
+        with pytest.raises(ActionTimeout):
+            CloseWindow().run(CloseWindow.Params(hwnd=CHROME.hwnd, pid=CHROME.pid))
+        assert launcher.closed == []
+        assert launcher.terminated == []
+
+    @pytest.mark.parametrize(
+        "params", [{"expected_foreground_hwnd": 100}, {"expected_foreground_pid": 200}]
+    )
+    def test_close_requires_both_parts_of_foreground_identity(self, params: dict[str, int]) -> None:
+        with pytest.raises(ValidationError):
+            CloseWindow.Params(hwnd=CHROME_DOCS.hwnd, pid=CHROME_DOCS.pid, **params)
+
+    @pytest.mark.parametrize("changed", ["hwnd", "pid", "missing"])
+    def test_close_refuses_changed_foreground_context(
+        self, windows_backend: FakeWindows, launcher: FakeLauncher, changed: str
+    ) -> None:
+        if changed == "hwnd":
+            windows_backend._foreground = TELEGRAM.hwnd
+        elif changed == "pid":
+            windows_backend.records = [
+                replace(record, pid=9999) if record.hwnd == CHROME.hwnd else record
+                for record in windows_backend.records
+            ]
+        else:
+            windows_backend.records = [
+                record for record in windows_backend.records if record.hwnd != CHROME.hwnd
+            ]
+        with pytest.raises(WindowNotFound):
+            CloseWindow().run(
+                CloseWindow.Params(
+                    hwnd=CHROME_DOCS.hwnd,
+                    pid=CHROME_DOCS.pid,
+                    expected_foreground_hwnd=CHROME.hwnd,
+                    expected_foreground_pid=CHROME.pid,
+                    timeout_ms=0,
+                )
+            )
+        assert launcher.closed == []
+        assert launcher.terminated == []
+
+    def test_close_reads_foreground_after_checking_context_identity(
+        self,
+        windows_backend: FakeWindows,
+        launcher: FakeLauncher,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        original = windows_backend.describe
+
+        def describe(hwnd: int) -> WindowRecord | None:
+            current = original(hwnd)
+            if hwnd == CHROME.hwnd:
+                windows_backend._foreground = TELEGRAM.hwnd
+            return current
+
+        monkeypatch.setattr(windows_backend, "describe", describe)
+        with pytest.raises(WindowNotFound):
+            CloseWindow().run(
+                CloseWindow.Params(
+                    hwnd=CHROME_DOCS.hwnd,
+                    pid=CHROME_DOCS.pid,
+                    expected_foreground_hwnd=CHROME.hwnd,
+                    expected_foreground_pid=CHROME.pid,
+                    timeout_ms=0,
+                )
+            )
+        assert launcher.closed == []
+        assert launcher.terminated == []
+
+
 class TestWindowStateAction:
     """The exact ``ShowWindow`` constant, and the exact rectangle."""
 
@@ -1293,6 +1565,17 @@ class TestLaunchRequest:
 class TestRunApp:
     """«открой хром» — the pid, the counter, and nothing guessed."""
 
+    @pytest.fixture(autouse=True)
+    def live_process(
+        self,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        launcher.alive = (launcher.pid,)
+        windows_backend.records = []
+        monkeypatch.setattr("ayris.actions.system.apps._LAUNCH_WINDOW_POLLS", 1)
+
     def test_the_program_is_launched_and_the_pid_returned(
         self, index: AppIndex, launcher: FakeLauncher
     ) -> None:
@@ -1311,6 +1594,27 @@ class TestRunApp:
         assert result.data["kind"] == "executable"
         assert result.data["pid"] == launcher.pid
         assert result.data["confidence"] == 1.0
+
+    @pytest.mark.parametrize(
+        ("app", "verified"), [("хром", True), ("параметры", False), ("телеграм", False)]
+    )
+    def test_only_live_executable_is_verified_when_window_api_is_unavailable(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        monkeypatch: pytest.MonkeyPatch,
+        app: str,
+        verified: bool,
+    ) -> None:
+        def unavailable() -> WindowBackend:
+            raise ActionUnavailable("window API unavailable")
+
+        monkeypatch.setattr("ayris.actions.system.apps.get_window_backend", unavailable)
+        result = RunApp().run(RunApp.Params(app=app))
+        assert result.ok is verified
+        assert result.data["verified"] is verified
+        assert result.value == launcher.pid
+        assert "hwnd" not in result.data
 
     def test_the_launch_is_counted(self, index: AppIndex, launcher: FakeLauncher) -> None:
         """The counter breaks the next ambiguity, so it has to be written on every run."""
@@ -1350,12 +1654,195 @@ class TestRunApp:
             RunApp.Params(app="х" * 121)
 
 
+class TestAddressedRunApp:
+    """Повторный resolve и read-back отделяют запрос запуска от доказанного результата."""
+
+    @pytest.fixture(autouse=True)
+    def immediate_observation(
+        self, launcher: FakeLauncher, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launcher.alive = (launcher.pid,)
+        monkeypatch.setattr("ayris.actions.system.apps._LAUNCH_WINDOW_POLLS", 1)
+        monkeypatch.setattr("ayris.actions.system.apps._LAUNCH_POLL_S", 0)
+        monkeypatch.setattr("ayris.actions.system.apps._LAUNCH_SETTLE_S", 0)
+
+    @staticmethod
+    def params(index: AppIndex, app: str = "хром") -> RunApp.Params:
+        candidate = index.resolve(app)
+        return RunApp.Params(
+            app=app, expected_app_id=candidate.app_id, expected_target=candidate.target
+        )
+
+    @pytest.mark.parametrize("field", ["expected_app_id", "expected_target"])
+    def test_changed_resolution_does_not_launch(
+        self, index: AppIndex, launcher: FakeLauncher, field: str
+    ) -> None:
+        params = self.params(index).model_copy(update={field: "changed"})
+        result = RunApp().run(params)
+        assert not result.ok and result.data["verified"] is False
+        assert launcher.requests == []
+
+    def test_dead_process_and_no_window_does_not_claim_success(
+        self, index: AppIndex, launcher: FakeLauncher, windows_backend: FakeWindows
+    ) -> None:
+        launcher.alive = ()
+        windows_backend.records = []
+        result = RunApp().run(self.params(index))
+        assert not result.ok and result.data["verified"] is False
+        assert "не смогла подтвердить" in result.message_ru
+        assert len(launcher.requests) == 1
+
+    @pytest.mark.parametrize("app", ["параметры", "телеграм"])
+    def test_shell_pid_is_not_proof_of_a_store_or_shortcut_launch(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        app: str,
+    ) -> None:
+        windows_backend.records = []
+        result = RunApp().run(self.params(index, app))
+        assert launcher.running(launcher.pid)
+        assert not result.ok and result.data["verified"] is False
+        assert "hwnd" not in result.data
+
+    def test_unique_observed_window_returns_address_for_followup(
+        self, index: AppIndex, launcher: FakeLauncher, windows_backend: FakeWindows
+    ) -> None:
+        windows_backend.records = [CHROME_DOCS]
+        result = RunApp().run(self.params(index))
+        assert result.ok and result.data["verified"]
+        assert result.data["hwnd"] == CHROME_DOCS.hwnd
+        assert result.data["pid"] == CHROME_DOCS.pid
+        assert result.data["title"] == CHROME_DOCS.title
+        assert result.data["process"] == CHROME_DOCS.process
+        assert result.data["launch_pid"] == launcher.pid
+
+    def test_running_app_uses_its_ui_process_without_another_launch(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        directory = "C:/Tools/Browser"
+        owner = SimpleNamespace(name=lambda: "chrome.exe", exe=lambda: f"{directory}/chrome.exe")
+        ui = SimpleNamespace(
+            exe=lambda: f"{directory}/ui/helper.exe",
+            parents=lambda: [owner],
+        )
+        monkeypatch.setattr("ayris.actions.system.apps.psutil.Process", lambda _pid: ui)
+        helper = replace(CHROME, process="helper.exe")
+        windows_backend.records = [helper]
+        params = self.params(index).model_copy(update={"reuse_existing": True})
+
+        result = RunApp().run(params)
+        assert result.ok and result.data["hwnd"] == helper.hwnd
+        assert launcher.requests == []
+
+    def test_waiting_for_an_app_window_ignores_splash_and_finds_its_child(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        splash = replace(CHROME, pid=launcher.pid, class_name="AppSplash")
+        child = replace(CHROME_DOCS, pid=launcher.pid + 1, process="app-ui.exe")
+        windows_backend.records = [splash]
+        clock = SimpleNamespace(now=0.0)
+
+        def tick(seconds: float) -> None:
+            clock.now += seconds
+            if clock.now >= 2.2:
+                windows_backend.records = [child]
+
+        monkeypatch.setattr(
+            "ayris.actions.system.apps.time",
+            SimpleNamespace(monotonic=lambda: clock.now, sleep=tick),
+        )
+        process = SimpleNamespace(children=lambda **_kwargs: [SimpleNamespace(pid=child.pid)])
+        monkeypatch.setattr("ayris.actions.system.apps.psutil.Process", lambda _pid: process)
+
+        result = RunApp().run(self.params(index).model_copy(update={"window_wait_ms": 3_000}))
+        assert result.ok and result.data["hwnd"] == child.hwnd
+        assert result.data["pid"] == child.pid
+        assert len(launcher.requests) == 1
+
+    def test_several_windows_without_unique_foreground_do_not_invent_a_target(
+        self, index: AppIndex, windows_backend: FakeWindows
+    ) -> None:
+        windows_backend._foreground = TELEGRAM.hwnd
+        result = RunApp().run(self.params(index))
+        assert result.ok and result.data["verified"]
+        assert "hwnd" not in result.data
+        assert "window" not in result.data
+
+    def test_new_process_window_takes_priority_over_old_foreground(
+        self, index: AppIndex, launcher: FakeLauncher, windows_backend: FakeWindows
+    ) -> None:
+        new_window = replace(CHROME_DOCS, pid=launcher.pid)
+        windows_backend.records = [CHROME, new_window]
+        result = RunApp().run(self.params(index))
+        assert result.ok
+        assert result.data["hwnd"] == new_window.hwnd
+        assert result.data["pid"] == new_window.pid
+
+    def test_cancellation_after_resolve_prevents_launch(
+        self, index: AppIndex, launcher: FakeLauncher, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        params = self.params(index)
+        original = index.resolve
+        state = SimpleNamespace(cancelled=False)
+
+        def resolve(app: str) -> AppCandidate:
+            candidate = original(app)
+            state.cancelled = True
+            return candidate
+
+        def check() -> None:
+            if state.cancelled:
+                raise ActionTimeout("cancelled during app resolution")
+
+        monkeypatch.setattr(index, "resolve", resolve)
+        monkeypatch.setattr("ayris.actions.system.apps.check_action_active", check)
+        with pytest.raises(ActionTimeout):
+            RunApp().run(params)
+        assert launcher.requests == []
+
+    def test_cancellation_after_launch_never_returns_verified_success(
+        self, index: AppIndex, launcher: FakeLauncher, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        original = launcher.launch
+        state = SimpleNamespace(cancelled=False)
+
+        def launch(request: LaunchRequest) -> int:
+            pid = original(request)
+            state.cancelled = True
+            return pid
+
+        def check() -> None:
+            if state.cancelled:
+                raise ActionTimeout("cancelled during launch")
+
+        monkeypatch.setattr(launcher, "launch", launch)
+        monkeypatch.setattr("ayris.actions.system.apps.check_action_active", check)
+        with pytest.raises(ActionTimeout):
+            RunApp().run(self.params(index))
+        assert len(launcher.requests) == 1
+
+
 class TestAppWindows:
     """Which windows belong to a program, given that Store apps share a process."""
 
     def test_by_process_name(self, index: AppIndex) -> None:
         found = app_windows(index.resolve("хром"), FakeWindows())
         assert found == [CHROME, CHROME_DOCS]
+
+    def test_process_name_is_not_a_substring_match(self, index: AppIndex) -> None:
+        lookalike = replace(CHROME, process="notchrome.exe", hwnd=0x9002, pid=9999)
+        found = app_windows(index.resolve("хром"), FakeWindows(records=(lookalike, CHROME)))
+        assert found == [CHROME]
 
     def test_a_store_app_is_found_by_its_caption(self, index: AppIndex) -> None:
         """Every Store application runs inside ``ApplicationFrameHost.exe``, so the
@@ -1382,6 +1869,32 @@ class TestAppWindows:
 class TestCloseApp:
     """«закрой телеграм» — a request first, a kill only when asked."""
 
+    @pytest.fixture(autouse=True)
+    def close_clock(self, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+        clock = SimpleNamespace(now=0.0, sleeps=[])
+
+        def sleep(seconds: float) -> None:
+            clock.sleeps.append(seconds)
+            clock.now += seconds
+
+        def close_window(launcher: FakeLauncher, hwnd: int) -> bool:
+            launcher.closed.append(hwnd)
+            backend = get_window_backend()
+            assert isinstance(backend, FakeWindows)
+            backend.records[:] = [
+                record
+                for record in backend.records
+                if record.hwnd != hwnd or record.pid in launcher.alive
+            ]
+            return True
+
+        monkeypatch.setattr(
+            "ayris.actions.system.apps.time",
+            SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep),
+        )
+        monkeypatch.setattr(FakeLauncher, "close_window", close_window)
+        return clock
+
     def test_every_window_gets_a_close_request(
         self, index: AppIndex, launcher: FakeLauncher, windows_backend: FakeWindows
     ) -> None:
@@ -1392,19 +1905,56 @@ class TestCloseApp:
         assert result.message_ru == "Закрыла «Google Chrome»."
         assert result.data["windows"] == 2
 
-    def test_the_process_is_waited_for_once_per_pid(
-        self, index: AppIndex, launcher: FakeLauncher, windows_backend: FakeWindows
+    def test_closed_windows_do_not_wait_for_a_background_process(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        close_clock: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Both Chrome windows share pid 4100; asking about it twice would double
-        the wait for a program that closes on the second poll."""
-        CloseApp().run(CloseApp.Params(app="хром"))
-        assert launcher.waited == [((CHROME.pid,), DEFAULT_CLOSE_TIMEOUT_MS)]
+        launcher.alive = (CHROME.pid,)
 
-    def test_the_timeout_is_passed_through(
-        self, index: AppIndex, launcher: FakeLauncher, windows_backend: FakeWindows
+        def close(hwnd: int) -> bool:
+            windows_backend.records[:] = [r for r in windows_backend.records if r.hwnd != hwnd]
+            return True
+
+        monkeypatch.setattr(launcher, "close_window", close)
+        result = CloseApp().run(CloseApp.Params(app="хром"))
+        assert result.ok
+        assert launcher.alive == (CHROME.pid,)
+        assert launcher.waited == []
+        assert close_clock.sleeps == []
+
+    def test_timeout_is_shared_by_all_original_windows(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        close_clock: SimpleNamespace,
     ) -> None:
-        CloseApp().run(CloseApp.Params(app="хром", timeout_ms=800))
-        assert launcher.waited == [((CHROME.pid,), 800)]
+        launcher.alive = (CHROME.pid,)
+        result = CloseApp().run(CloseApp.Params(app="хром", timeout_ms=800))
+        assert not result.ok
+        assert close_clock.now == pytest.approx(0.8)
+        assert result.data["alive"] == [CHROME.pid]
+        assert launcher.waited == []
+
+    def test_a_hidden_window_finishes_without_waiting_for_the_process(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        close_clock: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        launcher.alive = (TELEGRAM.pid,)
+        hidden = WindowRecord(hwnd=TELEGRAM.hwnd, pid=TELEGRAM.pid, visible=False)
+        monkeypatch.setattr(windows_backend, "describe", lambda _hwnd: hidden)
+        result = CloseApp().run(CloseApp.Params(app="телеграм"))
+        assert result.ok
+        assert launcher.terminated == []
+        assert close_clock.sleeps == []
 
     def test_a_program_that_ignores_the_request_is_left_alone(
         self, index: AppIndex, windows_backend: FakeWindows
@@ -1441,7 +1991,7 @@ class TestCloseApp:
         assert result.data["alive"] == []
 
     def test_the_polite_request_comes_first_even_under_force(
-        self, index: AppIndex, windows_backend: FakeWindows
+        self, index: AppIndex, windows_backend: FakeWindows, close_clock: SimpleNamespace
     ) -> None:
         """``force`` is a fallback, not a shortcut: a program that saves on
         ``WM_CLOSE`` must get the chance to before anything is killed."""
@@ -1452,7 +2002,8 @@ class TestCloseApp:
         finally:
             set_launcher(None)
         assert launcher.closed == [TELEGRAM.hwnd]
-        assert launcher.waited == [((TELEGRAM.pid,), DEFAULT_CLOSE_TIMEOUT_MS)]
+        assert close_clock.now == pytest.approx(DEFAULT_CLOSE_TIMEOUT_MS / 1000)
+        assert launcher.terminated == [TELEGRAM.pid]
 
     def test_a_refused_kill_is_not_reported_as_success(
         self, index: AppIndex, windows_backend: FakeWindows
@@ -1480,7 +2031,7 @@ class TestCloseApp:
         assert result.value == CloseOutcome()
         assert launcher.closed == []
 
-    def test_a_window_without_a_pid_is_not_waited_for(
+    def test_a_window_without_a_pid_can_still_close(
         self, index: AppIndex, launcher: FakeLauncher
     ) -> None:
         """``GetWindowThreadProcessId`` can fail; a zero pid names no process and
@@ -1488,11 +2039,45 @@ class TestCloseApp:
         ghost = WindowRecord(hwnd=0x9101, title="Блокнот", process="notepad.exe", pid=0)
         set_window_backend(FakeWindows(records=(ghost,)))
         try:
-            CloseApp().run(CloseApp.Params(app="блокнот"))
+            result = CloseApp().run(CloseApp.Params(app="блокнот"))
         finally:
             set_window_backend(None)
         assert launcher.closed == [ghost.hwnd]
-        assert launcher.waited == [((), DEFAULT_CLOSE_TIMEOUT_MS)]
+        assert result.ok
+        assert launcher.waited == []
+
+    def test_reused_hwnd_does_not_terminate_another_process(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+        windows_backend: FakeWindows,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        replacement = WindowRecord(
+            hwnd=TELEGRAM.hwnd, title="Другое", process="other.exe", pid=9999
+        )
+        monkeypatch.setattr(windows_backend, "describe", lambda _hwnd: replacement)
+        result = CloseApp().run(CloseApp.Params(app="телеграм", force=True))
+        assert result.ok
+        assert launcher.terminated == []
+
+    def test_unidentified_remaining_window_is_not_a_success(
+        self,
+        index: AppIndex,
+        launcher: FakeLauncher,
+    ) -> None:
+        ghost = WindowRecord(hwnd=0x9101, title="Блокнот", process="notepad.exe", pid=0)
+        other = WindowRecord(hwnd=0x9102, title="Блокнот", process="notepad.exe", pid=88)
+        set_window_backend(FakeWindows(records=(ghost, other)))
+        launcher.alive = (0, 88)
+        try:
+            result = CloseApp().run(CloseApp.Params(app="блокнот", force=True, timeout_ms=200))
+        finally:
+            set_window_backend(None)
+        assert not result.ok
+        assert result.data["killed"] == [88]
+        assert result.data["alive"] == [0]
+        assert launcher.terminated == [88]
 
     def test_closing_is_declared_dangerous(self) -> None:
         """Because of the ``force`` path, so section 14 asks before it runs."""

@@ -149,6 +149,45 @@ def test_install_workers_registers_a_handler_per_restart_scope(app: _FakeApp) ->
         manager.shutdown()
 
 
+def test_microphone_mute_reaches_audio_worker_after_restart(
+    app: _FakeApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generation: int | None = None
+    calls: list[tuple[str, str, dict[str, object], dict[str, object]]] = []
+
+    def call(
+        _manager: WorkerManager,
+        worker: str,
+        method: str,
+        params: dict[str, object],
+        **kwargs: object,
+    ) -> Future[dict[str, object]]:
+        calls.append((worker, method, params, kwargs))
+        future: Future[dict[str, object]] = Future()
+        future.set_result({})
+        return future
+
+    monkeypatch.setattr(WorkerManager, "worker_generation", lambda _manager, _name: generation)
+    monkeypatch.setattr(WorkerManager, "call", call)
+    install_workers(app)
+    stop = app.components[-1].stop
+    assert stop is not None
+    try:
+        app.state.set_mic_enabled(enabled=False)
+        assert not calls
+        generation = 2
+        app.bus.publish(WorkerReady(worker="llm"))
+        assert not calls
+        app.bus.publish(WorkerReady(worker="audio"))
+        app.state.set_mic_enabled(enabled=True)
+        assert calls == [
+            ("audio", "mute", {"muted": True}, {"autostart": False, "worker_generation": 2}),
+            ("audio", "mute", {"muted": False}, {"autostart": False, "worker_generation": 2}),
+        ]
+    finally:
+        stop()
+
+
 # --------------------------------------------------------------------------- #
 # the text pipeline
 # --------------------------------------------------------------------------- #

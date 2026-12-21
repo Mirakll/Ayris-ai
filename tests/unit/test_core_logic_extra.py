@@ -14,6 +14,7 @@ import json
 import sys
 import threading
 import zipfile
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -658,6 +659,7 @@ class _FakeTimerRepo:
 class _SchedRepos:
     def __init__(self, timers: _FakeTimerRepo) -> None:
         self.timers = timers
+        self.database = SimpleNamespace(transaction=nullcontext)
 
 
 class _BoomNotifier:

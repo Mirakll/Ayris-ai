@@ -410,19 +410,34 @@ class TestWorker:
         worker = make_worker(
             {"provider": "custom", "model": "gw-mini", "host": BASE_URL, "credential_ref": ""}
         )
-        assert worker._client_identity() == ("custom", "gw-mini", "", BASE_URL, "")
+        assert worker._client_identity() == ("custom", "gw-mini", "", BASE_URL, "", 0)
 
     def test_identity_omits_the_endpoint_for_branded(self) -> None:
         worker = make_worker(
             {"provider": "openai", "model": "gpt-4o-mini", "host": BASE_URL, "credential_ref": ""}
         )
-        assert worker._client_identity() == ("openai", "gpt-4o-mini", "", "", "")
+        assert worker._client_identity() == ("openai", "gpt-4o-mini", "", "", "", 0)
 
     def test_changing_the_endpoint_changes_identity(self) -> None:
         worker = make_worker({"provider": "custom", "model": "gw", "host": BASE_URL})
         first = worker._client_identity()
         worker.context.params["host"] = "https://elsewhere.example/v1"
         assert worker._client_identity() != first
+
+    def test_key_saved_under_same_name_reaches_running_worker(self) -> None:
+        from ayris.core.secrets import get_secrets
+
+        worker = make_worker(
+            {"provider": "custom", "model": "demo", "host": BASE_URL, "credential_ref": "test"}
+        )
+        try:
+            assert not worker.status({})["configured"]
+            get_secrets().save("test", KEY)
+            worker.context.params["credential_revision"] = 1
+            worker.on_configure(worker.context.params)
+            assert worker.status({})["configured"]
+        finally:
+            worker.on_stop()
 
     def test_chat_streams_sentences_and_usage(self) -> None:
         recorder = Recorder(sse=openai_sse(("Привет, ", "мир."), usage=(5, 3)))

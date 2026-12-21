@@ -23,11 +23,12 @@ when the track ends, when it is minimised to the tray, when it loses the audio
 device. Enumerating costs a WinRT round trip, which is under a millisecond, and it
 is the enumeration that tells us whether the player is still there at all.
 
-**The async operations block on the wrong apartment.** Same problem, same fix, as
-in :mod:`ayris.actions.system.ocr_engines.windows_ocr`: ``comtypes`` elsewhere in
-the process leaves worker threads initialised as single-threaded apartments, and
-pywinrt refuses a blocking wait on those. :func:`_await` retries on a thread of its
-own, which WinRT initialises as multithreaded.
+**WinRT objects stay in one apartment.** The calling thread may already be an
+STA, where pywinrt refuses blocking waits. Moving only ``operation.get()`` to a
+new thread moves the operation and its result across apartments and can raise
+``RPC_E_WRONG_THREAD`` when their wrappers are released. Each request therefore
+creates, reads and releases every WinRT object on one explicitly initialised MTA
+thread. Only immutable snapshots and a command's boolean result leave it.
 
 The actions are named after Яндекс Музыка because that is what they are configured
 for — ``[actions.media] player_app_id`` — but nothing here is Yandex-specific: with
@@ -38,20 +39,28 @@ right behaviour for «поставь на паузу» said over a film.
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar, Final, TypeVar
 
-from ayris.actions.base import Action, ActionCategory, ActionMeta
-from ayris.actions.registry import register
+from pydantic import Field
+
+from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.core.config import get_settings
 from ayris.core.errors import ActionError, ActionUnavailable
+from ayris.core.models import ExecutionResult
 from ayris.utils.logger import get_logger
+from ayris.utils.winapi import COM_ERRORS
 
 __all__ = [
     "MediaSession",
+    "MusicCommand",
     "NowPlaying",
     "NullSessions",
     "PlaybackStatus",
@@ -72,6 +81,8 @@ __all__ = [
 ]
 
 _log = get_logger(__name__)
+_SESSION_ERRORS: Final[tuple[type[Exception], ...]] = (RuntimeError, *COM_ERRORS)
+_VERIFICATION_ERRORS: Final[tuple[type[Exception], ...]] = (ActionError, *_SESSION_ERRORS)
 
 #: The desktop app's identifier in Windows' session list. Not a process name and
 #: not a window title: this is what ``SourceAppUserModelId`` reports, verified on
@@ -83,9 +94,7 @@ YANDEX_MUSIC_APP_ID: Final = "ru.yandex.desktop.music"
 #: unheard of, so :func:`_seconds` accepts both. This is the tick scale.
 _TICKS_PER_SECOND: Final = 10_000_000
 
-#: Sentinel for pywinrt's apartment complaint, matched on the word: the sentence
-#: around it is Microsoft's and may change.
-_APARTMENT: Final = "apartment"
+_ResultT = TypeVar("_ResultT")
 
 
 class PlaybackStatus(StrEnum):
@@ -277,27 +286,60 @@ class RecordingSessions(SessionsBackend):
 
 
 def _await(operation: Any) -> Any:
-    """Wait for a WinRT async operation from whichever COM apartment we are on.
+    """Wait on the MTA thread that also created and will release the operation."""
+    return operation.get()
 
-    See :func:`ayris.actions.system.ocr_engines.windows_ocr._await`: same trap, and
-    it is copied rather than shared because the two modules must not import each
-    other for a four-line helper.
-    """
+
+@contextmanager
+def _mta_apartment() -> Iterator[None]:
+    """Own one WinRT apartment; projection-free test backends need no runtime."""
     try:
-        return operation.get()
-    except RuntimeError as exc:
-        if _APARTMENT not in str(exc).lower():
-            raise
-    done: list[Any] = []
-    failed: list[Exception] = []
+        from winrt.runtime import ApartmentType, init_apartment, uninit_apartment
+    except ImportError:
+        # A real request still fails in _manager with the usual diagnostic.
+        yield
+        return
+    init_apartment(ApartmentType.MULTI_THREADED)
+    try:
+        yield
+    finally:
+        uninit_apartment()
 
-    def wait() -> None:
+
+def _detach_tracebacks(error: BaseException) -> None:
+    """Release callback locals, including COM wrappers, before leaving the MTA."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        current.__traceback__ = None
+        for related in (current.__cause__, current.__context__):
+            if related is not None:
+                pending.append(related)
+
+
+def _on_mta(operation: Callable[[], _ResultT]) -> _ResultT:
+    """Keep raw WinRT objects on their owner thread and preserve action guards."""
+    context = copy_context()
+    done: list[_ResultT] = []
+    failed: list[BaseException] = []
+
+    def run() -> None:
         try:
-            done.append(operation.get())
-        except Exception as exc:  # re-raised below, on the thread that asked
+            with _mta_apartment():
+                try:
+                    done.append(context.run(operation))
+                except BaseException as exc:
+                    _detach_tracebacks(exc)
+                    failed.append(exc)
+        except BaseException as exc:  # apartment setup/teardown failed
+            _detach_tracebacks(exc)
             failed.append(exc)
 
-    worker = threading.Thread(target=wait, name="ayris-smtc-await", daemon=True)
+    worker = threading.Thread(target=run, name="ayris-smtc", daemon=True)
     worker.start()
     worker.join()
     if failed:
@@ -372,17 +414,20 @@ class WinRtSessions(SessionsBackend):
             )
         try:
             return _await(_Winrt.manager.request_async())
-        except (OSError, RuntimeError) as exc:
+        except _SESSION_ERRORS as exc:
             raise ActionUnavailable(
                 f"RequestAsync failed: {exc}",
                 user_message="Windows не отдал список плееров.",
             ) from exc
 
     def sessions(self) -> tuple[MediaSession, ...]:
+        return _on_mta(self._sessions)
+
+    def _sessions(self) -> tuple[MediaSession, ...]:
         manager = self._manager()
         try:
             raw = list(manager.get_sessions())
-        except (OSError, RuntimeError) as exc:
+        except _SESSION_ERRORS as exc:
             _log.warning("could not list media sessions: %s", exc)
             return ()
         found: list[MediaSession] = []
@@ -393,17 +438,28 @@ class WinRtSessions(SessionsBackend):
         return tuple(found)
 
     def send(self, app_id: str, command: TransportCommand) -> bool:
+        return _on_mta(lambda: self._send(app_id, command))
+
+    def _send(self, app_id: str, command: TransportCommand) -> bool:
         manager = self._manager()
         try:
             raw = list(manager.get_sessions())
-        except (OSError, RuntimeError) as exc:
+        except _SESSION_ERRORS as exc:
             _log.warning("could not list media sessions: %s", exc)
             return False
-        for session in raw:
-            if str(session.source_app_user_model_id) != app_id:
-                continue
-            return self._order(session, command)
-        return False
+        matches = [session for session in raw if str(session.source_app_user_model_id) == app_id]
+        if len(matches) != 1:
+            return False
+        capability = _CAPABILITY.get(command)
+        if capability is not None:
+            try:
+                controls = matches[0].get_playback_info().controls
+                if not getattr(controls, f"is_{capability.removeprefix('can_')}_enabled"):
+                    return False
+            except _SESSION_ERRORS:
+                return False
+        check_action_active()
+        return self._order(matches[0], command)
 
     @staticmethod
     def _order(session: Any, command: TransportCommand) -> bool:
@@ -417,8 +473,9 @@ class WinRtSessions(SessionsBackend):
             TransportCommand.STOP: session.try_stop_async,
         }
         try:
+            check_action_active()
             return bool(_await(calls[command]()))
-        except (OSError, RuntimeError) as exc:
+        except _SESSION_ERRORS as exc:
             raise ActionError(
                 f"{command} failed: {exc}",
                 user_message="Плеер не принял команду.",
@@ -438,7 +495,7 @@ class WinRtSessions(SessionsBackend):
             controls = playback.controls
             timeline = session.get_timeline_properties()
             media = _await(session.try_get_media_properties_async())
-        except (OSError, RuntimeError) as exc:
+        except _SESSION_ERRORS as exc:
             _log.debug("media session went away while being read: %s", exc)
             return None
         return MediaSession(
@@ -587,6 +644,215 @@ def _transport_result(command: TransportCommand, message_ru: str) -> ActionResul
     )
 
 
+_CAPABILITY: Final = {
+    TransportCommand.PLAY: "can_play",
+    TransportCommand.PAUSE: "can_pause",
+    TransportCommand.NEXT: "can_next",
+    TransportCommand.PREVIOUS: "can_previous",
+}
+_VERIFY_TIMEOUT_S: Final = 1.0
+_VERIFY_INTERVAL_S: Final = 0.05
+
+
+class _PlayerParams(ActionParams):
+    player_id: str = Field(
+        default="",
+        max_length=1024,
+        title="Идентификатор плеера",
+        description="Точная цель из контекста: smtc:app_id или builtin:ym:generation",
+    )
+
+
+def _unique_session(backend: SessionsBackend, app_id: str) -> MediaSession:
+    matches = [session for session in backend.sessions() if session.app_id == app_id]
+    if len(matches) != 1:
+        raise ActionUnavailable(
+            f"expected one session for {app_id!r}, got {len(matches)}",
+            user_message="Не удалось однозначно найти выбранный плеер. Повтори команду.",
+        )
+    return matches[0]
+
+
+def _track_identity(session: MediaSession) -> tuple[str, str, str, float]:
+    return session.title, session.artist, session.album, session.duration_s
+
+
+def _smtc_postcondition(
+    command: TransportCommand, before: MediaSession, after: MediaSession
+) -> bool:
+    if command is TransportCommand.PLAY:
+        return after.status is PlaybackStatus.PLAYING
+    if command is TransportCommand.PAUSE:
+        return after.status is PlaybackStatus.PAUSED
+    return not after.empty and _track_identity(after) != _track_identity(before)
+
+
+def _addressed_smtc(
+    player_id: str, command: TransportCommand, message_ru: str
+) -> ActionResult[Any]:
+    backend = get_sessions()
+    if not backend.available:
+        raise ActionUnavailable("SMTC is unavailable", user_message="Выбранный плеер недоступен.")
+    app_id = player_id.removeprefix("smtc:")
+    before = _unique_session(backend, app_id)
+    if command in {TransportCommand.PLAY, TransportCommand.PAUSE} and _smtc_postcondition(
+        command, before, before
+    ):
+        after = before
+    else:
+        if not getattr(before, _CAPABILITY[command]):
+            raise ActionError(
+                f"{app_id} does not support {command}",
+                user_message=f"Выбранный плеер сейчас не может {command.title_ru}.",
+            )
+        check_action_active()
+        if not backend.send(app_id, command):
+            raise ActionError(
+                f"{app_id} refused {command}", user_message="Выбранный плеер не принял команду."
+            )
+        deadline = time.monotonic() + _VERIFY_TIMEOUT_S
+        while True:
+            try:
+                after = _unique_session(backend, app_id)
+            except _VERIFICATION_ERRORS as exc:
+                raise ActionError(
+                    f"could not verify {command} for {app_id}: {exc}",
+                    user_message="Команду отправила, но не смогла проверить состояние плеера.",
+                ) from exc
+            if _smtc_postcondition(command, before, after):
+                break
+            if time.monotonic() >= deadline:
+                raise ActionError(
+                    f"{app_id} did not confirm {command}",
+                    user_message="Плеер не подтвердил выполнение команды.",
+                )
+            time.sleep(_VERIFY_INTERVAL_S)
+    data = {**after.as_data(), "player_id": player_id, "verified": True}
+    return ActionResult.done(message_ru, value=after, data=data)
+
+
+def _addressed_builtin(
+    player_id: str, command: TransportCommand, message_ru: str
+) -> ActionResult[Any]:
+    from ayris.actions.media.ym_player import peek_ym_player
+
+    try:
+        generation = int(player_id.removeprefix("builtin:ym:"))
+    except ValueError as exc:
+        raise ActionError(
+            "invalid builtin player id", user_message="Не удалось найти плеер."
+        ) from exc
+    player = peek_ym_player()
+    if player is None:
+        raise ActionUnavailable("YMPlayer is absent", user_message="Выбранный плеер уже закрыт.")
+    before = player.get_status()
+    if not before.get("has_media") or before.get("generation") != generation:
+        raise ActionUnavailable(
+            "addressed YMPlayer generation changed",
+            user_message="Воспроизведение уже изменилось. Повтори команду.",
+        )
+    already_done = (command is TransportCommand.PLAY and before.get("playing")) or (
+        command is TransportCommand.PAUSE and before.get("paused")
+    )
+    track = None
+    if not already_done:
+        if not before.get(_CAPABILITY[command]):
+            raise ActionError(
+                f"YMPlayer does not support {command}",
+                user_message=f"Плеер сейчас не может {command.title_ru}.",
+            )
+        check_action_active()
+        if command is TransportCommand.PLAY:
+            player.resume(expected_generation=generation)
+        elif command is TransportCommand.PAUSE:
+            player.pause(expected_generation=generation)
+        elif command is TransportCommand.NEXT:
+            track = player.next_track(expected_generation=generation)
+        else:
+            track = player.prev_track(expected_generation=generation)
+    after = player.get_status()
+    expected_generation = generation
+    if not already_done and (
+        command in {TransportCommand.NEXT, TransportCommand.PREVIOUS}
+        or (command is TransportCommand.PLAY and not before.get("active"))
+    ):
+        expected_generation += 1
+    confirmed = (
+        after.get("has_media")
+        and after.get("generation") == expected_generation
+        and not after.get("error")
+    )
+    if command is TransportCommand.PLAY:
+        confirmed = confirmed and after.get("playing")
+    elif command is TransportCommand.PAUSE:
+        confirmed = confirmed and after.get("paused")
+    else:
+        confirmed = (
+            confirmed
+            and track is not None
+            and after.get("track_id") == track.id
+            and after.get("track_id") != before.get("track_id")
+        )
+    if not confirmed:
+        raise ActionError(
+            f"YMPlayer did not confirm {command}",
+            user_message="Плеер не подтвердил выполнение команды.",
+        )
+    data = {
+        **after,
+        "player_id": f"builtin:ym:{after['generation']}",
+        "target_player_id": player_id,
+        "verified": True,
+    }
+    return ActionResult.done(message_ru, value=after, data=data)
+
+
+def _addressed_transport(
+    player_id: str, command: TransportCommand, message_ru: str
+) -> ActionResult[Any]:
+    if player_id.startswith("smtc:") and player_id != "smtc:":
+        return _addressed_smtc(player_id, command, message_ru)
+    if player_id.startswith("builtin:ym:"):
+        return _addressed_builtin(player_id, command, message_ru)
+    raise ActionError("unknown player id", user_message="Не удалось найти выбранный плеер.")
+
+
+@register
+class MusicCommand(Action):
+    """Музыкальные поиск, волна и лайк в общем учёте действий Registry."""
+
+    meta: ClassVar = ActionMeta(
+        name="MusicCommand",
+        category=ActionCategory.MEDIA,
+        title_ru="Музыкальная команда",
+        description_ru="Выполнить распознанную команду встроенного музыкального плеера",
+        timeout_ms=30_000,
+    )
+
+    class Params(ActionParams):
+        phrase: str = Field(min_length=1, max_length=4096, title="Команда")
+        allow_search: bool = Field(default=False, title="Разрешить поиск музыки")
+
+    def run(self, params: MusicCommand.Params) -> ActionResult[Any]:
+        from ayris.actions.media.ym_player import execute_music_command
+
+        check_action_active()
+        reply = execute_music_command(params.phrase, allow_search=params.allow_search)
+        data = {
+            "matched": reply.matched,
+            "speak_aloud": reply.speak_aloud,
+            "extra_chat": reply.extra_chat,
+            "outcome": str(reply.outcome),
+        }
+        return ActionResult(
+            ok=reply.matched and reply.outcome is ExecutionResult.OK,
+            value=reply,
+            message_ru=reply.text,
+            detail=f"music command: {reply.outcome}",
+            data=data,
+        )
+
+
 @register
 class YMPlay(Action):
     """Resume the player, whatever it was that got paused."""
@@ -599,7 +865,21 @@ class YMPlay(Action):
         timeout_ms=10_000,
     )
 
-    def run(self, _params: Any) -> ActionResult[MediaSession]:
+    class Params(_PlayerParams):
+        pass
+
+    def run(self, params: YMPlay.Params) -> ActionResult[Any]:
+        if params.player_id:
+            return _addressed_transport(params.player_id, TransportCommand.PLAY, "Продолжаю.")
+        from ayris.actions.media.ym_player import get_ym_player
+
+        ym = get_ym_player()
+        if ym.has_current_track:
+            _log.info("YM action control: YMPlay")
+            ym.resume()
+            st = ym.get_status()
+            msg = f"Продолжаю: {st['artist']} — {st['title']}." if st["title"] else "Включаю."
+            return ActionResult.done(msg, value=st, data=st)
         return _transport_result(TransportCommand.PLAY, "Включаю.")
 
 
@@ -615,7 +895,22 @@ class YMPause(Action):
         timeout_ms=10_000,
     )
 
-    def run(self, _params: Any) -> ActionResult[MediaSession]:
+    class Params(_PlayerParams):
+        pass
+
+    def run(self, params: YMPause.Params) -> ActionResult[Any]:
+        if params.player_id:
+            return _addressed_transport(
+                params.player_id, TransportCommand.PAUSE, "Поставила на паузу."
+            )
+        from ayris.actions.media.ym_player import get_ym_player
+
+        ym = get_ym_player()
+        if ym.is_playing:
+            _log.info("YM action control: YMPause")
+            ym.pause()
+            st = ym.get_status()
+            return ActionResult.done("Ставлю на паузу.", value=st, data=st)
         return _transport_result(TransportCommand.PAUSE, "Ставлю на паузу.")
 
 
@@ -631,9 +926,17 @@ class YMToggle(Action):
         timeout_ms=10_000,
     )
 
-    def run(self, _params: Any) -> ActionResult[MediaSession]:
-        # Read before ordering: afterwards the session reports the new state, and
-        # the phrase has to describe what was just done.
+    def run(self, _params: Any) -> ActionResult[Any]:
+        from ayris.actions.media.ym_player import get_ym_player
+
+        ym = get_ym_player()
+        if ym.has_current_track:
+            was_playing = ym.is_playing
+            _log.info("YM action control: YMToggle")
+            ym.toggle()
+            msg = "Ставлю на паузу." if was_playing else "Продолжаю."
+            st = ym.get_status()
+            return ActionResult.done(msg, value=st, data=st)
         before = current_session()
         was_playing = before is not None and before.playing
         message = "Ставлю на паузу." if was_playing else "Продолжаю."
@@ -652,7 +955,20 @@ class YMNext(Action):
         timeout_ms=10_000,
     )
 
-    def run(self, _params: Any) -> ActionResult[MediaSession]:
+    class Params(_PlayerParams):
+        pass
+
+    def run(self, params: YMNext.Params) -> ActionResult[Any]:
+        if params.player_id:
+            return _addressed_transport(params.player_id, TransportCommand.NEXT, "Следующий трек.")
+        from ayris.actions.media.ym_player import get_ym_player
+
+        ym = get_ym_player()
+        if ym.has_current_track:
+            track = ym.next_track()
+            msg = f"Следующий трек: {track.label}." if track else "Следующий трек."
+            st = ym.get_status()
+            return ActionResult.done(msg, value=st, data=st)
         return _transport_result(TransportCommand.NEXT, "Следующий трек.")
 
 
@@ -668,7 +984,22 @@ class YMPrev(Action):
         timeout_ms=10_000,
     )
 
-    def run(self, _params: Any) -> ActionResult[MediaSession]:
+    class Params(_PlayerParams):
+        pass
+
+    def run(self, params: YMPrev.Params) -> ActionResult[Any]:
+        if params.player_id:
+            return _addressed_transport(
+                params.player_id, TransportCommand.PREVIOUS, "Предыдущий трек."
+            )
+        from ayris.actions.media.ym_player import get_ym_player
+
+        ym = get_ym_player()
+        if ym.has_current_track:
+            track = ym.prev_track()
+            msg = f"Предыдущий трек: {track.label}." if track else "Предыдущий трек."
+            st = ym.get_status()
+            return ActionResult.done(msg, value=st, data=st)
         return _transport_result(TransportCommand.PREVIOUS, "Предыдущий трек.")
 
 
@@ -684,7 +1015,16 @@ class NowPlaying(Action):
         timeout_ms=10_000,
     )
 
-    def run(self, _params: Any) -> ActionResult[MediaSession]:
+    def run(self, _params: Any) -> ActionResult[Any]:
+        from ayris.actions.media.ym_player import get_ym_player
+
+        ym = get_ym_player()
+        st = ym.get_status()
+        if st["title"] and (st["playing"] or st["paused"]):
+            label = " — ".join(part for part in (st["artist"], st["title"]) if part)
+            prefix = "На паузе" if st["paused"] else "Сейчас играет"
+            msg = f"{prefix}: {label}."
+            return ActionResult.done(msg, value=st, data=st)
         backend = get_sessions()
         if not backend.available:
             raise ActionUnavailable(

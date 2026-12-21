@@ -35,11 +35,11 @@ import time
 from enum import StrEnum
 from typing import TYPE_CHECKING, ClassVar, Final
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
 from ayris.actions.input.backend import InputBackend, KeyStroke, get_input_backend
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.core.errors import ActionError
 from ayris.utils import winapi
@@ -512,6 +512,7 @@ def press_combo(
     pressed: list[KeyStroke] = []
     try:
         for key in keys:
+            check_action_active()
             backend.key_down(key, scancode=scancode)
             pressed.append(key)
         _pause(hold_ms)
@@ -569,6 +570,14 @@ class KeyPress(Action):
             default=False,
             description="Отправлять скан-коды — нужно играм, которые читают DirectInput",
         )
+        expected_hwnd: int = Field(default=0, ge=0, description="Проверенное активное окно")
+        expected_pid: int = Field(default=0, ge=0, description="Процесс активного окна")
+
+        @model_validator(mode="after")
+        def _window_identity(self) -> KeyPress.Params:
+            if bool(self.expected_hwnd) != bool(self.expected_pid):
+                raise ValueError("expected_hwnd и expected_pid должны быть указаны вместе")
+            return self
 
     def run(self, params: Params) -> ActionResult[str]:
         keys = parse_combo(params.combo)
@@ -580,6 +589,15 @@ class KeyPress(Action):
         for index in range(params.times):
             if index:
                 _pause(delay)
+            if params.expected_hwnd:
+                from ayris.actions.system.windows import _checked_window, get_window_backend
+
+                _checked_window(
+                    get_window_backend(),
+                    params.expected_hwnd,
+                    params.expected_pid,
+                    require_foreground=True,
+                )
             press_combo(keys, backend=backend, hold_ms=hold, scancode=params.scancode)
         suffix = f" ×{params.times}" if params.times > 1 else ""
         return ActionResult.done(
@@ -621,6 +639,7 @@ class KeyDown(Action):
         keys = parse_combo(params.combo)
         backend = get_input_backend()
         for key in keys:
+            check_action_active()
             backend.key_down(key, scancode=params.scancode)
             _remember_held(key, scancode=params.scancode)
         title = _combo_title(keys)
@@ -746,8 +765,30 @@ class TypeText(Action):
             description="Пауза между символами; пусто — из настроек",
             json_schema_extra={"unit_ru": "мс"},
         )
+        expected_hwnd: int = Field(default=0, ge=0, description="Проверенное активное окно")
+        expected_pid: int = Field(default=0, ge=0, description="Процесс активного окна")
+
+        @model_validator(mode="after")
+        def _window_identity(self) -> TypeText.Params:
+            if bool(self.expected_hwnd) != bool(self.expected_pid):
+                raise ValueError("expected_hwnd и expected_pid должны быть указаны вместе")
+            return self
+
+    @staticmethod
+    def _check_window(params: Params) -> None:
+        check_action_active()
+        if params.expected_hwnd:
+            from ayris.actions.system.windows import _checked_window, get_window_backend
+
+            _checked_window(
+                get_window_backend(),
+                params.expected_hwnd,
+                params.expected_pid,
+                require_foreground=True,
+            )
 
     def run(self, params: Params) -> ActionResult[int]:
+        check_action_active()
         if not params.text:
             return ActionResult.done("Печатать нечего.", value=0)
         _, _, char_default = _timings()
@@ -755,15 +796,18 @@ class TypeText(Action):
         mode = self._resolve_mode(params.mode, params.text)
         backend = get_input_backend()
         if mode is TypeMode.CLIPBOARD:
-            self._paste(params.text, backend=backend)
+            self._paste(params, backend=backend)
         elif mode is TypeMode.LAYOUT:
-            self._type_through_layout(params.text, backend=backend, delay=delay)
+            self._type_through_layout(params, backend=backend, delay=delay)
         else:
-            self._type_unicode(params.text, backend=backend, delay=delay)
+            self._type_unicode(params, backend=backend, delay=delay)
+        data: dict[str, object] = {"mode": str(mode), "length": len(params.text)}
+        if params.expected_hwnd:
+            data["window"] = {"hwnd": params.expected_hwnd, "pid": params.expected_pid}
         return ActionResult.done(
             f"Напечатал {len(params.text)} символов.",
             value=len(params.text),
-            data={"mode": str(mode), "length": len(params.text)},
+            data=data,
         )
 
     def _resolve_mode(self, mode: TypeMode, text: str) -> TypeMode:
@@ -777,42 +821,45 @@ class TypeText(Action):
             return TypeMode.CLIPBOARD
         return TypeMode.UNICODE
 
-    def _type_unicode(self, text: str, *, backend: InputBackend, delay: int) -> None:
+    def _type_unicode(self, params: Params, *, backend: InputBackend, delay: int) -> None:
         """Character by character, so the pause between them is real.
 
         Handing the whole string to one ``SendInput`` call would be faster and
         would defeat the point: an application that debounces input, or one whose
         edit field cannot keep up, needs the gap the user configured.
         """
+        text = params.text
         if delay <= 0:
+            self._check_window(params)
             backend.type_text(text)
             return
         for index, char in enumerate(text):
             if index:
                 _pause(delay)
+            self._check_window(params)
             backend.type_text(char)
 
-    def _type_through_layout(self, text: str, *, backend: InputBackend, delay: int) -> None:
+    def _type_through_layout(self, params: Params, *, backend: InputBackend, delay: int) -> None:
         """Scan codes, with Shift held where the layout requires it."""
+        text = params.text
         shift = KEYS["shift"]
         unsupported = 0
         for index, char in enumerate(text):
             if index:
                 _pause(delay)
+            self._check_window(params)
             key = char_key(char)
             if key is None:
                 unsupported += 1
                 backend.type_text(char)
                 continue
             needs_shift, _, _ = char_shift_state(char)
-            if needs_shift:
-                backend.key_down(shift, scancode=True)
-            try:
-                backend.key_down(key, scancode=True)
-                backend.key_up(key, scancode=True)
-            finally:
-                if needs_shift:
-                    backend.key_up(shift, scancode=True)
+            press_combo(
+                [shift, key] if needs_shift else [key],
+                backend=backend,
+                hold_ms=0,
+                scancode=True,
+            )
         if unsupported:
             _log.info(
                 "раскладка не набирает %d символов из %d, они ушли как Unicode",
@@ -820,7 +867,7 @@ class TypeText(Action):
                 len(text),
             )
 
-    def _paste(self, text: str, *, backend: InputBackend) -> None:
+    def _paste(self, params: Params, *, backend: InputBackend) -> None:
         """Clipboard and Ctrl+V, with the old contents restored.
 
         Goes through :class:`~ayris.actions.system.clipboard.ClipboardBackend`, the
@@ -839,6 +886,7 @@ class TypeText(Action):
         # directions has to be late.
         from ayris.actions.system.clipboard import get_clipboard, suppress_record
 
+        text = params.text
         clipboard = get_clipboard()
         try:
             snapshot = clipboard.read()
@@ -848,10 +896,12 @@ class TypeText(Action):
             previous = ""
         else:
             previous = snapshot.text if snapshot.is_text else ""
+        self._check_window(params)
         suppress_record(text)
         clipboard.write_text(text)
         _, hold, _ = _timings()
         try:
+            self._check_window(params)
             press_combo(
                 parse_combo("ctrl+v"),
                 backend=backend,

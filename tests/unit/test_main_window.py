@@ -14,8 +14,11 @@ Windows are closed in ``finally`` so one test never leaks into the next.
 
 from __future__ import annotations
 
+import json
+import threading
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
@@ -25,7 +28,10 @@ from PySide6.QtWidgets import QApplication, QFrame, QWidget
 from ayris.core.config import ConfigManager
 from ayris.core.events import (
     ActionFailed,
+    AgentStepStarted,
+    AgentTurnFinished,
     AssistantReplied,
+    ConfigChanged,
     EventBus,
     MicToggleRequested,
     ModeChanged,
@@ -36,6 +42,7 @@ from ayris.core.events import (
 )
 from ayris.core.models import Profile
 from ayris.core.profile import ProfileSwitched
+from ayris.core.request_scope import RequestScope
 from ayris.core.state import AssistantState, MicMode
 from ayris.gui.dashboard import showcase as showcase_module
 from ayris.gui.main_window import MainWindow
@@ -87,6 +94,23 @@ def _window(
 # --------------------------------------------------------------------------- #
 # One window, two columns
 # --------------------------------------------------------------------------- #
+
+
+def test_external_endpoint_change_syncs_only_endpoint_fields(manager: ConfigManager) -> None:
+    scripts = []
+    view = SimpleNamespace(run_js=scripts.append)
+    window = SimpleNamespace(_obsidian_view=view)
+    change = manager.apply({"voice.audio_input.endpoint_profile": "dictation"})
+    MainWindow._on_config_changed(window, ConfigChanged(diff=change))
+    assert len(scripts) == 1
+    values = json.loads(
+        scripts[0].removeprefix("window.syncEndpointFromConfig?.(").removesuffix(");")
+    )
+    assert values == {"endpoint_profile": "dictation", "silence_ms": 800, "max_utterance_sec": 30.0}
+    scripts.clear()
+    change = manager.apply({"voice.audio_input.gain": 1.5})
+    MainWindow._on_config_changed(window, ConfigChanged(diff=change))
+    assert scripts == []
 
 
 def test_state_drives_sphere_status_and_voice(theme: ThemeManager, manager: ConfigManager) -> None:
@@ -251,6 +275,62 @@ def test_failure_reply_prints_as_an_error(theme: ThemeManager, manager: ConfigMa
         bus.publish(AssistantReplied(text="модель не настроена", failed=True, spoken=False))
         kinds = [(e.kind, e.text) for e in window._dialog.log.entries]
         assert (DialogKind.ERROR, "модель не настроена") in kinds
+    finally:
+        window.exit()
+
+
+def test_agent_action_failure_is_shown_only_in_the_final_reply(
+    theme: ThemeManager, manager: ConfigManager
+) -> None:
+    bus = EventBus(thread_id=None)
+    window = _window(theme, manager, bus=bus)
+    scope = RequestScope("agent-request", 1)
+    try:
+        bus.publish(AgentStepStarted(step=1, tool="UiClick", scope=scope))
+        bus.publish(ActionFailed(action="UiClick", error="timeout", scope=scope))
+        bus.publish(AgentTurnFinished(steps=1, scope=scope))
+        bus.publish(AssistantReplied(text="Не удалось открыть раздел.", failed=True, scope=scope))
+        errors = [
+            entry.text for entry in window._dialog.log.entries if entry.kind is DialogKind.ERROR
+        ]
+        assert errors == ["Не удалось открыть раздел."]
+    finally:
+        window.exit()
+
+
+def test_music_error_from_worker_is_shown_once_on_ui_thread(
+    theme: ThemeManager,
+    manager: ConfigManager,
+    app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = _window(theme, manager)
+    delivered = []
+    original_add = window.add_message
+    error = "Не удалось восстановить поток Яндекс Музыки."
+
+    def record_message(role: DialogKind | str, text: str) -> None:
+        delivered.append((threading.get_ident(), role, text))
+        original_add(role, text)
+
+    monkeypatch.setattr(window, "add_message", record_message)
+
+    def notify() -> None:
+        window._on_ym_status_update({"error": error})
+        window._on_ym_status_update({"error": error})
+
+    try:
+        worker = threading.Thread(target=notify)
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert not delivered
+        app.processEvents()
+        assert delivered == [(threading.get_ident(), DialogKind.ERROR, error)]
+        window._on_ym_status_update({"error": ""})
+        window._on_ym_status_update({"error": error})
+        app.processEvents()
+        assert len(delivered) == 2
     finally:
         window.exit()
 

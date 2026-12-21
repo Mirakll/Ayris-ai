@@ -38,9 +38,6 @@ tomlkit==0.13.2
 keyring==25.6.0
 numpy==1.26.4
 scipy==1.15.3
-requests==2.32.3
-av==18.1.0
-yandex-music==3.2.2
 sounddevice==0.5.1
 webrtcvad-wheels==2.0.14
 httpx==0.28.1
@@ -80,12 +77,13 @@ winrt-Windows.Media.Ocr==3.2.1; sys_platform == 'win32'
 winrt-Windows.Media.Control==3.2.1; sys_platform == 'win32'
 winrt-Windows.Storage.Streams==3.2.1; sys_platform == 'win32'
 winrt-Windows.Security.Credentials.UI==3.2.1; sys_platform == 'win32'
+winrt-Windows.Devices.Radios==3.2.1; sys_platform == 'win32'
+winrt-Windows.Devices.Enumeration==3.2.1; sys_platform == 'win32'
 
 # --- Инструменты проверок ---
 ruff==0.9.6
 black==25.1.0
 mypy==1.15.0
-types-requests==2.33.0.20260712
 pytest==8.3.4
 pytest-asyncio==0.25.3
 pytest-cov==6.0.0

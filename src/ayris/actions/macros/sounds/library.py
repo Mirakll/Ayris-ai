@@ -13,7 +13,7 @@ from typing import Protocol
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ayris.actions.macros.schema import CommandModel, SoundBinding, SoundSource
-from ayris.actions.macros.sounds.importer import load_wav, write_wav
+from ayris.actions.macros.sounds.importer import load_sound, load_wav, write_wav
 from ayris.actions.macros.sounds.mixer import SoundHandle, SoundMixer
 from ayris.audio.tts.base import AudioChunk
 from ayris.audio.tts.router import TtsRouter
@@ -108,15 +108,19 @@ class SoundLibrary:
                     f"unknown builtin sound: {binding.value}",
                     user_message=f"Встроенный звук «{binding.value}» не найден в манифесте.",
                 )
-            return load_wav(self.resources_dir / entry.file)
+            return load_sound(self.resources_dir / entry.file)
         if binding.source is SoundSource.FILE:
             path = self.sounds_dir / binding.value
             if not path.is_file():
-                raise SoundLibraryError(
-                    f"custom sound missing: {path}",
-                    user_message=f"Пользовательский звук «{binding.value}» не найден.",
-                )
-            return load_wav(path)
+                fallback = self.resources_dir / binding.value
+                if fallback.is_file():
+                    path = fallback
+                else:
+                    raise SoundLibraryError(
+                        f"custom sound missing: {path}",
+                        user_message=f"Пользовательский звук «{binding.value}» не найден.",
+                    )
+            return load_sound(path)
         return self._tts(binding.value)
 
     def play_binding(self, binding: SoundBinding, *, owner: str = "") -> SoundHandle:

@@ -11,6 +11,7 @@ from uuid import uuid4
 from ayris.audio.tts.base import AudioChunk
 from ayris.audio.tts.player import SpeechRequest, TtsPlayer
 from ayris.core.errors import AudioError
+from ayris.core.pipeline_trace import current_trace
 
 
 class MixPolicy(StrEnum):
@@ -118,6 +119,7 @@ class SoundMixer:
             defer_while_speaking=self.policy is MixPolicy.QUEUE,
             duck_gain=10.0 ** (self.duck_db / 20.0),
             on_finished=finish,
+            trace=current_trace(),
         )
         self._output.submit(request)
         if wait:

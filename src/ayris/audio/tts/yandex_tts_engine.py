@@ -103,10 +103,13 @@ class YandexTtsEngine(CloudTtsEngine):
         """POST a form body. ``pitch`` and ``stream`` have no counterpart here."""
         del pitch, stream
         voice = self._require_loaded()
+        voice_id = voice.voice_id
+        if not voice_id or voice_id.startswith(("ru_RU-", "v5_ru")) or voice_id == "baya":
+            voice_id = _DEFAULT_VOICE
         fields: dict[str, str] = {
             "text": text,
             "lang": self._options.option("language", "ru-RU"),
-            "voice": voice.voice_id or _DEFAULT_VOICE,
+            "voice": voice_id,
             "format": "lpcm",
             "sampleRateHertz": str(_SAMPLE_RATE),
             "speed": f"{self._speed_for_provider(speed):.2f}",

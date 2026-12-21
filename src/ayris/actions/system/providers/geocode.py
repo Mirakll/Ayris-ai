@@ -67,6 +67,87 @@ class Place:
 #: Countries whose name is noise in a spoken answer.
 _HOME_COUNTRIES: Final[frozenset[str]] = frozenset({"Россия", "Russia"})
 
+#: Irregular or compound Russian cities in prepositional case mapped to their nominative forms.
+_IRREGULAR_CITIES: Final[Mapping[str, str]] = {
+    "питер": "Санкт-Петербург",
+    "питере": "Санкт-Петербург",
+    "петербург": "Санкт-Петербург",
+    "петербурге": "Санкт-Петербург",
+    "санкт-петербурге": "Санкт-Петербург",
+    "санкт петербурге": "Санкт-Петербург",
+    "нижнем новгороде": "Нижний Новгород",
+    "великом новгороде": "Великий Новгород",
+    "ростове-на-дону": "Ростов-на-Дону",
+    "сергиевом посаде": "Сергиев Посад",
+    "набережных челнах": "Набережные Челны",
+    "минеральных водах": "Минеральные Воды",
+    "петропавловске-камчатском": "Петропавловск-Камчатский",
+    "орле": "Орёл",
+}
+
+#: Prepositional case endings to nominative case endings.
+_PREP_TO_NOM: Final[tuple[tuple[str, str], ...]] = (
+    ("бурге", "бург"),
+    ("граде", "град"),
+    ("поле", "поль"),
+    ("ске", "ск"),
+    ("кве", "ква"),
+    ("ии", "ия"),
+)
+
+#: Feminine prepositional endings in -e mapped to nominative -a.
+_PREP_FEMININE_E: Final[tuple[tuple[str, str], ...]] = (
+    ("ре", "ра"),
+    ("де", "да"),
+    ("те", "та"),
+    ("ке", "ка"),
+    ("ге", "га"),
+    ("фе", "фа"),
+    ("зе", "за"),
+)
+
+
+def _nominative_candidates(name: str) -> list[str]:
+    """Generate likely nominative forms of an inflected Russian city name.
+
+    Open-Meteo's geocoder indexes cities in their dictionary form (nominative).
+    When the query extractor leaves prepositional endings like «в Питере» or
+    «в Самаре», declining them to nominative forms ensures the geocoder finds
+    the right place instead of returning empty results or matching foreign villages.
+    """
+    raw = name.strip()
+    low = raw.casefold()
+
+    if low in _IRREGULAR_CITIES:
+        return [_IRREGULAR_CITIES[low], raw]
+
+    cands: list[str] = []
+    for prep, nom in _PREP_TO_NOM:
+        if low.endswith(prep) and len(raw) > len(prep):
+            cands.append(raw[: -len(prep)] + nom)
+
+    if low.endswith("и") and len(raw) > 2:
+        cands.append(raw[:-1] + "ь")
+        cands.append(raw)
+
+    if low.endswith("е") and len(raw) > 2:
+        for prep, nom in _PREP_FEMININE_E:
+            if low.endswith(prep) and len(raw) > len(prep) + 1:
+                cands.append(raw[: -len(prep)] + nom)
+        cands.append(raw[:-1])
+        cands.append(raw[:-1] + "а")
+        cands.append(raw[:-1] + "ь")
+
+    cands.append(raw)
+    seen: set[str] = set()
+    res: list[str] = []
+    for c in cands:
+        c_low = c.casefold()
+        if c_low not in seen:
+            seen.add(c_low)
+            res.append(c)
+    return res
+
 
 def geocode(fetcher: HttpFetcher, city: str, *, language: str = "ru") -> Place:
     """Resolve a city name to coordinates and a time zone.
@@ -84,11 +165,36 @@ def geocode(fetcher: HttpFetcher, city: str, *, language: str = "ru") -> Place:
     name = " ".join(city.split()).strip()
     if not name:
         raise InstantNotFound("empty city name", user_message="Не поняла, о каком городе речь.")
-    payload = fetcher.get_json(
-        GEOCODE_URL,
-        params={"name": name, "count": 1, "language": language, "format": "json"},
+
+    candidates = _nominative_candidates(name)
+    fallback_place: Place | None = None
+    last_not_found: InstantNotFound | None = None
+
+    for cand in candidates:
+        payload = fetcher.get_json(
+            GEOCODE_URL,
+            params={"name": cand, "count": 1, "language": language, "format": "json"},
+        )
+        try:
+            place = parse_place(payload, name)
+        except InstantNotFound as exc:
+            last_not_found = exc
+            continue
+
+        if place.name.casefold() == cand.casefold():
+            return place
+        if fallback_place is None:
+            fallback_place = place
+
+    if fallback_place is not None:
+        return fallback_place
+
+    if last_not_found is not None:
+        raise last_not_found
+    raise InstantNotFound(
+        f"geocoder has no result for {name!r}",
+        user_message=f"Не нашла город «{name}».",
     )
-    return parse_place(payload, name)
 
 
 def parse_place(payload: Any, city: str) -> Place:

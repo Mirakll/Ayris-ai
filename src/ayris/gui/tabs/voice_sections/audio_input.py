@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QSignalBlocker, QTimer, Signal
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from ayris.audio.barge_in import runtime_status as barge_in_status
-from ayris.audio.devices import DeviceDirection, list_devices
+from ayris.audio.devices import DeviceDirection, list_live_devices, resolve_live_device
 from ayris.audio.endpoint_runtime import ENDPOINT_PATHS, endpoint_status, endpoint_values
 from ayris.audio.endpointing import endpoint_rules
 from ayris.audio.worker_source import worker_calibration_source
@@ -103,14 +104,13 @@ class AudioInputSection:
 
     def _build(self) -> None:
         tab = self._tab
-        tab.add_header("Аудио вход")
+        tab.add_header("Аудио")
 
         self._device_combo = ThemedComboBox()
         tab.tame_combo(self._device_combo)
         self._device_notice = QLabel("")
         self._device_notice.setProperty("role", "muted")
         self._device_notice.setWordWrap(True)
-        self._populate_devices()
         tab.bind_combo(self._device_combo, "voice.audio_input.device", "Устройство записи")
         device_body = tab.panel()
         device_layout = QHBoxLayout(device_body)
@@ -118,7 +118,7 @@ class AudioInputSection:
         device_layout.setSpacing(tab.theme.metric("spacing_sm"))
         device_layout.addWidget(self._device_combo, 1)
         refresh_button = QPushButton("Обновить")
-        refresh_button.setToolTip("Перечитать список устройств после подключения микрофона")
+        refresh_button.setToolTip("Обновить список микрофонов, динамиков и наушников")
         refresh_button.clicked.connect(self._rescan_devices)
         device_layout.addWidget(refresh_button)
         # A block (stacked), not a card (side-by-side): the body is a combo + a
@@ -126,10 +126,24 @@ class AudioInputSection:
         # card's minimum width and forces a horizontal scrollbar on a narrow page.
         tab.add_block(
             "Устройство записи",
-            "Микрофон для распознавания. «Обновить» перечитывает список после hot-plug.",
+            "Микрофон для распознавания. «Обновить» перечитывает оба списка устройств.",
             device_body,
         )
         tab.add_widget(self._device_notice)
+
+        self._output_combo = ThemedComboBox()
+        tab.tame_combo(self._output_combo)
+        self._output_notice = QLabel()
+        self._output_notice.setProperty("role", "muted")
+        self._output_notice.setWordWrap(True)
+        tab.bind_combo(self._output_combo, "voice.tts.output_device", "Устройство вывода")
+        tab.add_block(
+            "Устройство вывода",
+            "Динамики или наушники для звука Ayris.",
+            self._output_combo,
+        )
+        tab.add_widget(self._output_notice)
+        self._populate_devices()
 
         self._gain = SliderField(
             tab.theme, minimum=10, maximum=1000, value=100, unit="%", label="Усиление"
@@ -174,14 +188,13 @@ class AudioInputSection:
         )
 
         self._build_endpoint_card()
-        self._barge_status = QLabel("Проверяем доступность. Для перебивания доступен PTT.")
+        self._barge_status = QLabel("Проверяем доступность…")
         self._barge_status.setProperty("role", "secondary")
         self._barge_status.setWordWrap(True)
         self._barge_status.setAccessibleName("Доступность голосового перебивания")
         tab.add_block(
             "Голосовое перебивание",
-            "Во время ответа обратитесь по имени: «Айрис, стоп» или произнесите новую команду. "
-            "PTT и кнопка отмены доступны независимо от голосового перебивания.",
+            "Во время ответа скажите «Айрис, стоп» или обратитесь по имени с новой командой.",
             self._barge_status,
         )
         self._build_calibrate_card()
@@ -336,16 +349,14 @@ class AudioInputSection:
         if self._endpoint_disposed:
             return
         if isinstance(result, dict) and isinstance(result.get("message"), str):
-            self._barge_status.setText(result["message"])
+            self._barge_status.setText(result["message"].removesuffix(" Используйте PTT."))
         else:
             self._on_barge_error("")
 
     def _on_barge_error(self, _message: str) -> None:
         self._barge_busy = False
         if not self._endpoint_disposed:
-            self._barge_status.setText(
-                "Доступность голосового перебивания не подтверждена. Используйте PTT."
-            )
+            self._barge_status.setText("Не удалось проверить голосовое перебивание.")
 
     def _build_calibrate_card(self) -> None:
         tab = self._tab
@@ -391,48 +402,54 @@ class AudioInputSection:
         return self._enumerator_cache
 
     def _populate_devices(self) -> None:
-        current = self._tab.manager.settings.voice.audio_input.device
-        with QSignalBlocker(self._device_combo):
-            self._device_combo.clear()
-            self._device_combo.addItem("Системное по умолчанию", _DEFAULT_DEVICE)
-            seen = {_DEFAULT_DEVICE}
-            for device in self._devices():
-                self._device_combo.addItem(device.label, device.id)
-                seen.add(device.id)
-            missing = bool(current) and current not in seen
-            if missing:
-                self._device_combo.addItem(f"{current} (недоступно)", current)
-            index = self._device_combo.findData(current)
-            if index >= 0:
-                self._device_combo.setCurrentIndex(index)
-        self._update_device_notice(missing=missing)
-
-    def _devices(self) -> tuple[AudioDevice, ...]:
+        voice = self._tab.manager.settings.voice
         enumerator = self._enumerator()
-        if enumerator is None:
-            return ()
-        try:
-            return list_devices(enumerator, DeviceDirection.INPUT)
-        except AudioError:
-            _log.warning("не удалось перечислить устройства записи")
-            return ()
+        raw = voice.audio_input.aec == "webrtc"
+        for combo, notice, direction, spec in (
+            (
+                self._device_combo,
+                self._device_notice,
+                DeviceDirection.INPUT,
+                voice.audio_input.device,
+            ),
+            (
+                self._output_combo,
+                self._output_notice,
+                DeviceDirection.OUTPUT,
+                voice.tts.output_device,
+            ),
+        ):
+            selected = spec
+            devices: tuple[AudioDevice, ...] = ()
+            if enumerator is not None:
+                try:
+                    devices = list_live_devices(enumerator, direction, raw=raw)
+                except AudioError:
+                    _log.warning("не удалось перечислить устройства %s", direction.role)
+                if spec:
+                    with suppress(AudioError):
+                        selected = resolve_live_device(
+                            enumerator, spec, direction=direction, raw=raw
+                        ).id
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItem("Системное по умолчанию", _DEFAULT_DEVICE)
+                for device in devices:
+                    combo.addItem(device.label, device.id)
+                missing = combo.findData(selected) == -1
+                if missing:
+                    combo.addItem(f"{selected} (недоступно)", selected)
+                combo.setCurrentIndex(combo.findData(selected))
+            notice.setText(
+                "Выбранное устройство сейчас недоступно. Подключите его или выберите другое."
+                if missing
+                else ""
+            )
 
     def _rescan_devices(self) -> None:
-        enumerator = self._enumerator()
-        if enumerator is not None:
-            try:
-                enumerator.refresh()
-            except Exception:
-                _log.exception("не удалось перечитать устройства")
+        self._tab.flush_pending()
+        # Reinitialising PortAudio here would invalidate the player's open stream.
         self._populate_devices()
-
-    def _update_device_notice(self, *, missing: bool) -> None:
-        if missing:
-            self._device_notice.setText(
-                "Выбранное устройство сейчас недоступно — подключите его или выберите другое."
-            )
-        else:
-            self._device_notice.setText("")
 
     # -- level meter --------------------------------------------------------
 

@@ -58,6 +58,7 @@ from ayris.actions.system.providers import (
 from ayris.actions.system.providers.base import OFFLINE_MESSAGE
 from ayris.actions.system.providers.base import InstantAnswer as Answer
 from ayris.actions.system.providers.page import MAX_SENTENCES, PageSummary, split_sentences
+from ayris.actions.system.providers.weather import parse_weather_query
 from ayris.core.config import get_settings
 from ayris.core.errors import ActionError, ActionParamsInvalid, ParamProblem
 from ayris.nlu.numbers import plural_form
@@ -175,6 +176,10 @@ def strip_subject(query: str, provider: InstantProvider) -> str:
     (:attr:`~ayris.actions.system.providers.base.InstantProvider.wants_phrase`)
     keeps the prepositions too, because it is given a question and not a subject.
     """
+    if provider.kind == "weather":
+        # Проверяем до удаления «сегодня/сейчас», иначе «сегодня и завтра»
+        # незаметно превращается в прогноз только на завтра.
+        parse_weather_query(query)
     words = _clean(query)
     if provider.wants_phrase:
         return " ".join(words)
@@ -182,6 +187,8 @@ def strip_subject(query: str, provider: InstantProvider) -> str:
         for trigger in sorted(provider.triggers, key=len, reverse=True):
             words = _without(words, trigger.split())
     kept = [word for word in words if word not in _SUBJECT_NOISE]
+    if provider.kind == "weather":
+        kept = [word for word in kept if word not in {"будет", "расскажи", "улице", "меня"}]
     return " ".join(kept)
 
 
@@ -299,6 +306,8 @@ def answer_now(
     cache = get_cache()
     key = provider.cache_key(subject)
     stored = cache.peek(key)
+    if stored is not None and not provider.cache_matches(stored, subject, now=moment):
+        stored = None
     ttl = ttl_for(provider.kind)
     if not fresh and stored is not None and ttl > 0 and stored.age_sec(now=moment) < ttl:
         _log.debug("мгновенный ответ из кэша: %s", key)
@@ -443,7 +452,14 @@ class InstantAnswer(Action):
                 problems=[ParamProblem("kind", f"неизвестный тип {kind or '—'}")],
                 user_message="Не знаю такого вида ответа. Просто спросите словами.",
             )
-        subject = strip_subject(params.query, provider) if not params.kind.strip() else params.query
+        subject = (
+            strip_subject(params.query, provider)
+            if not params.kind.strip()
+            or (kind == "weather" and detect_kind(params.query, table) == kind)
+            else params.query
+        )
+        if kind == "weather" and not parse_weather_query(subject).city:
+            subject = f"{get_settings().actions.instant.city} {subject}".strip()
         if not subject and kind in _NEEDS_CITY:
             subject = get_settings().actions.instant.city
         now = time.time()

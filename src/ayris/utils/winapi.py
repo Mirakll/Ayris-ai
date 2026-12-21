@@ -129,6 +129,7 @@ __all__ = [
     "current_thread_id",
     "current_user_is_admin",
     "cursor_position",
+    "desktop_folder",
     "destroy_physical_monitors",
     "display_device",
     "dpi_for_monitor",
@@ -172,6 +173,7 @@ __all__ = [
     "set_window_position",
     "shell_execute",
     "shell_execute_ex",
+    "shell_execute_independent",
     "show_window",
     "switch_to_this_window",
     "terminate_process",
@@ -719,6 +721,24 @@ def _win_function(library: str, function: str) -> Any | None:
         return None
 
 
+def desktop_folder(*, public: bool = False) -> str:
+    """Путь рабочего стола Windows, включая перенаправление в OneDrive."""
+    get_folder = _win_function("shell32", "SHGetFolderPathW")
+    if get_folder is None:
+        return ""
+    get_folder.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_wchar_p,
+    ]
+    get_folder.restype = ctypes.c_long
+    buffer = ctypes.create_unicode_buffer(260)
+    csidl = 0x19 if public else 0x10  # COMMON_DESKTOPDIRECTORY / DESKTOPDIRECTORY
+    return buffer.value if get_folder(None, csidl, None, 0, buffer) == 0 else ""
+
+
 def _require(library: str, function: str) -> Any:
     """Look up an entry point or raise. Every wrapper below starts here."""
     if sys.platform != "win32":
@@ -1203,6 +1223,79 @@ def shell_execute(
         verb=verb,
         show=show,
     ).pid
+
+
+def shell_execute_independent(
+    file: str,
+    *,
+    arguments: str = "",
+    directory: str = "",
+    verb: str = "open",
+    show: int = SW_SHOWNORMAL,
+) -> int:
+    """Launch a program via Windows Explorer so it runs as an independent top-level process.
+
+    Invokes Windows Explorer to create the process, ensuring it appears in Windows
+    Task Manager under its own name rather than nested as a child process of Python/Ayris.
+
+    Falls back to :func:`shell_execute` if needed.
+    """
+    try:
+        import subprocess
+
+        import psutil
+
+        # Web and network URLs must open via Windows shell association (default browser),
+        # not via explorer.exe which falls back to opening File Explorer ("Документы").
+        is_url = file.startswith(("http://", "https://", "ftp://", "mailto:")) or "://" in file
+        if is_url:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            subprocess.Popen(["cmd.exe", "/c", "start", "", file], creationflags=flags)
+            return 0
+
+        pids_before = set(psutil.pids())
+        if not arguments:
+            # Invoking explorer.exe <file> delegates to the desktop shell,
+            # ensuring explorer.exe is the parent process in the kernel and Task Manager.
+            proc = subprocess.Popen(["explorer.exe", file])
+            proc.wait(timeout=3.0)
+            for _ in range(15):
+                time.sleep(0.05)
+                diff = set(psutil.pids()) - pids_before
+                for pid in diff:
+                    try:
+                        p = psutil.Process(pid)
+                        if p.name().lower() != "explorer.exe":
+                            return int(pid)
+                    except Exception:
+                        pass
+            return 0
+        else:
+            # When arguments are present, use cmd /c start
+            cmd = ["cmd.exe", "/c", "start", "", file]
+            if arguments:
+                cmd.extend(arguments.split())
+            proc = subprocess.Popen(cmd, cwd=directory or None)
+            proc.wait(timeout=3.0)
+            for _ in range(15):
+                time.sleep(0.05)
+                diff = set(psutil.pids()) - pids_before
+                for pid in diff:
+                    try:
+                        p = psutil.Process(pid)
+                        if p.name().lower() not in ("cmd.exe", "conhost.exe"):
+                            return int(pid)
+                    except Exception:
+                        pass
+            return 0
+    except Exception:
+        return shell_execute(
+            file,
+            arguments=arguments,
+            directory=directory,
+            verb=verb,
+            show=show,
+        )
 
 
 def shell_execute_ex(
@@ -1856,6 +1949,29 @@ def cursor_position() -> tuple[int, int]:
     if not get_pos(ctypes.byref(point)):
         raise _last_error("GetCursorPos")
     return int(point.x), int(point.y)
+
+
+def window_root_at(x: int, y: int) -> int:
+    """Top-level window receiving a hit at a physical screen point."""
+    hit = _require("user32", "WindowFromPoint")
+    hit.restype = ctypes.c_void_p
+    hit.argtypes = [_POINT]
+    hwnd = hit(_POINT(x, y))
+    if not hwnd:
+        return 0
+    ancestor = _require("user32", "GetAncestor")
+    ancestor.restype = ctypes.c_void_p
+    ancestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    return int(ancestor(hwnd, 2) or hwnd)  # GA_ROOT
+
+
+def window_is_owned_by(hwnd: int, owner: int, pid: int) -> bool:
+    """Whether a visible surface is the addressed window or a popup it owns."""
+    while hwnd and window_pid(hwnd) == pid:
+        if hwnd == owner:
+            return True
+        hwnd = window_owner(hwnd)
+    return False
 
 
 def monitor_from_point(x: int, y: int, flags: int = MONITOR_DEFAULTTONEAREST) -> int:

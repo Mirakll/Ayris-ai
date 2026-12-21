@@ -68,6 +68,7 @@ from ayris.audio.capture import (
 from ayris.audio.denoise import DenoiseMode, DenoiseSettings, DenoiseStream
 from ayris.audio.devices import AudioBackend, AudioDevice, DeviceChange, SoundDeviceBackend
 from ayris.audio.endpointing import endpoint_rules
+from ayris.audio.music_commands import STOP_WORD
 from ayris.audio.render_reference import decode_batch
 from ayris.audio.ring_buffer import DEFAULT_PRE_ROLL_MS
 from ayris.audio.segmenter import (
@@ -136,6 +137,7 @@ _MAX_CACHED_SEGMENTS: Final = 32
 _MAX_CACHED_AUDIO_SEC: Final = 130
 _MAX_PENDING_WAKE_VERIFICATIONS: Final = 1
 _BARGE_OPENWAKEWORD_GAIN: Final = 32.0
+_WAKE_TEST_LEASE_SEC: Final = 8.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +158,7 @@ class _WakeVerification:
     verification_phrases: tuple[str, ...]
     manual: bool
     barge: bool
+    test: bool = False
 
 
 class AudioWorker(Worker):
@@ -190,11 +193,14 @@ class AudioWorker(Worker):
         self._wake: WakeWordDetector | None = None
         self._wake_timeline: tuple[WakeWordDetector, int, int, int, int] | None = None
         self._music: WakeWordDetector | None = None
+        # Last contiguous shortcut frame: position, AEC route, drops and errors.
+        self._shortcut_input: tuple[int, int | None, int, int] | None = None
         self._wake_verifier: WakeVerifier | None = None
         self._wake_fallback_verifier: WakeVerifier | None = None
         self._wake_jobs: deque[_WakeVerification] = deque()
         self._wake_verify_thread: threading.Thread | None = None
         self._wake_revision = 0
+        self._wake_test_until = 0.0
         self._wake_eligible_from = 0
         self._segment_events: OrderedDict[int, JsonObject] = OrderedDict()
         self._segment_origin: int | None = None
@@ -383,15 +389,23 @@ class AudioWorker(Worker):
         once: a meter that moves while the sphere stays dark is precisely the
         picture of a gate set too high.
         """
-        segmenter = self._segmenter
+        with self._detect_lock:
+            segmenter = self._segmenter
+            vad = segmenter.vad if segmenter is not None else None
+            gate_db = vad.gate_db if vad is not None else None
+            vad_db = vad.rms_db if vad is not None and not self._input_blocked_locked() else None
+            is_speech = bool(segmenter is not None and vad_db is not None and segmenter.is_speech)
+            if self._microphone_muted:
+                level = AudioLevel()
         self.emit(
             "level",
             {
-                "rms": round(level.rms, 4),
+                "rms": level.rms,
                 "peak": round(level.peak, 4),
                 "clipped": level.clipped,
-                "is_speech": segmenter.is_speech if segmenter is not None else False,
-                "gate_db": round(segmenter.vad.gate_db, 1) if segmenter is not None else 0.0,
+                "is_speech": is_speech,
+                "gate_db": gate_db,
+                "vad_db": vad_db,
             },
         )
 
@@ -430,16 +444,18 @@ class AudioWorker(Worker):
                     self._wake_eligible_from = frame.position
                     return
             shadow_allowed = False
+            aec = None
             route_revision = None
             if (
                 self._tts_active
-                and not self._manual_capture
                 and frame is not None
                 and frame.aec_trustworthy
                 and not frame.discontinuity
             ):
                 aec = self._aec.status()
-                shadow_allowed = bool(self._barge_in_status_locked(aec)["available"])
+                shadow_allowed = not self._manual_capture and bool(
+                    self._barge_in_status_locked(dict(aec))["available"]
+                )
                 route_revision = aec.get("route_revision")
             if self._input_blocked_locked() and not shadow_allowed:
                 if self._barge_shadow:
@@ -449,6 +465,7 @@ class AudioWorker(Worker):
                         self._discard_audio_locked(advance_cutoff=False)
                 if self._capture is not None:
                     self._wake_eligible_from = frame.position if frame else self._capture.position
+                self._push_shortcuts_locked(pcm, frame, aec)
                 return
             position = (
                 frame.position
@@ -511,8 +528,7 @@ class AudioWorker(Worker):
                     else pcm
                 )
                 self._wake.push(wake_pcm)
-            if not shadow_allowed and self._music_enabled and self._music is not None:
-                self._music.push(pcm)
+            self._push_shortcuts_locked(pcm, frame, aec)
             segmenter = self._segmenter
             denoiser = self._denoise
             if segmenter is None or denoiser is None:
@@ -537,7 +553,7 @@ class AudioWorker(Worker):
                 segmenter.push(clean, recording=recording)
         needs_verifier = self._wake is not None and self._wake.settings.enabled
         if (
-            (self._music_enabled and self._music is None)
+            ((self._music_enabled or self._voice_stop_enabled_locked()) and self._music is None)
             or (needs_verifier and self._wake_verifier is None)
         ) and monotonic() >= self._music_retry_at:
             self._ensure_music_detector()
@@ -658,6 +674,7 @@ class AudioWorker(Worker):
                 verification_phrases=verification_phrases,
                 manual=manual,
                 barge=barge,
+                test=not manual and verification_started < self._wake_test_until,
             )
             if background:
                 if len(self._wake_jobs) >= _MAX_PENDING_WAKE_VERIFICATIONS:
@@ -914,6 +931,20 @@ class AudioWorker(Worker):
                 if self._evicted_through_position >= wake_start:
                     _log.info("wake rejected: beginning of verified utterance evicted")
                     return
+            if job.test:
+                if monotonic() >= self._wake_test_until:
+                    return
+                self._wake_revision += 1
+                self.emit(
+                    "wake_word",
+                    {
+                        "phrase": confirmed.phrase if confirmed is not None else detection.phrase,
+                        "score": detection.score,
+                        "engine": detection.engine,
+                        "test": True,
+                    },
+                )
+                return
             if barge and confirmed is not None:
                 self._wake_revision += 1
                 self._barge_in_pending = {
@@ -1074,14 +1105,59 @@ class AudioWorker(Worker):
                     return None
                 self._detection_changed.wait(min(remaining, 0.05))
 
-    def _on_music(self, detection: WakeDetection) -> None:
+    def _voice_stop_enabled_locked(self) -> bool:
+        return self._voice_enabled and (
+            self.params.get("mic_mode") != _PTT_ONLY_MODE or self._input_scope.active
+        )
+
+    def _reset_shortcuts_locked(self) -> None:
+        self._shortcut_input = None
+        if self._music is not None:
+            self._music.reset()
+
+    def _push_shortcuts_locked(
+        self, pcm: bytes, frame: CapturedFrame | None, aec: JsonObject | None
+    ) -> None:
+        detector = self._music
+        if detector is None:
+            return
+        route = None
+        if self._tts_active:
+            allowed = (
+                aec is not None
+                and self._voice_stop_enabled_locked()
+                and bool(self._barge_in_status_locked(dict(aec), for_stop=True)["available"])
+            )
+            revision = aec.get("route_revision") if aec is not None else None
+            route = revision if type(revision) is int else None
+        else:
+            allowed = not self._input_blocked_locked() and (
+                self._music_enabled or self._voice_stop_enabled_locked()
+            )
+        if not allowed or (frame is not None and frame.discontinuity):
+            if self._shortcut_input is not None:
+                self._reset_shortcuts_locked()
+            return
+        previous = self._shortcut_input
+        first = frame.position - len(pcm) // 2 if frame is not None else (previous or (0,))[0]
+        stats = detector.stats
+        if previous is not None and previous != (first, route, stats.dropped, stats.errors):
+            detector.reset()
+        self._shortcut_input = (first + len(pcm) // 2, route, stats.dropped, stats.errors)
+        detector.push(pcm)
+
+    def _on_music(self, detection: WakeDetection, *, revision: int | None = None) -> None:
         with self._detect_lock:
             if (
-                not self._music_enabled
-                or self._input_blocked_locked()
-                or self._music is None
+                self._music is None
+                or (revision is not None and revision != self._music_revision)
                 or detection.generation != self._music.generation
             ):
+                return
+            if detection.phrase == STOP_WORD and self._voice_stop_enabled_locked():
+                self._on_voice_stop_locked(detection)
+                return
+            if not self._music_enabled or self._input_blocked_locked() or self._tts_active:
                 return
             _log.info(
                 "music_command: phrase=%r score=%.4f generation=%d",
@@ -1101,7 +1177,37 @@ class AudioWorker(Worker):
                 },
             )
 
-    def _barge_in_status_locked(self, aec: JsonObject | None = None) -> JsonObject:
+    def _on_voice_stop_locked(self, detection: WakeDetection) -> None:
+        detector = self._music
+        last = self._shortcut_input
+        if detector is None or last is None or not 0.8 <= detection.score <= 1.0:
+            return
+        stats = detector.stats
+        if last[2:] != (stats.dropped, stats.errors):
+            return
+        if self._tts_active:
+            aec = self._aec.status()
+            if (
+                aec.get("route_revision") != last[1]
+                or not self._barge_in_status_locked(aec, for_stop=True)["available"]
+            ):
+                return
+        elif self._input_blocked_locked():
+            return
+        # Отбрасываем и PCM слова, и кандидатов имени, ожидающих подтверждения.
+        self._listen_until = 0.0
+        self._manual_capture = False
+        self._discard_audio_locked()
+        _log.info("voice_stop: generation=%d tts=%s", self._music_generation, self._tts_active)
+        self.emit(
+            "voice_stop",
+            {"generation": self._music_generation, "score": detection.score},
+            scope=self._input_scope,
+        )
+
+    def _barge_in_status_locked(
+        self, aec: JsonObject | None = None, *, for_stop: bool = False
+    ) -> JsonObject:
         if aec is None:
             aec = self._aec.status()
         if self._tts_render_epoch:
@@ -1113,7 +1219,11 @@ class AudioWorker(Worker):
         # WebRTC сверяет наблюдаемый RAW-тракт и PCM каждого кадра. Запись
         # приёмки остаётся в диагностике и не привязывает этот допуск к TTS.
         if aec.get("backend") == WEBRTC_BACKEND:
-            if self._barge_shadow and aec.get("route_revision") != self._barge_route_revision:
+            if (
+                not for_stop
+                and self._barge_shadow
+                and aec.get("route_revision") != self._barge_route_revision
+            ):
                 aec["route_problem"] = "route_changed_during_barge_in"
         else:
             aec["physical_acceptance"] = self._acoustic_acceptance.permits(
@@ -1125,7 +1235,7 @@ class AudioWorker(Worker):
             wake is not None and wake.settings.enabled and wake.stats.loaded and wake.stats.running
         )
         verifier_ready = False
-        if ready and self._wake_verifier is not None and wake is not None:
+        if not for_stop and ready and self._wake_verifier is not None and wake is not None:
             with suppress(Exception):
                 verifier_ready = bool(self._wake_verifier.phrases(wake.phrases))
         capture = self._capture
@@ -1138,11 +1248,12 @@ class AudioWorker(Worker):
                 and not self._capture_transitions
                 and (not self._diagnostic_token or diagnostic)
             ),
-            wake_ready=ready,
-            verifier_ready=verifier_ready,
+            wake_ready=self._music is not None if for_stop else ready,
+            verifier_ready=for_stop or verifier_ready,
             voice_enabled=self._voice_enabled,
             muted=self._microphone_muted,
             diagnostic=diagnostic,
+            allow_music=for_stop,
         )
 
     @method()
@@ -1247,8 +1358,7 @@ class AudioWorker(Worker):
         self._reset_segment_clock_locked()
         if self._wake is not None:
             self._wake.reset()
-        if self._music is not None:
-            self._music.reset()
+        self._reset_shortcuts_locked()
 
     def _cancel_detection_locked(self, *, advance_cutoff: bool = True) -> None:
         """Остановка/разрыв тракта отменяет реплику, не создавая final из её начала."""
@@ -1375,8 +1485,8 @@ class AudioWorker(Worker):
                     self._blocked_until = 0.0
             if not bool(params.get("manual", False)) and not tts:
                 self._manual_capture = False
-            if generation != self._music_generation and self._music is not None:
-                self._music.reset()
+            if generation != self._music_generation:
+                self._reset_shortcuts_locked()
             self._voice_enabled = enabled
             self._tts_active = tts
             self._music_enabled = music
@@ -1392,7 +1502,8 @@ class AudioWorker(Worker):
                 self._barge_shadow = False
                 self._barge_in_owner = RequestScope()
                 self._barge_in_capture = None
-        if music:
+            needs_shortcuts = music or (self._voice_stop_enabled_locked() and self._music is None)
+        if needs_shortcuts:
             self._ensure_music_detector()
         return {
             "enabled": enabled,
@@ -1427,12 +1538,13 @@ class AudioWorker(Worker):
                 self._wake_eligible_from = self._capture.position
             self._music_retry_at = 0.0
             previous, self._music = self._music, None
+            self._shortcut_input = None
             self._wake_verifier = None
             self._wake_fallback_verifier = None
         if previous is not None:
             previous.stop()
-        # Подтверждение имени нужно до первого обращения, даже без музыки.
-        if bool(params.get("wake_enabled", True)) and params.get("mic_mode") != _PTT_ONLY_MODE:
+        # «Стоп» нужен и при выключенном распознавании имени.
+        if params.get("mic_mode") != _PTT_ONLY_MODE:
             self._ensure_music_detector()
 
     def _ensure_music_detector(self) -> None:
@@ -1483,9 +1595,9 @@ class AudioWorker(Worker):
                 if model is None:
                     with self._detect_lock:
                         if revision == self._music_revision:
-                            self._music_error = "Для музыкальных команд нужна модель Vosk."
+                            self._music_error = "Для «Стоп» и музыкальных команд нужна модель Vosk."
                     self.log.warning(
-                        "Музыкальные команды недоступны: Vosk не найден в %s",
+                        "«Стоп» и музыкальные команды недоступны: Vosk не найден в %s",
                         get_paths().stt_models_dir,
                     )
                     return
@@ -1501,7 +1613,8 @@ class AudioWorker(Worker):
                         options={"model_path": str(model)},
                     ),
                     callbacks=WakeWordCallbacks(
-                        on_detected=self._on_music, on_error=self._on_wake_error
+                        on_detected=lambda detection: self._on_music(detection, revision=revision),
+                        on_error=self._on_wake_error,
                     ),
                     engine=engine,
                     own_engine=True,
@@ -1815,6 +1928,7 @@ class AudioWorker(Worker):
             "input_rms_dbfs": round(stats.input_level.rms_db, 1),
             "input_silence_ms": stats.input_silence_ms,
             "position": capture.position,
+            "capture_generation": capture.generation,
             "aec": aec_status,
             "barge_in": barge_status,
         }
@@ -1997,7 +2111,7 @@ class AudioWorker(Worker):
             "aggressiveness": settings.aggressiveness,
             "threshold": settings.threshold,
             "noise_floor_db": settings.noise_floor_db,
-            "gate_db": round(segmenter.vad.gate_db, 1),
+            "gate_db": segmenter.vad.gate_db,
             "frame_ms": settings.frame_ms,
             "state": stats.state.value,
             "is_speech": segmenter.is_speech,
@@ -2026,6 +2140,29 @@ class AudioWorker(Worker):
                 "reduction_db": round(denoise.reduction_db, 1),
             },
         }
+
+    @method()
+    def wake_test(self, params: JsonObject) -> JsonObject:
+        """Keep test detections out of the conversation while the settings tab is open."""
+        enabled = params.get("enabled") is True
+        capture = self._capture
+        if enabled:
+            status = self.wake({})
+            if capture is None or not capture.detection_ready or not self._voice_enabled:
+                return {"active": False, "error": "Нет сигнала с микрофона."}
+            if not status.get("enabled") or not status.get("verification_required"):
+                return {"active": False, "error": "Включите активацию голосом в настройках."}
+            if not status.get("running") or not status.get("loaded"):
+                return {
+                    "active": False,
+                    "error": status.get("error") or "Детектор слова активации ещё не готов.",
+                }
+        with self._detect_lock:
+            now = monotonic()
+            if enabled != (now < self._wake_test_until):
+                self._wake_revision += 1
+            self._wake_test_until = now + _WAKE_TEST_LEASE_SEC if enabled else 0.0
+        return {"active": enabled}
 
     @method()
     def wake(self, _params: JsonObject) -> JsonObject:
@@ -2711,10 +2848,14 @@ def translate_audio_event(kind: str, payload: JsonObject) -> Event | None:
     from ayris.core.events import AudioLevelChanged
 
     if kind == "level":
+        gate_db = payload.get("gate_db")
+        vad_db = payload.get("vad_db")
         return AudioLevelChanged(
             rms=float(payload.get("rms", 0.0)),
             peak=float(payload.get("peak", 0.0)),
             is_speech=bool(payload.get("is_speech", False)),
+            gate_db=float(gate_db) if isinstance(gate_db, int | float) else None,
+            vad_db=float(vad_db) if isinstance(vad_db, int | float) else None,
         )
     if kind == "speech_started":
         return _speech_started(payload)
@@ -2744,6 +2885,16 @@ def translate_audio_event(kind: str, payload: JsonObject) -> Event | None:
             generation=int(_as_float(payload.get("generation"), 0.0)),
             monotonic_ns=int(_as_float(payload.get("monotonic_ns"), 0.0)),
         )
+    if kind == "voice_stop":
+        from ayris.core.events import VoiceStopDetected
+
+        generation = payload.get("generation")
+        if type(generation) is not int:
+            return None
+        return VoiceStopDetected(
+            generation=generation,
+            confidence=_as_float(payload.get("score"), 0.0),
+        )
     if kind == "speech_ended":
         return _speech_ended(payload)
     if kind == "state":
@@ -2770,6 +2921,7 @@ def _wake_word(payload: JsonObject) -> Event:
         engine=str(payload.get("engine", "")),
         monotonic_ns=int(payload.get("monotonic_ns", 0)),
         sample_position=int(payload.get("position", 0)),
+        test=payload.get("test") is True,
     )
 
 

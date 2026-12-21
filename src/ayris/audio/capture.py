@@ -895,6 +895,10 @@ class AudioCapture:
             self._muted = muted
             self._revision += 1
             self._blocks.clear()
+            self._accumulator.take()
+            self._input_accumulator.take()
+            self._last_level = self._last_input_level = AudioLevel()
+            self._input_silent_frames = 0
             self._discontinuity = True
             if self._aec is not None:
                 self._aec.reset("capture_mute_changed")
@@ -966,9 +970,17 @@ class AudioCapture:
                 or settings.frame_ms != previous.frame_ms
                 or settings.raw != previous.raw
             )
-            if reopen and self._state is CaptureState.RUNNING:
+            if reopen and self._state in {CaptureState.RUNNING, CaptureState.DEVICE_LOST}:
+                if self._muted and settings.mute_stops_stream:
+                    return
                 self._close()
-                self._open(fallback=True)
+                self._ring.clear()
+                try:
+                    self._open(fallback=True)
+                except AudioError as exc:
+                    self._set_state(CaptureState.DEVICE_LOST, exc.user_message)
+                    raise
+                self._set_state(CaptureState.RUNNING, "")
 
     # ------------------------------------------------------------------ read
 
@@ -1109,12 +1121,25 @@ class AudioCapture:
     def _open(self, *, fallback: bool) -> None:
         """Resolve the configured device and open a stream.  Lock held."""
         settings = self._settings
-        device = resolve_device(
-            self._backend,
-            settings.device,
-            direction=DeviceDirection.INPUT,
-            fallback=fallback and not settings.raw,
-        )
+        try:
+            device = resolve_device(
+                self._backend,
+                settings.device,
+                direction=DeviceDirection.INPUT,
+                fallback=False,
+                raw=settings.raw,
+            )
+        except AudioError:
+            refresh = getattr(self._backend, "refresh", None)
+            if settings.device and self._stream is None and callable(refresh):
+                refresh()
+            device = resolve_device(
+                self._backend,
+                settings.device,
+                direction=DeviceDirection.INPUT,
+                fallback=fallback and not settings.raw,
+                raw=settings.raw,
+            )
         rate, channels = self._negotiate(device, settings)
         request = StreamRequest(
             device_index=device.index,
@@ -1127,6 +1152,7 @@ class AudioCapture:
         self._generation += 1
         self._discontinuity = True
         self._input_silent_frames = 0
+        self._accumulator = _LevelAccumulator()
         self._input_accumulator = _LevelAccumulator()
         self._last_input_level = AudioLevel()
         if self._aec is not None:
@@ -1389,7 +1415,7 @@ class AudioCapture:
         """Emit the aggregated level, at most once per interval."""
         now = time.monotonic()
         with self._lock:
-            if self._state is CaptureState.STOPPED:
+            if self._state is not CaptureState.RUNNING or not self._accumulator.samples:
                 return
             interval = self._settings.level_interval_ms / 1000.0
             if now < self._accumulator.deadline:
@@ -1397,9 +1423,6 @@ class AudioCapture:
             self._accumulator.deadline = now + interval
             level = self._accumulator.take()
             self._last_input_level = self._input_accumulator.take()
-            if level == self._last_level and level.rms == 0.0 and level.peak == 0.0:
-                # Do not spam the bus with silence once the meter has settled.
-                return
             self._last_level = level
         self._callbacks.on_level(level)
 
@@ -1438,7 +1461,10 @@ class AudioCapture:
             return
         _log.warning("device %s stopped delivering audio", stream.device.label)
         with self._lock:
+            if stream is not self._stream or self._state is not CaptureState.RUNNING:
+                return
             self._close()
+            self._ring.clear()
             self._set_state(
                 CaptureState.DEVICE_LOST,
                 f"Устройство «{stream.device.name}» отключено.",
@@ -1447,25 +1473,24 @@ class AudioCapture:
 
     def _try_recover(self) -> None:
         """Re-scan and re-open once the device is back."""
-        previous = self._devices
-        self._backend.refresh()
-        devices = self.devices()
-        change = diff_devices(previous, devices)
-        if change:
-            self._callbacks.on_devices(change)
         with self._lock:
             if self._state is not CaptureState.DEVICE_LOST:
                 return
+            previous = self._devices
+            self._backend.refresh()
+            change = diff_devices(previous, self.devices())
             try:
                 self._open(fallback=not self._settings.device)
             except AudioError as exc:
                 _log.debug("device still unavailable: %s", exc.technical)
-                return
-            device = self._stream.device if self._stream else None
-            self._set_state(
-                CaptureState.RUNNING,
-                f"Устройство «{device.name}» снова доступно." if device else "",
-            )
+            else:
+                device = self._stream.device if self._stream else None
+                self._set_state(
+                    CaptureState.RUNNING,
+                    f"Устройство «{device.name}» снова доступно." if device else "",
+                )
+        if change:
+            self._callbacks.on_devices(change)
 
     def _notify_devices(self) -> None:
         """Re-enumerate and report the difference."""

@@ -13,7 +13,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from ayris.actions import registry as registry_module
 from ayris.actions.media import ym_player
+from ayris.core.errors import ActionError
 from ayris.core.models import ExecutionResult
 
 pytestmark = pytest.mark.unit
@@ -155,6 +157,37 @@ def test_rotor_feedback_follows_audible_playback_with_batch_and_duration(player,
     # A stale EOF must not advance the new queue twice.
     player._on_track_finished(run)
     assert player.get_status()["track_id"] == "c"
+
+
+def test_repeat_restarts_current_track_and_honours_manual_next(player, monkeypatch):
+    monkeypatch.setattr(ym_player, "get_ym_player", lambda: player)
+    monkeypatch.setattr(player, "_station_tracks", lambda *_args: batch("a", "b", "c", "d"))
+    assert player.play_wave().id == "a"
+    for phrase in ("Айрис поставь песню матовтор", "Поставь песню на повтор"):
+        reply = ym_player.execute_music_command(phrase, allow_search=False)
+        assert reply.outcome is ExecutionResult.OK and reply.speak_aloud
+        finished = player._playback
+        player._on_track_finished(finished)
+        assert player.get_status()["track_id"] == "a"
+        assert player._playback is not finished
+
+    assert player.next_track().id == "b"
+    player._on_track_finished(player._playback)
+    assert player.get_status()["track_id"] == "c"
+
+    ym_player.execute_music_command("включи повтор")
+    ym_player.execute_music_command("выключи повтор")
+    player._on_track_finished(player._playback)
+    assert player.get_status()["track_id"] == "d"
+
+
+def test_now_playing_keeps_original_artist_and_title(player, monkeypatch):
+    monkeypatch.setattr(ym_player, "get_ym_player", lambda: player)
+    player._start_track(ym_player.YMTrack("track", "Save Your Tears", "The Weeknd"))
+
+    reply = ym_player.execute_music_command("Что сейчас играет?", allow_search=False)
+    assert reply.text == "Сейчас играет: The Weeknd — Save Your Tears."
+    assert reply.outcome is ExecutionResult.OK and reply.speak_aloud
 
 
 def test_a_track_cancelled_before_audio_is_not_reported_as_listened(player, monkeypatch):
@@ -309,11 +342,8 @@ def test_repeated_network_failure_is_bounded_and_prevents_a_new_radio_batch(play
 
 
 def test_slow_stale_decoder_never_opens_output_or_revives_playback(player, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
-    closed = []
-    container = SimpleNamespace(
-        streams=SimpleNamespace(audio=[object()]), close=lambda: closed.append(True)
-    )
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    container = SimpleNamespace(streams=SimpleNamespace(audio=[object()]), close=closed.set)
 
     def blocked_open(*args: object, **kwargs: object) -> SimpleNamespace:
         entered.set()
@@ -329,10 +359,11 @@ def test_slow_stale_decoder_never_opens_output_or_revives_playback(player, monke
         try:
             assert entered.wait(2)
             player._start_track(ym_player.YMTrack("b", "", ""))
+            future.result(timeout=2)
+            assert not closed.is_set()
         finally:
             release.set()
-        future.result(timeout=2)
-    assert closed == [True]
+    assert closed.wait(2)
     assert player.get_status()["track_id"] == "b"
     assert player.is_playing
 
@@ -389,7 +420,7 @@ def test_music_match_does_not_imply_success(player, monkeypatch, phrase, method,
     assert calls == [method]
     assert reply.matched
     assert reply.outcome is (ExecutionResult.OK if succeeded else ExecutionResult.ERROR)
-    assert reply.speak_aloud is (method not in {"next_track", "prev_track"})
+    assert reply.speak_aloud is (not succeeded and method not in {"next_track", "prev_track"})
     if not succeeded:
         assert reply.extra_chat == ""
         assert "Не удалось" in reply.text
@@ -413,6 +444,174 @@ def test_like_failure_is_not_a_successful_music_command(player, monkeypatch, suc
     reply = ym_player.execute_music_command("лайк")
     assert reply.matched and not reply.speak_aloud
     assert reply.outcome is (ExecutionResult.OK if succeeded else ExecutionResult.ERROR)
+
+
+@pytest.mark.parametrize(
+    "phrase,kind,query,station,search_kind",
+    [
+        ("Айрис, дальше!", "next", "", "", "track"),
+        ("назад", "previous", "", "", "track"),
+        ("пауза", "pause", "", "", "track"),
+        ("лайк", "like", "", "", "track"),
+        ("что играет", "now_playing", "", "", "track"),
+        ("включи музыку", "music", "", "", "track"),
+        ("включи мою волну", "wave", "", "", "track"),
+        ("включи рок", "wave", "рок", "genre:allrock", "track"),
+        ("включи исполнителя сплин", "search", "сплин", "", "artist"),
+        ("включи таймер", "search", "таймер", "", "track"),
+        ("поставь песню таймер", "search", "таймер", "", "track"),
+    ],
+)
+def test_music_detector_never_initialises_or_controls_player(
+    monkeypatch, phrase, kind, query, station, search_kind
+):
+    from ayris.actions.system import app_index
+
+    monkeypatch.setattr(ym_player, "get_ym_player", lambda: pytest.fail("created player"))
+    monkeypatch.setattr(
+        app_index,
+        "get_app_index",
+        lambda: SimpleNamespace(resolve=lambda _q: SimpleNamespace(installed=False)),
+    )
+    intent = ym_player.parse_music_command(phrase)
+    assert intent == ym_player.MusicIntent(kind, query, station, search_kind)
+
+
+@pytest.mark.parametrize(
+    "phrase", ["включи example.com", "включи https://example.com", "включи блокнот"]
+)
+def test_music_detector_leaves_websites_and_installed_apps_to_their_routes(monkeypatch, phrase):
+    from ayris.actions.system import app_index
+
+    monkeypatch.setattr(ym_player, "get_ym_player", lambda: pytest.fail("created player"))
+    monkeypatch.setattr(
+        app_index,
+        "get_app_index",
+        lambda: SimpleNamespace(resolve=lambda _q: SimpleNamespace(installed=True)),
+    )
+    assert ym_player.parse_music_command(phrase) is None
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "поставь таймер на -5 минут",
+        "Айрис, поставь таймер на −5 минут",
+        "поставь таймер на 0 минут",
+        "поставь таймер на 5 минут",
+        "поставь таймер пять минут",
+        "включи таймер на полчаса",
+        "поставь таймер на непонятно сколько",
+    ],
+)
+def test_music_detector_never_searches_for_a_timer_duration(monkeypatch, phrase):
+    from ayris.actions.system import app_index
+
+    monkeypatch.setattr(ym_player, "get_ym_player", lambda: pytest.fail("created player"))
+    monkeypatch.setattr(app_index, "get_app_index", lambda: pytest.fail("music search route"))
+    assert ym_player.parse_music_command(phrase) is None
+
+
+def test_peek_player_does_not_create_a_missing_singleton(monkeypatch):
+    monkeypatch.setattr(ym_player.YMPlayer, "_instance", None)
+    monkeypatch.setattr(ym_player.YMPlayer, "instance", lambda: pytest.fail("created player"))
+    assert ym_player.peek_ym_player() is None
+
+
+@pytest.mark.parametrize("action_name", ["YMPlay", "YMPause", "YMNext", "YMPrev"])
+def test_addressed_builtin_rejects_a_stale_generation_without_touching_other_players(
+    player, monkeypatch, action_name
+):
+    from ayris.actions.media import smtc
+
+    player._start_track(ym_player.YMTrack("a", "Первый", "Исполнитель"))
+    old_generation = player.get_status()["generation"]
+    player._start_track(ym_player.YMTrack("b", "Второй", "Исполнитель"))
+    monkeypatch.setattr(ym_player, "peek_ym_player", lambda: player)
+    monkeypatch.setattr(smtc, "get_sessions", lambda: pytest.fail("SMTC fallback"))
+    action = getattr(smtc, action_name)()
+    with pytest.raises(ActionError):
+        action.run(action.Params(player_id=f"builtin:ym:{old_generation}"))
+    assert player.get_status()["track_id"] == "b"
+    assert player.is_playing
+
+
+@pytest.mark.parametrize("action_name,expected_id", [("YMNext", "b"), ("YMPrev", "old")])
+def test_addressed_builtin_checks_real_track_change(player, monkeypatch, action_name, expected_id):
+    from ayris.actions.media import smtc
+
+    player._start_track(ym_player.YMTrack("a", "Первый", "Исполнитель"))
+    player._queue = [ym_player.YMTrack("b", "Второй", "Исполнитель")]
+    player._history = [ym_player.YMTrack("old", "Старый", "Исполнитель")]
+    player._position_s = 30.0
+    generation = player.get_status()["generation"]
+    monkeypatch.setattr(ym_player, "peek_ym_player", lambda: player)
+    monkeypatch.setattr(smtc, "get_sessions", lambda: pytest.fail("SMTC fallback"))
+    action = getattr(smtc, action_name)()
+    result = action.run(action.Params(player_id=f"builtin:ym:{generation}"))
+    assert result.ok and result.data["track_id"] == expected_id
+    assert result.data["player_id"] == f"builtin:ym:{generation + 1}"
+
+
+def test_addressed_builtin_pause_and_resume_confirm_state(player, monkeypatch):
+    from ayris.actions.media import smtc
+
+    player._start_track(ym_player.YMTrack("a", "Первый", "Исполнитель"))
+    player_id = f"builtin:ym:{player.get_status()['generation']}"
+    monkeypatch.setattr(ym_player, "peek_ym_player", lambda: player)
+    monkeypatch.setattr(smtc, "get_sessions", lambda: pytest.fail("SMTC fallback"))
+    paused = smtc.YMPause().run(smtc.YMPause.Params(player_id=player_id))
+    assert paused.ok and paused.data["paused"]
+    resumed = smtc.YMPlay().run(smtc.YMPlay.Params(player_id=player_id))
+    assert resumed.ok and resumed.data["playing"]
+
+
+@pytest.mark.parametrize("unconfirmed", [False, True])
+def test_addressed_builtin_next_requires_capability_and_readback(player, monkeypatch, unconfirmed):
+    from ayris.actions.media import smtc
+
+    current = ym_player.YMTrack("a", "Первый", "Исполнитель")
+    player._start_track(current)
+    if unconfirmed:
+        player._queue = [current]
+    monkeypatch.setattr(ym_player, "peek_ym_player", lambda: player)
+    monkeypatch.setattr(smtc, "get_sessions", lambda: pytest.fail("SMTC fallback"))
+    player_id = f"builtin:ym:{player.get_status()['generation']}"
+    with pytest.raises(ActionError):
+        smtc.YMNext().run(smtc.YMNext.Params(player_id=player_id))
+
+
+def test_builtin_generation_is_rechecked_under_lock_before_mutation(player):
+    player._start_track(ym_player.YMTrack("a", "Первый", "Исполнитель"))
+    generation = player.get_status()["generation"]
+    player._start_track(ym_player.YMTrack("b", "Второй", "Исполнитель"))
+    with pytest.raises(ActionError):
+        player.pause(expected_generation=generation)
+    assert player.is_playing and not player.is_paused
+
+
+def test_cancelled_search_cannot_start_playback_after_network_returns(player, monkeypatch):
+    cancelled = threading.Event()
+
+    def search(query: str) -> SimpleNamespace:
+        cancelled.set()
+        return SimpleNamespace(tracks=SimpleNamespace(results=[track("late")]))
+
+    monkeypatch.setattr(player._client, "search", search, raising=False)
+    token = registry_module._ACTION_DEADLINE.set((None, threading.Event(), cancelled.is_set))
+    try:
+        with pytest.raises(ActionError, match="cancelled"):
+            player.play_track("пример")
+    finally:
+        registry_module._ACTION_DEADLINE.reset(token)
+    assert player._playback is None
+    assert not player.is_playing and not player._pending
+
+
+def test_like_rejection_from_the_api_is_a_failure(player, monkeypatch):
+    player._start_track(ym_player.YMTrack("a", "Первый", "Исполнитель"))
+    monkeypatch.setattr(player._client, "users_likes_tracks_add", lambda _id: False, raising=False)
+    assert not player.like_current_track()
 
 
 def test_client_requests_use_their_own_session_without_patching_the_sdk(monkeypatch):
@@ -645,6 +844,32 @@ def pcm_frame(samples):
     return frame
 
 
+def test_music_boost_limits_pcm_and_fades_volume_changes(player, monkeypatch):
+    monkeypatch.setattr(ym_player, "get_ym_player", lambda: player)
+    player._start_track(ym_player.YMTrack("a", "Трек", ""))
+    audio = []
+    output = SimpleNamespace(write=lambda data: audio.append(data.copy()))
+    run = player._playback
+    frame = pcm_frame(np.full(882, 0.001, dtype=np.float32))
+
+    for phrase in ("громкость музыки 100", "громче"):
+        assert ym_player.execute_music_command(phrase).outcome is ExecutionResult.OK
+        assert player._write_audio(run, frame, output)
+
+    assert audio[0][-1, 0] == pytest.approx(0.001)
+    assert audio[1][0, 0] == pytest.approx(0.001, abs=0.00001)
+    assert audio[1][-1, 0] == pytest.approx(0.001 * 10 ** (10 / 20))
+    for _ in range(4):
+        assert ym_player.execute_music_command("громче").outcome is ExecutionResult.OK
+    assert player._write_audio(run, frame, output)
+    assert audio[-1][-1, 0] == pytest.approx(0.001 * 10 ** (50 / 20))
+    assert player._write_audio(run, pcm_frame(np.full(882, 0.95)), output)
+    assert 0.95 < np.max(audio[-1]) < 1.0
+    assert ym_player.execute_music_command("громкость музыки 50").outcome is ExecutionResult.OK
+    assert player._write_audio(run, frame, output)
+    assert audio[-1][-1, 0] == pytest.approx(0.0005)
+
+
 def playback_backend(player, monkeypatch, decoders, *, output_failure=False, output_latency=None):
     """Real PyAV resampling, fake transport and speakers."""
     opened, closed, audio, logs = [], [], [], []
@@ -688,6 +913,59 @@ def playback_backend(player, monkeypatch, decoders, *, output_failure=False, out
     return opened, closed, audio, logs
 
 
+def test_prefilled_pcm_keeps_playing_while_decoder_waits(player, monkeypatch):
+    waiting_for_prefill = threading.Event()
+    prefill = threading.Event()
+    waiting_for_tail = threading.Event()
+    finish = threading.Event()
+    started = threading.Event()
+    wrote_buffer = threading.Event()
+    samples = np.linspace(-0.4, 0.4, 4 * 4410, dtype=np.float32)
+
+    def decode() -> Iterator[ym_player.av.AudioFrame]:
+        yield pcm_frame(samples[:4410])
+        waiting_for_prefill.set()
+        assert prefill.wait(2)
+        yield pcm_frame(samples[4410:8820])
+        yield pcm_frame(samples[8820:13230])
+        waiting_for_tail.set()
+        assert finish.wait(2)
+        yield pcm_frame(samples[13230:])
+
+    _opened, _closed, audio, _logs = playback_backend(player, monkeypatch, [decode])
+    fake_output = ym_player.sd.OutputStream
+
+    def output_stream(**options: object) -> SimpleNamespace:
+        output = fake_output(**options)
+        write_audio = output.write
+
+        def write_block(data) -> None:
+            write_audio(data)
+            if len(audio) == 3:
+                wrote_buffer.set()
+
+        output.start = started.set
+        output.write = write_block
+        return output
+
+    monkeypatch.setattr(ym_player.sd, "OutputStream", output_stream)
+    player._start_track(ym_player.YMTrack("a", "A", "", direct_url="https://example.invalid/a"))
+    with ThreadPoolExecutor() as executor:
+        future = executor.submit(ym_player.YMPlayer._run_playback, player, player._playback)
+        try:
+            assert waiting_for_prefill.wait(2)
+            assert not started.wait(0.1)
+            prefill.set()
+            assert waiting_for_tail.wait(2)
+            assert wrote_buffer.wait(2)
+            assert started.is_set() and len(audio) == 3
+        finally:
+            prefill.set()
+            finish.set()
+        future.result(timeout=2)
+    np.testing.assert_array_equal(np.concatenate(audio)[:, 0], samples)
+
+
 def test_render_reference_preserves_stereo_after_volume_and_resampling(player, monkeypatch):
     left = np.sin(np.arange(4800) * 0.17).astype(np.float32) * 0.4
     frame = ym_player.av.AudioFrame.from_ndarray(
@@ -721,8 +999,8 @@ def test_raw_output_uses_system_default_when_no_device_is_configured(player, mon
     )
     device_specs = []
 
-    def resolve(_backend, spec, *, direction, fallback) -> SimpleNamespace:
-        assert direction is ym_player.DeviceDirection.OUTPUT and not fallback
+    def resolve(_backend, spec, *, direction, fallback, raw) -> SimpleNamespace:
+        assert direction is ym_player.DeviceDirection.OUTPUT and not fallback and raw
         device_specs.append(spec)
         return SimpleNamespace(index=7, channels=2, default_sample_rate=48000)
 
@@ -932,7 +1210,7 @@ def test_network_retries_are_bounded_and_incomplete_track_is_not_finished(
     )
     ym_player.YMPlayer._run_playback(player, player._playback)
     status = player.get_status()
-    assert len(opened) == 3 and len(closed) == 6
+    assert len(opened) == 3 and closed.count("container") == 3 and closed.count("output") == 1
     assert sum(len(block) for block in audio) == 4410
     assert not status["active"] and not status["paused"] and status["error"]
     assert player._current_track.direct_url == ""
@@ -1048,3 +1326,44 @@ def test_wave_restart_waits_for_inflight_write_before_using_saved_cursor(player,
     assert player._radio_cursor == "a"
     stored = json.loads(player._history_path.read_text(encoding="utf-8"))
     assert stored == {"recent": ["a"], "stations": {"user:onyourwave": "a"}}
+
+
+def test_raw_output_falls_back_to_shared_mode_when_bluetooth_rejects_raw(player, monkeypatch):
+    _opened, _closed, audio, _logs = playback_backend(
+        player, monkeypatch, [lambda: iter([pcm_frame(np.zeros(4410))])]
+    )
+    original_output_stream = ym_player.sd.OutputStream
+    open_calls: list[dict[str, object]] = []
+    route_calls: list[object] = []
+
+    def bluetooth_output_stream(*args: object, **kwargs: object) -> object:
+        open_calls.append(dict(kwargs))
+        if "extra_settings" in kwargs:
+            raise RuntimeError("AUDCLNT_E_RAW_MODE_UNSUPPORTED")
+        return original_output_stream(*args, **kwargs)
+
+    monkeypatch.setattr(ym_player.sd, "OutputStream", bluetooth_output_stream)
+    monkeypatch.setattr(
+        ym_player,
+        "resolve_device",
+        lambda *_a, **_kw: SimpleNamespace(index=9, channels=2, default_sample_rate=48000),
+    )
+    monkeypatch.setattr(ym_player, "raw_settings", lambda _sd, _index: object())
+    monkeypatch.setattr(
+        ym_player,
+        "WasapiRoute",
+        lambda *args, **kwargs: route_calls.append((args, kwargs)) or SimpleNamespace(),
+    )
+    player.configure_output("output:windows wasapi:наушники (btsp4)", raw=True)
+    player._start_track(ym_player.YMTrack("a", "A", "", direct_url="https://example.invalid/a"))
+    ym_player.YMPlayer._run_playback(player, player._playback)
+
+    assert len(open_calls) == 2
+    assert "extra_settings" in open_calls[0]
+    assert "extra_settings" not in open_calls[1]
+    assert open_calls[1]["device"] == 9
+    assert not route_calls
+    assert audio
+    assert not player.get_status()["error"]
+    with player._suspend_for_rescan() as paused:
+        assert paused is True

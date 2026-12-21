@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 __all__ = [
     "ActionError",
@@ -28,6 +28,7 @@ __all__ = [
     "ActionNotFound",
     "ActionParamsInvalid",
     "ActionRequiresAdmin",
+    "ActionTargetError",
     "ActionTimeout",
     "ActionUnavailable",
     "AudioError",
@@ -247,6 +248,24 @@ class ActionNotFound(ActionError):
     """No action is registered under that name."""
 
     default_user_message = "Не знаю такого действия."
+
+
+class ActionTargetError(ActionError):
+    """An observed target needs another selector or a different route.
+
+    Diagnostics contain plain data only: they must not retain live COM objects
+    or turn a lookup failure into permission to activate an arbitrary target.
+    """
+
+    def __init__(
+        self,
+        technical: str,
+        *,
+        user_message: str,
+        data: Mapping[str, object],
+    ) -> None:
+        super().__init__(technical, user_message=user_message)
+        self.data = dict(data)
 
 
 @dataclass(frozen=True, slots=True)

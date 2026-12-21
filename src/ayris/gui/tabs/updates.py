@@ -26,6 +26,8 @@ widgets, so closing the window never cancels a running download.
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import threading
 from collections.abc import Callable
@@ -33,6 +35,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
@@ -139,23 +143,52 @@ def parse_github_release(payload: dict[str, Any]) -> ReleaseInfo:
     )
 
 
-def _version_tuple(version: str) -> tuple[int, ...]:
-    """A comparable tuple from a dotted version, non-numeric parts dropped."""
-    parts: list[int] = []
-    for chunk in version.split("."):
-        digits = "".join(c for c in chunk if c.isdigit())
-        if not digits:
-            break
-        parts.append(int(digits))
-    return tuple(parts)
+_RELEASE_VERSION = re.compile(
+    r"v?(\d+)\.(\d+)\.(\d+)(?:-?((?:alpha|beta|rc|a|b))\.?([0-9]+))?(?:\+[\w.-]+)?",
+    re.IGNORECASE,
+)
+_RELEASE_ORDER = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "rc": 2}
+
+
+def _version_tuple(version: str) -> tuple[int, int, int, int, int]:
+    match = _RELEASE_VERSION.fullmatch(version.strip())
+    if match is None:
+        raise ValueError(f"Некорректная версия Ayris: {version}")
+    major, minor, patch, phase, number = match.groups()
+    return (
+        int(major),
+        int(minor),
+        int(patch),
+        _RELEASE_ORDER.get((phase or "").lower(), 3),
+        int(number or 0),
+    )
 
 
 def is_newer(available: str, current: str) -> bool:
     """Whether ``available`` is a strictly newer version than ``current``."""
-    left, right = _version_tuple(available), _version_tuple(current)
-    if not left:
-        return False
-    return left > right
+    return _version_tuple(available) > _version_tuple(current)
+
+
+def check_github_release() -> ReleaseInfo | None:
+    """Return the latest published stable GitHub release, if one exists."""
+    request = Request(
+        "https://api.github.com/repos/Mirakll/Ayris-ai/releases/latest",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": f"Ayris/{__version__}"},
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            payload = json.load(response)
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    if not isinstance(payload, dict):
+        raise ValueError("Некорректный ответ GitHub")
+    release = parse_github_release(payload)
+    _version_tuple(release.version)
+    if not release.url.startswith("https://github.com/Mirakll/Ayris-ai/releases/tag/"):
+        raise ValueError("В ответе GitHub нет ссылки на релиз Ayris")
+    return release
 
 
 #: Checks for a newer build; ``None`` when up to date. Raises on failure. Wired by

@@ -11,11 +11,15 @@ import gzip
 import json
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import suppress
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import ClassVar
 
 import httpx
 
 from ayris.core.errors import LlmError
+from ayris.core.paths import get_paths
 from ayris.core.pipeline_trace import timing_span
 from ayris.nlu.llm.base import (
     CredentialCheck,
@@ -52,21 +56,20 @@ class GeminiLlmClient(OpenAiCompatibleClient):
     name: ClassVar[str] = "gemini"
     title: ClassVar[str] = "Gemini (Google)"
 
-    #: Explicitly selected Ayris gateways share a bounded failover pool.
+    #: Resilient pool of default Cloudflare Worker gateways across independent accounts.
+    #: If the primary gateway experiences a timeout, 5xx error or connection drop,
+    #: the client automatically rolls over to the next healthy gateway in the pool.
     DEFAULT_GATEWAYS: ClassVar[tuple[str, ...]] = (
         "https://ayris-gw1.artomoff.workers.dev/v1beta/openai",
         "https://ayris.miraklavv-09f.workers.dev/v1beta/openai",
     )
-    default_base_url: ClassVar[str] = "https://generativelanguage.googleapis.com/v1beta/openai"
-    default_model: ClassVar[str] = "gemini-flash-latest"
-    _GATEWAY_MODEL: ClassVar[str] = "gemini-3.1-flash-lite"
+    default_base_url: ClassVar[str] = DEFAULT_GATEWAYS[0]
+    default_model: ClassVar[str] = "gemini-3.1-flash-lite"
     _CAPACITY_FALLBACK_MODEL: ClassVar[str] = "gemini-3.5-flash-lite"
     _MODEL_FALLBACK_SEC: ClassVar[float] = 300.0
     _GATEWAY_READ_TIMEOUT_SEC: ClassVar[float] = 25.0
+    _FIRST_TOOL_ROUTE_TIMEOUT_SEC: ClassVar[float] = 7.0
     _GZIP_MIN_BYTES: ClassVar[int] = 4096
-
-    #: Start subsequent requests with the last gateway that answered successfully.
-    _active_gateway: ClassVar[str | None] = None
 
     #: Model-id prefixes Google's endpoint actually serves. A configured id that
     #: matches none of these is stale config carried over from another provider —
@@ -75,21 +78,16 @@ class GeminiLlmClient(OpenAiCompatibleClient):
     #: name (``Vikhr-…``) against Google.
     _FAMILIES: ClassVar[tuple[str, ...]] = ("gemini", "gemma", "learnlm")
 
-    @classmethod
-    def _ordered_gateways(cls) -> list[str]:
-        """Try the most recently successful gateway first, without duplicates."""
-        candidates: list[str] = []
-        if cls._active_gateway and cls._active_gateway in cls.DEFAULT_GATEWAYS:
-            candidates.append(cls._active_gateway)
-        for gw in cls.DEFAULT_GATEWAYS:
-            if gw not in candidates:
-                candidates.append(gw)
-        return candidates
+    def _ordered_gateways(self) -> list[str]:
+        """Начать с маршрута, уже ответившего на запрос генерации этого профиля."""
+        first = self._active_gateway or self._configured_gateway
+        return [first, *(gateway for gateway in self.DEFAULT_GATEWAYS if gateway != first)]
 
     def __init__(self, options: CloudOptions) -> None:
         super().__init__(options)
-        self._is_pool_managed = self._base_url in self.DEFAULT_GATEWAYS
-        default_model = self._GATEWAY_MODEL if self._is_pool_managed else self.default_model
+        self._is_pool_managed = (
+            not options.base_url or options.base_url.rstrip("/") in self.DEFAULT_GATEWAYS
+        )
         if (
             self._base_url
             and not self._base_url.endswith("/v1beta/openai")
@@ -104,17 +102,96 @@ class GeminiLlmClient(OpenAiCompatibleClient):
         prefix = "models/"
         if self._model.startswith(prefix):
             self._model = self._model[len(prefix) :]
-        if not options.model or not self._model.lower().startswith(self._FAMILIES):
-            self._model = default_model
+        if not self._model.lower().startswith(self._FAMILIES):
+            self._model = self.default_model
         if self._is_pool_managed and self._model in (
             "gemini-3.5-flash",
             "gemini-3-flash-preview",
             "gemini-2.5-flash",
             "gemini-flash-lite-latest",
         ):
-            self._model = default_model
+            self._model = self.default_model
         self._preferred_model = self._model
         self._fallback_until = 0.0
+        self._configured_gateway = self._base_url
+        self._active_gateway: str | None = None
+        self._route_file = (
+            get_paths().cache_dir / "gemini-route.json"
+            if self._is_pool_managed and self.configured
+            else None
+        )
+        self._restore_route()
+
+    def _restore_route(self) -> None:
+        path = self._route_file
+        if path is None:
+            return
+        try:
+            route = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if (
+            not isinstance(route, dict)
+            or route.get("preferred_model") != self._preferred_model
+            or route.get("configured_gateway") != self._configured_gateway
+        ):
+            return
+        gateway = route.get("gateway")
+        if gateway not in self.DEFAULT_GATEWAYS:
+            return
+        self._base_url = self._active_gateway = gateway
+        model = route.get("model")
+        until = route.get("fallback_until")
+        if (
+            model != self._preferred_model
+            and model in (self.default_model, self._CAPACITY_FALLBACK_MODEL)
+            and isinstance(until, int | float)
+        ):
+            now = time.time()
+            if now < until <= now + self._MODEL_FALLBACK_SEC:
+                self._model = model
+                self._fallback_until = time.monotonic() + (until - now)
+
+    def _remember_route(self, gateway: str, model: str) -> None:
+        changed = gateway != self._active_gateway or model != self._model
+        self._base_url = self._active_gateway = gateway
+        if model != self._model:
+            self._model = model
+            self._fallback_until = (
+                time.monotonic() + self._MODEL_FALLBACK_SEC
+                if model != self._preferred_model
+                else 0.0
+            )
+        path = self._route_file
+        if not changed or path is None:
+            return
+        temporary: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+                temporary = Path(f.name)
+                json.dump(
+                    {
+                        "gateway": gateway,
+                        "configured_gateway": self._configured_gateway,
+                        "preferred_model": self._preferred_model,
+                        "model": model,
+                        "fallback_until": (
+                            time.time() + max(0, self._fallback_until - time.monotonic())
+                            if self._fallback_until
+                            else 0
+                        ),
+                    },
+                    f,
+                )
+            temporary.replace(path)
+            temporary = None
+        except OSError:
+            _log.debug("gemini: не удалось сохранить рабочий маршрут")
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
 
     @property
     def streaming_transport(self) -> bool:
@@ -191,6 +268,10 @@ class GeminiLlmClient(OpenAiCompatibleClient):
             self._model = self._preferred_model
             self._fallback_until = 0.0
         gateways = self._ordered_gateways()[: max(1, self._options.max_retries + 1)]
+        # У короткого хода с инструментами быстрее спросить доступный резерв,
+        # чем отдать первому шлюзу весь бюджет ожидания. Одиночный маршрут
+        # и резерв получают обычный таймаут.
+        fast_failover = bool(tools) and len(gateways) > 1
         payload = self._build_payload(
             messages,
             tools,
@@ -219,17 +300,21 @@ class GeminiLlmClient(OpenAiCompatibleClient):
                 if len(compressed) < len(body):
                     body = compressed
                     request_headers["Content-Encoding"] = "gzip"
-            self._base_url = gw
             tried_models.add(str(payload["model"]))
             attempt_started = time.monotonic()
+            read_timeout = (
+                self._FIRST_TOOL_ROUTE_TIMEOUT_SEC
+                if fast_failover and i == 0
+                else self._GATEWAY_READ_TIMEOUT_SEC
+            )
             try:
                 with timing_span("provider_attempt"):
                     response = self._require_client().post(
-                        self._endpoint(),
+                        f"{gw}/chat/completions",
                         headers=request_headers,
                         content=body,
                         timeout=httpx.Timeout(
-                            min(self._options.read_timeout_sec, self._GATEWAY_READ_TIMEOUT_SEC),
+                            min(self._options.read_timeout_sec, read_timeout),
                             connect=self._options.connect_timeout_sec,
                             pool=self._options.connect_timeout_sec,
                         ),
@@ -245,17 +330,10 @@ class GeminiLlmClient(OpenAiCompatibleClient):
                             "gemini: invalid JSON response",
                             user_message="Gemini вернул некорректный ответ. Повторите запрос.",
                         ) from exc
-                GeminiLlmClient._active_gateway = gw
-                answered_model = str(payload["model"])
-                if answered_model != self._model:
-                    # Запоминаем только ответивший резерв, без изменения настроек.
-                    # Следующий ход агента не ждёт ту же перегруженную модель.
-                    self._model = answered_model
-                    self._fallback_until = (
-                        time.monotonic() + self._MODEL_FALLBACK_SEC
-                        if answered_model != self._preferred_model
-                        else 0.0
-                    )
+                if cancel is not None and cancel():
+                    return LlmResponse(finish_reason=FinishReason.CANCELLED)
+                if not result.is_empty:
+                    self._remember_route(gw, str(payload["model"]))
                 return LlmResponse(
                     text=result.text,
                     tool_calls=result.tool_calls,
@@ -270,9 +348,9 @@ class GeminiLlmClient(OpenAiCompatibleClient):
                 failure = f"HTTP {exc.status}"
                 if exc.status in (429, 503):
                     candidates = (
-                        (self._GATEWAY_MODEL, self._CAPACITY_FALLBACK_MODEL)
+                        (self.default_model, self._CAPACITY_FALLBACK_MODEL)
                         if exc.status == 503
-                        else (self._GATEWAY_MODEL,)
+                        else (self.default_model,)
                     )
                     for model in candidates:
                         if model not in tried_models:
@@ -284,7 +362,7 @@ class GeminiLlmClient(OpenAiCompatibleClient):
                 # пока тот же запрос к резервной успешно проходит.
                 if (
                     isinstance(exc, httpx.ReadTimeout)
-                    and payload["model"] == self._GATEWAY_MODEL
+                    and payload["model"] == self.default_model
                     and self._CAPACITY_FALLBACK_MODEL not in tried_models
                 ):
                     payload["model"] = self._CAPACITY_FALLBACK_MODEL
@@ -295,8 +373,11 @@ class GeminiLlmClient(OpenAiCompatibleClient):
                 )
                 # Некоторые транспорты включают URL/заголовки в текст исключения.
                 last_error = LlmError(f"gemini: {failure}", user_message=message)
-            if GeminiLlmClient._active_gateway == gw:
-                GeminiLlmClient._active_gateway = None
+            if cancel is not None and cancel():
+                return LlmResponse(finish_reason=FinishReason.CANCELLED)
+            if self._active_gateway == gw:
+                self._active_gateway = None
+                self._base_url = self._configured_gateway
             _log.warning(
                 "gemini: шлюз %d/%d, %s за %.0f мс",
                 i + 1,
@@ -372,15 +453,17 @@ class GeminiLlmClient(OpenAiCompatibleClient):
         if not self._is_pool_managed:
             return super().check_credentials()
 
-        gateways = self._ordered_gateways()
         last_check: CredentialCheck | None = None
-        for gw in gateways:
-            self._base_url = gw
-            check = super().check_credentials()
-            if check.ok:
-                GeminiLlmClient._active_gateway = gw
-                return check
-            last_check = check
+        base_url = self._base_url
+        try:
+            for gw in self._ordered_gateways():
+                self._base_url = gw
+                check = super().check_credentials()
+                if check.ok:
+                    return check
+                last_check = check
+        finally:
+            self._base_url = base_url
         if last_check is not None:
             return last_check
         return CredentialCheck(ok=False, detail="Шлюзы недоступны")

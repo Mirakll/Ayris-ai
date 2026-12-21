@@ -314,14 +314,19 @@ class CloudSttEngine(SttEngine):
         deadline = _as_positive(options.extra.get("deadline_sec"), DEADLINE_SEC)
         retries = _as_retries(options.extra.get("max_retries"))
         attempt = 0
+        check_cancelled = options.extra.get("check_cancelled")
         last_error: Exception | None = None
 
         while True:
+            if callable(check_cancelled):
+                check_cancelled()
             attempt += 1
             try:
                 result = self._attempt_transcribe(prepared)
             except (httpx.TimeoutException, httpx.TransportError, NetworkError) as exc:
                 last_error = exc
+                if callable(check_cancelled):
+                    check_cancelled()
                 spent = perf_counter() - started
                 delay = self._backoff_delay(attempt)
                 if attempt > retries or (spent + delay) >= deadline:

@@ -263,6 +263,41 @@ def test_generation_sliders_reach_config(app: QApplication, manager: ConfigManag
     tab.close()
 
 
+def test_agent_step_limit_round_trips_in_the_ai_tab(
+    app: QApplication, manager: ConfigManager
+) -> None:
+    manager.apply({"ai.agent_max_steps": 13})
+    tab = _make_tab(manager, ThemeManager(app))
+    field = tab._agent_steps_slider
+    assert field.value() == 13
+    assert (field.spin_box.minimum(), field.spin_box.maximum()) == (1, 50)
+    field.spin_box.setValue(21)
+    tab.flush_pending()
+    assert manager.load().ai.agent_max_steps == 21
+    tab.dispose()
+    tab.close()
+
+
+def test_file_consent_persists_and_can_be_revoked(
+    app: QApplication, manager: ConfigManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tab = _make_tab(manager, ThemeManager(app))
+    assert not tab._file_consent_toggle.isChecked()
+    tab._file_consent_toggle.setChecked(True)
+    tab.flush_pending()
+    manager.load()
+    assert manager.settings.actions.files.allow_safe_without_confirmation
+    manager.apply({"actions.files.allow_safe_without_confirmation": False})
+    app.processEvents()
+    assert not tab._file_consent_toggle.isChecked()
+    writes: list[object] = []
+    monkeypatch.setattr(manager, "apply", lambda *args, **_kwargs: writes.append(args))
+    tab.flush_pending()
+    assert writes == []
+    tab.dispose()
+    tab.close()
+
+
 def test_history_sliders_reach_config(app: QApplication, manager: ConfigManager) -> None:
     tab = _make_tab(manager, ThemeManager(app))
     tab._history_slider.setValue(20)

@@ -36,7 +36,7 @@ from PIL import Image, ImageOps
 from pydantic import Field, model_validator
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.actions.system.clipboard import get_clipboard
 from ayris.actions.system.ocr_engines import Choice, OcrEngine, OcrText, select_engine
@@ -328,8 +328,10 @@ def copy_text(text: str) -> bool:
     """
     if not text.strip():
         return False
+    clipboard = get_clipboard()
+    check_action_active()
     try:
-        get_clipboard().write_text(text)
+        clipboard.write_text(text)
     except ActionError:
         _log.warning("не удалось скопировать распознанный текст", exc_info=True)
         return False
@@ -468,6 +470,16 @@ class OcrScreen(Action):
         if title:
             query = WindowQuery(title=title)
             found = select_window(list_windows(query), query)
+            import time
+
+            from ayris.actions.system.windows import WindowPlacement
+
+            if found.placement is WindowPlacement.MINIMIZED or (
+                winapi.is_window(found.hwnd) and winapi.is_iconic(found.hwnd)
+            ):
+                check_action_active()
+                winapi.show_window(found.hwnd, winapi.SW_RESTORE)
+                time.sleep(0.2)
             return (capture_window(found.hwnd, title=found.title), f"В окне «{found.title}»:")
         address = params.monitor.strip()
         if address:

@@ -7,20 +7,70 @@ import functools
 import http.server
 import json
 import logging
+import socket
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
 from PySide6.QtCore import QObject, Signal
 
+from ayris.core.paths import executable_dir
+
 if TYPE_CHECKING:
+    from ayris.core.config import AiConfig
     from ayris.core.profile import ProfileManager
+    from ayris.core.secrets import SecretsStore
     from ayris.gui.main_window import MainWindow
 
 _log = logging.getLogger(__name__)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
-MOCKUPS_DIR = PROJECT_ROOT / "design" / "mockups"
+OBSIDIAN_PAGE = "/redesign2/2c-obsidian-chat.html?runtime=1"
+
+
+def _ai_connection_state(ai: AiConfig, store: SecretsStore) -> dict[str, Any]:
+    from ayris.nlu.llm.connections import connection_options
+
+    return {
+        "provider": ai.provider,
+        "host": ai.host,
+        "model": ai.model,
+        "credential_ref": ai.credential_ref,
+        "credential_revision": ai.credential_revision,
+        "model_history": ai.model_history,
+        "connection_options": connection_options(ai, store),
+    }
+
+
+def _prune_dialogs(data: dict[str, Any], retention_days: int = 7) -> dict[str, Any]:
+    """Prune dialogs older than retention_days (3, 7, 31). If retention_days <= 0, no-op."""
+    if retention_days <= 0 or not isinstance(data.get("conversations"), list):
+        return data
+    import time
+
+    cutoff_ms = (time.time() - retention_days * 86400.0) * 1000.0
+    kept: list[dict[str, Any]] = []
+    for c in data["conversations"]:
+        if not isinstance(c, dict):
+            continue
+        try:
+            updated = float(c.get("updatedAt") or 0)
+        except (ValueError, TypeError):
+            updated = 0.0
+        msgs = c.get("messages")
+        msg_ats: list[float] = []
+        if isinstance(msgs, list):
+            for m in msgs:
+                if isinstance(m, dict) and m.get("at") is not None:
+                    with contextlib.suppress(ValueError, TypeError):
+                        msg_ats.append(float(m["at"]))
+        last_at = max([updated, *msg_ats]) if (msg_ats or updated) else 0.0
+        if last_at >= cutoff_ms or (updated == 0.0 and not msg_ats):
+            kept.append(c)
+    data = {**data, "conversations": kept}
+    if data.get("currentId") and not any(c.get("id") == data["currentId"] for c in kept):
+        data["currentId"] = kept[0]["id"] if kept else ""
+    return data
 
 
 def _get_pm(window: MainWindow | None) -> ProfileManager | None:
@@ -84,7 +134,8 @@ def _get_command_cards(window: MainWindow | None) -> tuple[Any, ...]:
 class ObsidianBridgeSignals(QObject):
     """Bridge signals to run actions on the Qt GUI thread."""
 
-    command_requested = Signal(str)
+    command_requested = Signal(str, str)
+    cancel_requested = Signal()
     voice_toggled = Signal()
     voice_triggered = Signal()
     mode_requested = Signal(str)
@@ -99,6 +150,287 @@ class ObsidianBridgeSignals(QObject):
     pick_gguf_requested = Signal()
     pick_folder_requested = Signal(str)
     clear_chat_requested = Signal()
+
+
+def _collect_system_resources(window: Any = None) -> dict[str, Any]:
+    """Gather real process tree, worker, and host system resource telemetry."""
+    import os
+
+    import psutil
+
+    from ayris.utils.telemetry import collect_telemetry
+
+    snap = collect_telemetry()
+
+    settings = None
+    if window is not None:
+        with contextlib.suppress(Exception):
+            settings = window._manager.settings
+    if settings is None:
+        with contextlib.suppress(Exception):
+            from ayris.core.config import load_settings
+            from ayris.core.paths import get_paths
+
+            cfg_path = get_paths().config_file
+            if cfg_path.exists():
+                settings = load_settings(cfg_path)[0]
+
+    main_pid = os.getpid()
+    main_mem_mb = 0
+    main_cpu_pct = 0.0
+    with contextlib.suppress(Exception):
+        p = psutil.Process(main_pid)
+        procs = [p]
+        with contextlib.suppress(Exception):
+            procs.extend(p.children(recursive=True))
+        total_rss = 0
+        total_cpu = 0.0
+        for proc in procs:
+            with contextlib.suppress(Exception):
+                total_rss += proc.memory_info().rss
+                total_cpu += proc.cpu_percent(None)
+        cores = psutil.cpu_count() or 1
+        main_mem_mb = int(total_rss / (1024 * 1024))
+        main_cpu_pct = round(min(100.0, total_cpu / cores), 1)
+
+    cpu_suffix = f" · {main_cpu_pct:.0f}%" if main_cpu_pct > 0 else ""
+    rows: list[dict[str, Any]] = [
+        {
+            "key": "main",
+            "name": "Ayris — главный процесс",
+            "meta": f"pid {main_pid}",
+            "memory_mb": main_mem_mb,
+            "cpu_pct": main_cpu_pct,
+            "value_str": f"{main_mem_mb} МБ{cpu_suffix}",
+            "is_cloud": False,
+        }
+    ]
+
+    total_mem_mb = main_mem_mb
+
+    worker_map: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        from ayris.gui.widgets.resource_monitor import active_worker_control
+
+        ctl = active_worker_control()
+        if ctl is not None:
+            for s in ctl.status():
+                worker_map[s.kind] = s
+
+    def _sample_proc(pid: int | None) -> tuple[int, float]:
+        if not pid:
+            return 0, 0.0
+        try:
+            p = psutil.Process(pid)
+            cores = max(1, psutil.cpu_count() or 1)
+            mem = int(p.memory_info().rss / (1024 * 1024))
+            cpu = round(float(p.cpu_percent(None)) / cores, 1)
+            return mem, cpu
+        except Exception:
+            return 0, 0.0
+
+    # 1. Захват звука (audio)
+    audio_w = worker_map.get("audio")
+    if audio_w and audio_w.alive and audio_w.pid:
+        a_mem, a_cpu = _sample_proc(audio_w.pid)
+        total_mem_mb += a_mem
+        a_sfx = f" · {a_cpu:.0f}%" if a_cpu > 0 else ""
+        rows.append(
+            {
+                "key": "audio",
+                "name": "Захват звука",
+                "meta": f"pid {audio_w.pid}",
+                "memory_mb": a_mem,
+                "cpu_pct": a_cpu,
+                "value_str": f"{a_mem} МБ{a_sfx}",
+                "is_cloud": False,
+            }
+        )
+    else:
+        is_active = bool(window and getattr(window, "_current_state", "idle") != "stopped")
+        rows.append(
+            {
+                "key": "audio",
+                "name": "Захват звука",
+                "meta": "микрофон",
+                "memory_mb": 0,
+                "cpu_pct": 0.0,
+                "value_str": "Активен" if is_active else "Ожидание",
+                "is_cloud": False,
+            }
+        )
+
+    # 2. Распознавание речи (STT)
+    stt_mode = getattr(getattr(settings, "voice", None), "stt", None)
+    mode_str = getattr(stt_mode, "active_mode", "offline")
+    stt_engine = getattr(stt_mode, "offline_engine", "gigaam") if stt_mode else "gigaam"
+    stt_provider = getattr(stt_mode, "online_provider", "yandex") if stt_mode else "yandex"
+    stt_w = worker_map.get("stt")
+
+    if mode_str == "online":
+        rows.append(
+            {
+                "key": "stt",
+                "name": "Распознавание речи",
+                "meta": f"облако ({stt_provider})",
+                "memory_mb": 0,
+                "cpu_pct": 0.0,
+                "value_str": "0 МБ · Облако (API)",
+                "is_cloud": True,
+            }
+        )
+    elif stt_w and stt_w.alive and stt_w.pid:
+        s_mem, s_cpu = _sample_proc(stt_w.pid)
+        total_mem_mb += s_mem
+        s_sfx = f" · {s_cpu:.0f}%" if s_cpu > 0 else ""
+        rows.append(
+            {
+                "key": "stt",
+                "name": "Распознавание речи",
+                "meta": f"{stt_engine}",
+                "memory_mb": s_mem,
+                "cpu_pct": s_cpu,
+                "value_str": f"{s_mem} МБ{s_sfx}",
+                "is_cloud": False,
+            }
+        )
+    else:
+        rows.append(
+            {
+                "key": "stt",
+                "name": "Распознавание речи",
+                "meta": f"{stt_engine}",
+                "memory_mb": 0,
+                "cpu_pct": 0.0,
+                "value_str": "По требованию",
+                "is_cloud": False,
+            }
+        )
+
+    # 3. Синтез речи (TTS)
+    tts_mode = getattr(getattr(settings, "voice", None), "tts", None)
+    tts_engine = getattr(tts_mode, "engine", "piper") if tts_mode else "piper"
+    tts_w = worker_map.get("tts")
+
+    if tts_engine in ("yandex", "elevenlabs"):
+        rows.append(
+            {
+                "key": "tts",
+                "name": "Синтез речи",
+                "meta": f"облако ({tts_engine})",
+                "memory_mb": 0,
+                "cpu_pct": 0.0,
+                "value_str": "0 МБ · Облако (API)",
+                "is_cloud": True,
+            }
+        )
+    elif tts_w and tts_w.alive and tts_w.pid:
+        t_mem, t_cpu = _sample_proc(tts_w.pid)
+        total_mem_mb += t_mem
+        t_sfx = f" · {t_cpu:.0f}%" if t_cpu > 0 else ""
+        rows.append(
+            {
+                "key": "tts",
+                "name": "Синтез речи",
+                "meta": f"{tts_engine}",
+                "memory_mb": t_mem,
+                "cpu_pct": t_cpu,
+                "value_str": f"{t_mem} МБ{t_sfx}",
+                "is_cloud": False,
+            }
+        )
+    else:
+        rows.append(
+            {
+                "key": "tts",
+                "name": "Синтез речи",
+                "meta": f"{tts_engine}",
+                "memory_mb": 0,
+                "cpu_pct": 0.0,
+                "value_str": "По требованию",
+                "is_cloud": False,
+            }
+        )
+
+    # 4. Языковая модель (LLM)
+    ai_cfg = getattr(settings, "ai", None)
+    ai_provider = getattr(ai_cfg, "provider", "gemini") if ai_cfg else "gemini"
+    ai_model = (
+        getattr(ai_cfg, "model", "gemini-3.1-flash-lite") if ai_cfg else "gemini-3.1-flash-lite"
+    )
+    is_cloud_llm = False
+    try:
+        from ayris.nlu.llm.factory import is_cloud_provider
+
+        is_cloud_llm = is_cloud_provider(ai_provider)
+    except Exception:
+        is_cloud_llm = ai_provider in ("gemini", "openai", "yandex", "custom")
+
+    if is_cloud_llm:
+        rows.append(
+            {
+                "key": "llm",
+                "name": "Языковая модель",
+                "meta": f"{ai_provider.title()} ({ai_model})",
+                "memory_mb": 0,
+                "cpu_pct": 0.0,
+                "value_str": "0 МБ · Облако (API)",
+                "is_cloud": True,
+            }
+        )
+    else:
+        llm_w = worker_map.get("llm")
+        if llm_w and llm_w.alive and llm_w.pid:
+            l_mem, l_cpu = _sample_proc(llm_w.pid)
+            total_mem_mb += l_mem
+            l_sfx = f" · {l_cpu:.0f}%" if l_cpu > 0 else ""
+            rows.append(
+                {
+                    "key": "llm",
+                    "name": "Языковая модель",
+                    "meta": f"{ai_model}",
+                    "memory_mb": l_mem,
+                    "cpu_pct": l_cpu,
+                    "value_str": f"{l_mem} МБ{l_sfx}",
+                    "is_cloud": False,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "key": "llm",
+                    "name": "Языковая модель",
+                    "meta": f"{ai_model}",
+                    "memory_mb": 0,
+                    "cpu_pct": 0.0,
+                    "value_str": "По требованию",
+                    "is_cloud": False,
+                }
+            )
+
+    # 5. Суммарный итог
+    if total_mem_mb >= 1024:
+        total_str = f"≈ {total_mem_mb / 1024:.1f} ГБ"
+    else:
+        total_str = f"≈ {total_mem_mb} МБ"
+
+    return {
+        "status": "ok",
+        "system": {
+            "appCpu": snap.app_cpu,
+            "appRamMb": snap.app_ram_mb,
+            "gpu": snap.gpu,
+            "sysCpu": snap.sys_cpu,
+            "sysRam": snap.sys_ram,
+            "sysUsedGb": snap.sys_ram_used_gb,
+            "sysTotalGb": snap.sys_ram_total_gb,
+        },
+        "app": {
+            "total_memory_mb": total_mem_mb,
+            "total_memory_str": total_str,
+        },
+        "rows": rows,
+    }
 
 
 class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
@@ -138,20 +470,12 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
-    def translate_path(self, path: str) -> str:
-        normal = super().translate_path(path)
-        if Path(normal).exists():
-            return normal
-        # Fallback to PROJECT_ROOT for absolute-style asset requests
-        clean = unquote(urlsplit(path).path).lstrip("/\\")
-        candidate = (PROJECT_ROOT / clean).resolve()
-        if candidate.exists() and str(candidate).startswith(str(PROJECT_ROOT)):
-            return str(candidate)
-        return normal
-
     def do_GET(self) -> None:  # noqa: N802
         if self.path.startswith("/api/"):
-            self._handle_api_get()
+            if getattr(self.server, "static_only", False):
+                self._send_json({})
+            else:
+                self._handle_api_get()
             return
         super().do_GET()
 
@@ -188,6 +512,39 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"status": "ok"})
             return
 
+        if path == "/api/dialogs":
+            try:
+                from ayris.core.paths import get_paths
+
+                dialogs_file = get_paths().root / "dialogs.json"
+                if dialogs_file.exists():
+                    data = json.loads(dialogs_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        retention = 7
+                        if window is not None:
+                            with contextlib.suppress(Exception):
+                                retention = int(
+                                    getattr(
+                                        window._manager.settings.privacy,
+                                        "dialog_retention_days",
+                                        7,
+                                    )
+                                )
+                        pruned = _prune_dialogs(data, retention)
+                        if len(pruned.get("conversations", [])) != len(
+                            data.get("conversations", [])
+                        ):
+                            dialogs_file.write_text(
+                                json.dumps(pruned, ensure_ascii=False, indent=2),
+                                encoding="utf-8",
+                            )
+                        self._send_json(pruned)
+                        return
+                self._send_json({})
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+            return
+
         if path in ("/api/secret/status", "/api/secret/check"):
             from urllib.parse import parse_qs
 
@@ -217,22 +574,34 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 from ayris.core.paths import get_paths
 
-                p = get_paths()
+                app_paths = get_paths()
                 self._send_json(
                     {
-                        "root": str(p.root),
-                        "logs": str(p.logs_dir),
-                        "models": str(p.models_dir),
-                        "cache": str(p.cache_dir),
+                        "root": str(app_paths.root),
+                        "logs": str(app_paths.logs_dir),
+                        "models": str(app_paths.models_dir),
+                        "cache": str(app_paths.cache_dir),
                     }
                 )
             except Exception as e:
                 self._send_json({"error": str(e)}, status=500)
             return
 
+        if path == "/api/system/resources":
+            try:
+                data = _collect_system_resources(window)
+                self._send_json(data)
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+            return
+
         if path == "/api/status":
+            from ayris import __version__
+
             if window is None:
-                self._send_json({"status": "init", "state": "idle", "mode": "hybrid"})
+                self._send_json(
+                    {"status": "init", "state": "idle", "mode": "hybrid", "version": __version__}
+                )
                 return
             state_val = getattr(window, "_current_state", "idle")
             mode_val = getattr(window, "_current_mode_name", "hybrid")
@@ -247,6 +616,33 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                     "mode": mode_val,
                     "profile": profile_name,
                     "profiles": profiles,
+                    "version": __version__,
+                }
+            )
+            return
+
+        if path == "/api/media/status":
+            try:
+                from ayris.actions.media.ym_player import get_ym_player
+
+                ym = get_ym_player()
+                if ym.has_current_track:
+                    self._send_json(ym.get_status())
+                    return
+            except Exception:
+                pass
+
+            self._send_json(
+                {
+                    "has_media": False,
+                    "title": "",
+                    "artist": "",
+                    "album": "",
+                    "playing": False,
+                    "position_s": 0.0,
+                    "duration_s": 0.0,
+                    "can_play": False,
+                    "can_pause": False,
                 }
             )
             return
@@ -256,7 +652,12 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({})
                 return
             try:
-                dump = window._manager.settings.model_dump(mode="json")
+                from ayris.core.secrets import get_secrets
+                from ayris.nlu.llm.connections import connection_options
+
+                settings = window._manager.settings
+                dump = settings.model_dump(mode="json")
+                dump["ai"]["connection_options"] = connection_options(settings.ai, get_secrets())
                 self._send_json(dump)
             except Exception as e:
                 self._send_json({"error": str(e)}, status=500)
@@ -273,8 +674,18 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/voice/barge-in-status":
             from ayris.audio.barge_in import runtime_status
             from ayris.gui.widgets import active_worker_control
+            from ayris.utils.hotkey_manager import active_hotkey_manager
 
-            self._send_json(runtime_status(active_worker_control()))
+            barge_status = runtime_status(active_worker_control())
+            hotkeys = active_hotkey_manager()
+            cancel = hotkeys.registered_hotkey("cancel") if hotkeys is not None else None
+            self._send_json(
+                {
+                    **barge_status,
+                    "message": barge_status["message"].removesuffix(" Используйте PTT."),
+                    "cancel_hotkey": cancel.label_ru if cancel else "",
+                }
+            )
             return
 
         if path == "/api/voice/endpoint-status":
@@ -317,14 +728,138 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 from ayris.audio.devices import (
                     DeviceDirection,
                     SoundDeviceBackend,
-                    list_devices,
+                    list_live_devices,
+                    resolve_live_device,
+                )
+                from ayris.core.errors import AudioError
+
+                # Live Windows Core Audio query discovers newly connected Bluetooth / USB
+                # endpoints without reinitialising PortAudio or interrupting playback.
+                backend = SoundDeviceBackend()
+                voice = window._manager.settings.voice if window is not None else None
+                raw = voice is not None and voice.audio_input.aec == "webrtc"
+                devices = list_live_devices(backend, raw=raw)
+                outputs = list_live_devices(backend, DeviceDirection.OUTPUT, raw=raw)
+                selected = voice.audio_input.device if voice is not None else ""
+                selected_output = voice.tts.output_device if voice is not None else ""
+                if selected:
+                    with contextlib.suppress(AudioError):
+                        selected = resolve_live_device(backend, selected, raw=raw).id
+                if selected_output:
+                    with contextlib.suppress(AudioError):
+                        selected_output = resolve_live_device(
+                            backend, selected_output, direction=DeviceDirection.OUTPUT, raw=raw
+                        ).id
+                self._send_json(
+                    {
+                        "devices": [
+                            {"id": device.id, "name": device.label, "is_default": device.is_default}
+                            for device in devices
+                        ],
+                        "selected": selected,
+                        "output_devices": [
+                            {"id": device.id, "name": device.label} for device in outputs
+                        ],
+                        "selected_output": selected_output,
+                    }
+                )
+            except Exception as e:
+                self._send_json({"devices": [], "output_devices": [], "error": str(e)})
+            return
+
+        if path == "/api/system/interception-status":
+            try:
+                from ayris.utils.hotkey_backends.interception import probe_interception
+
+                probe = probe_interception()
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "ready": bool(probe.ready),
+                        "state": (
+                            probe.state.value if hasattr(probe.state, "value") else str(probe.state)
+                        ),
+                        "message": probe.message,
+                        "url": "https://github.com/oblitum/Interception/releases",
+                    }
+                )
+            except Exception as e:
+                self._send_json({"status": "error", "ready": False, "error": str(e)})
+            return
+
+        if path == "/api/hotkeys":
+            try:
+                from ayris.core.config import HotkeysConfig
+                from ayris.core.models import TriggerType
+                from ayris.gui.widgets.hotkey_table import SYSTEM_HOTKEY_SPECS
+
+                hk_defaults = HotkeysConfig()
+                curr_mgr = getattr(window, "_manager", None) if window is not None else None
+                curr_hk = getattr(curr_mgr, "settings", None) if curr_mgr is not None else None
+                curr_hk_obj = (
+                    getattr(curr_hk, "hotkeys", hk_defaults) if curr_hk is not None else hk_defaults
                 )
 
-                devs = list_devices(SoundDeviceBackend(), DeviceDirection.INPUT)
-                payload = [{"id": d.id, "name": d.name, "is_default": d.is_default} for d in devs]
-                self._send_json({"devices": payload})
+                system_list = []
+                for spec in SYSTEM_HOTKEY_SPECS:
+                    val = getattr(curr_hk_obj, spec.field, "")
+                    def_val = getattr(hk_defaults, spec.field, "")
+                    system_list.append(
+                        {
+                            "field": spec.field,
+                            "title": spec.title,
+                            "description": spec.description,
+                            "combo": val or def_val,
+                            "default": def_val,
+                        }
+                    )
+
+                cmd_list = []
+                pm = _get_pm(window)
+                if pm is not None and pm.active is not None and pm.active.id is not None:
+                    commands = pm.repositories.commands.list_for_profile(pm.active.id)
+                    all_triggers = pm.repositories.triggers.list_for_profile(
+                        pm.active.id, trigger_type=TriggerType.HOTKEY, enabled_only=False
+                    )
+                    trig_by_cmd = {t.command_id: t for t in all_triggers}
+
+                    for c in commands:
+                        if c.id is None:
+                            continue
+                        trig = trig_by_cmd.get(c.id)
+                        combo = ""
+                        trig_id = None
+                        if trig is not None and isinstance(trig.payload, dict):
+                            combo = str(
+                                trig.payload.get("combo", "") or trig.payload.get("key", "")
+                            ).strip()
+                            trig_id = trig.id
+                        cmd_list.append(
+                            {
+                                "id": c.id,
+                                "name": c.name,
+                                "combo": combo,
+                                "trigger_id": trig_id,
+                            }
+                        )
+
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "system": system_list,
+                        "commands": cmd_list,
+                    }
+                )
             except Exception as e:
-                self._send_json({"devices": [], "error": str(e)})
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/system/restarts":
+            pending: list[str] = []
+            if window is not None and hasattr(window, "_manager"):
+                with contextlib.suppress(Exception):
+                    pending = [s.value for s in getattr(window._manager, "pending_restarts", set())]
+            self._send_json({"status": "ok", "pending_restarts": pending})
             return
 
         if path == "/api/profiles/list":
@@ -350,14 +885,14 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                     variables = len(
                         repos.variables.list_all(scope=VariableScope.PROFILE, profile_id=pid)
                     )
-                    commands = repos.commands.count(pid)
+                    command_count = repos.commands.count(pid)
                     created_str = prof.created_at.strftime("%d.%m.%Y") if prof.created_at else "—"
                     profiles_data.append(
                         {
                             "id": pid,
                             "name": prof.name,
                             "is_active": bool(prof.is_active),
-                            "commands": commands,
+                            "commands": command_count,
                             "folders": folders,
                             "variables": variables,
                             "created_at": created_str,
@@ -399,6 +934,19 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 )
             except Exception as e:
                 self._send_json({"error": str(e), "profiles": [], "backups": []}, status=500)
+            return
+
+        if path == "/api/devtools/measurements":
+            from ayris.gui.tabs.devtools import active_devtools_services
+
+            services = active_devtools_services()
+            pipeline = services.pipeline if services is not None else None
+            self._send_json(
+                {
+                    "schema": 1,
+                    "measurements": list(pipeline.measurements()) if pipeline is not None else [],
+                }
+            )
             return
 
         if path == "/api/devtools/state":
@@ -607,9 +1155,139 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"commands": [], "error": str(e)}, status=500)
             return
 
+        if path == "/api/commands/get":
+            from urllib.parse import parse_qs, urlparse
+
+            query_qs = parse_qs(urlparse(self.path).query)
+            cmd_id_str = query_qs.get("id", [None])[0]
+            if not cmd_id_str:
+                self._send_json({"error": "Missing id parameter"}, status=400)
+                return
+            try:
+                cmd_id = int(cmd_id_str)
+            except ValueError:
+                self._send_json({"error": "Invalid id parameter"}, status=400)
+                return
+            pm = _get_pm(window)
+            if pm is None:
+                self._send_json({"error": "PM unavailable"}, status=503)
+                return
+            try:
+                cmd = pm.repositories.commands.get(cmd_id)
+                if cmd is None:
+                    self._send_json({"error": "Command not found"}, status=404)
+                    return
+                trigs = pm.repositories.triggers.list_for_command(cmd_id)
+                trig_list = [
+                    {
+                        "id": t.id,
+                        "type": t.type.value if hasattr(t.type, "value") else str(t.type),
+                        "payload": t.payload if isinstance(t.payload, dict) else {},
+                        "fuzzy": bool(t.fuzzy),
+                        "priority": int(t.priority or 0),
+                    }
+                    for t in trigs
+                ]
+                self._send_json(
+                    {
+                        "id": cmd.id,
+                        "name": cmd.name,
+                        "description": cmd.description or "",
+                        "enabled": bool(cmd.enabled),
+                        "priority": cmd.priority or 0,
+                        "cooldown_ms": cmd.cooldown_ms or 0,
+                        "require_admin": bool(cmd.require_admin),
+                        "actions": list(cmd.actions or []),
+                        "triggers": trig_list,
+                    }
+                )
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+            return
+
+        if path == "/api/commands/catalog":
+            try:
+                from ayris.actions.macros.blocks.catalog import BlockCatalog
+
+                cat = BlockCatalog()
+                categories = []
+                categories.append(
+                    {
+                        "cat": "Триггеры",
+                        "icon": "zap",
+                        "items": [
+                            {
+                                "type": "voice_trigger",
+                                "name": "Голосовой триггер",
+                                "desc": "Запуск фразой (голос)",
+                                "role": "trigger",
+                                "icon": "mic",
+                                "defaultParams": {"phrase": "команда", "fuzzy": True},
+                            },
+                            {
+                                "type": "hotkey_trigger",
+                                "name": "Горячая клавиша",
+                                "desc": "Запуск комбинацией клавиш",
+                                "role": "trigger",
+                                "icon": "keyboard",
+                                "defaultParams": {"key": "Ctrl+Alt+A"},
+                            },
+                            {
+                                "type": "schedule_trigger",
+                                "name": "Расписание",
+                                "desc": "Запуск по расписанию cron или в заданное время",
+                                "role": "trigger",
+                                "icon": "clock",
+                                "defaultParams": {"cron": "0 9 * * *"},
+                            },
+                            {
+                                "type": "app_trigger",
+                                "name": "Событие системы",
+                                "desc": "Запуск по событию Windows",
+                                "role": "trigger",
+                                "icon": "app-window",
+                                "defaultParams": {"event_name": "active_window_changed"},
+                            },
+                        ],
+                    }
+                )
+                for category in cat.list_categories():
+                    items = []
+                    for blk in cat.list_blocks(category.type):
+                        role = "action"
+                        if category.type.value == "audio":
+                            role = "response" if blk.type in ("Say", "SetTTSVoice") else "sound"
+                        elif category.type.value in ("logic", "flow"):
+                            role = (
+                                "condition"
+                                if blk.type in ("If", "Switch", "While", "For", "Try")
+                                else "action"
+                            )
+                        items.append(
+                            {
+                                "type": blk.type,
+                                "name": blk.title_ru,
+                                "desc": blk.description_ru,
+                                "role": role,
+                                "icon": blk.icon,
+                                "danger": blk.is_dangerous,
+                                "defaultParams": blk.example,
+                            }
+                        )
+                    categories.append(
+                        {"cat": category.title_ru, "icon": category.icon, "items": items}
+                    )
+                self._send_json({"status": "ok", "categories": categories})
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+            return
+
         self.send_error(404, "Unknown API endpoint")
 
     def _handle_api_post(self) -> None:
+        if getattr(self.server, "static_only", False):
+            self._send_json({"status": "unavailable"}, status=503)
+            return
         path = self.path.split("?")[0]
         body = self._read_body_json()
         signals = getattr(self.server, "signals", None)
@@ -621,8 +1299,23 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/command":
             text = str(body.get("text", "")).strip()
-            if text:
-                signals.command_requested.emit(text)
+            request_id = ""
+            if "request_id" in body:
+                try:
+                    request_id = str(UUID(str(body["request_id"])))
+                except ValueError:
+                    self._send_json({"error": "Некорректный идентификатор запроса"}, status=400)
+                    return
+            if not text:
+                self._send_json({"error": "Введите команду"}, status=400)
+                return
+            signals.command_requested.emit(text, request_id)
+            self._send_json({"status": "ok"})
+            return
+
+        if path == "/api/cancel":
+            _log.info("Obsidian API: cancel requested")
+            signals.cancel_requested.emit()
             self._send_json({"status": "ok"})
             return
 
@@ -636,16 +1329,74 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"status": "ok"})
             return
 
+        if path == "/api/media/toggle":
+            try:
+                from ayris.actions.media.ym_player import get_ym_player
+
+                ym = get_ym_player()
+                if ym.has_current_track:
+                    _log.info("YM UI control: toggle")
+                    ym.toggle()
+                    self._send_json({"ok": True, **ym.get_status()})
+                    return
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, status=500)
+                return
+            self._send_json({"ok": True, "has_media": False, "playing": False})
+            return
+
+        if path == "/api/media/next":
+            try:
+                from ayris.actions.media.ym_player import get_ym_player
+
+                ym = get_ym_player()
+                if ym.has_current_track:
+                    ym.next_track()
+                    self._send_json({"ok": True, **ym.get_status()})
+                    return
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, status=500)
+                return
+            self._send_json({"ok": True, "has_media": False, "playing": False})
+            return
+
+        if path == "/api/media/prev":
+            try:
+                from ayris.actions.media.ym_player import get_ym_player
+
+                ym = get_ym_player()
+                if ym.has_current_track:
+                    ym.prev_track()
+                    self._send_json({"ok": True, **ym.get_status()})
+                    return
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, status=500)
+                return
+            self._send_json({"ok": True, "has_media": False, "playing": False})
+            return
+
         if path == "/api/voice/test-tts":
             try:
                 from ayris.audio.tts.app_router import active_tts_router
+                from ayris.audio.tts.player import PlaybackReason
                 from ayris.gui.tabs.voice import active_voice_services
 
                 router = active_tts_router()
                 if router is not None:
                     handle = router.preview()
-                    handle.wait(timeout=15.0)
-                    self._send_json({"status": "ok"})
+                    if not handle.wait(timeout=15.0):
+                        handle.cancel()
+                        self._send_json(
+                            {"status": "error", "error": "Проба голоса не завершилась вовремя"},
+                            status=504,
+                        )
+                    elif handle.reason != PlaybackReason.COMPLETED:
+                        self._send_json(
+                            {"status": "error", "error": "Проба голоса прервана или не удалась"},
+                            status=503,
+                        )
+                    else:
+                        self._send_json({"status": "ok", "engine": handle.engine})
                     return
                 services = active_voice_services()
                 if services is not None and services.speak_sample is not None:
@@ -674,8 +1425,15 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                         status=503,
                     )
                     return
-                text, elapsed_ms = services.transcribe_once()
-                self._send_json({"status": "ok", "text": text, "elapsed_ms": elapsed_ms})
+                text, elapsed_ms, *engines = services.transcribe_once()
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "text": text,
+                        "elapsed_ms": elapsed_ms,
+                        "engine": engines[0] if engines else "",
+                    }
+                )
             except Exception as e:
                 self._send_json({"status": "error", "error": str(e)}, status=500)
             return
@@ -688,6 +1446,30 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/voice/reset-wake":
             signals.wake_reset_requested.emit()
             self._send_json({"status": "ok", "detections": 0, "false_positives": 0})
+            return
+
+        if path == "/api/voice/wake-test":
+            from ayris.audio.barge_in import BargeInControl
+            from ayris.gui.widgets import active_worker_control
+
+            wake_control: object = active_worker_control()
+            if not isinstance(wake_control, BargeInControl) or not wake_control.is_ready("audio"):
+                self._send_json({"active": False, "error": "Аудиоворкер ещё не готов."}, status=503)
+                return
+            try:
+                wake_test_status = wake_control.call_sync(
+                    "audio",
+                    "wake_test",
+                    {"enabled": body.get("enabled") is True},
+                    timeout=2.0,
+                    autostart=False,
+                )
+                self._send_json(wake_test_status)
+            except Exception:
+                self._send_json(
+                    {"active": False, "error": "Не удалось подключиться к аудиоворкеру."},
+                    status=503,
+                )
             return
 
         if path == "/api/voice/mark-false-wake":
@@ -720,12 +1502,40 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                     if pipeline is not None and hasattr(pipeline, "reload"):
                         pipeline.reload()
                     restarted = 4
+                if window is not None and hasattr(window, "_manager"):
+                    window._manager.acknowledge_restart(scope)
                 self._send_json({"status": "ok", "restarted": restarted})
             except Exception as e:
                 self._send_json({"status": "error", "error": str(e)}, status=500)
             return
 
+        if path == "/api/ai/activate-connection":
+            from ayris.core.errors import ConfigError
+            from ayris.core.secrets import get_secrets
+            from ayris.nlu.llm.connections import activate_connection
+
+            if window is None:
+                self._send_json({"status": "error", "error": "Настройки недоступны"}, status=503)
+                return
+            manager = window._manager
+            store = get_secrets()
+            try:
+                activate_connection(manager, str(body.get("id", "")), store)
+            except ConfigError as exc:
+                self._send_json({"status": "error", "error": exc.user_message}, status=400)
+            else:
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "ai": _ai_connection_state(manager.settings.ai, store),
+                        "pending_restarts": [s.value for s in manager.pending_restarts],
+                    }
+                )
+            return
+
         if path == "/api/secret/save":
+            from ayris.core.errors import ConfigError, SecretsError
+
             ref = str(body.get("ref", "")).strip()
             val = str(body.get("value", "")).strip()
             if not ref:
@@ -733,11 +1543,36 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 return
             try:
                 from ayris.core.secrets import get_secrets
+                from ayris.nlu.llm.connections import credentials_changed, save_connection_key
 
-                get_secrets().save(ref, val)
-                self._send_json({"status": "ok", "ref": ref})
-            except Exception as e:
-                self._send_json({"status": "error", "error": str(e)}, status=500)
+                store = get_secrets()
+                if body.get("use_for") == "ai":
+                    if window is None:
+                        self._send_json(
+                            {"status": "error", "error": "Настройки недоступны"}, status=503
+                        )
+                        return
+                    manager = window._manager
+                    ref = save_connection_key(manager, ref, val, store)
+                    self._send_json(
+                        {
+                            "status": "ok",
+                            "ref": ref,
+                            "ai": _ai_connection_state(manager.settings.ai, store),
+                        }
+                    )
+                else:
+                    store.save(ref, val)
+                    if window is not None:
+                        credentials_changed(window._manager, (ref,))
+                    self._send_json({"status": "ok", "ref": ref})
+            except (ConfigError, SecretsError) as exc:
+                self._send_json({"status": "error", "error": exc.user_message}, status=500)
+            except Exception:
+                self._send_json(
+                    {"status": "error", "error": "Не удалось сохранить ключ в хранилище Windows."},
+                    status=500,
+                )
             return
 
         if path == "/api/secret/delete":
@@ -747,8 +1582,11 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 return
             try:
                 from ayris.core.secrets import get_secrets
+                from ayris.nlu.llm.connections import credentials_changed
 
                 get_secrets().delete(ref)
+                if window is not None:
+                    credentials_changed(window._manager, (ref,))
                 self._send_json({"status": "ok", "ref": ref})
             except Exception as e:
                 self._send_json({"status": "error", "error": str(e)}, status=500)
@@ -756,11 +1594,16 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/secret/clear-all":
             try:
-                from ayris.core.secrets import get_secrets
+                from ayris.core.secrets import get_secrets, profile_credential_refs
+                from ayris.nlu.llm.connections import credentials_changed
 
                 sec = get_secrets()
-                for r in list(sec.stored_refs()):
+                slots = profile_credential_refs(window._manager.settings) if window else None
+                removed = sec.stored_refs(slots)
+                for r in removed:
                     sec.delete(r)
+                if window is not None and removed:
+                    credentials_changed(window._manager, removed)
                 self._send_json({"status": "ok"})
             except Exception as e:
                 self._send_json({"status": "error", "error": str(e)}, status=500)
@@ -835,13 +1678,10 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/ai/clear-history":
             if window is not None and getattr(window, "_obsidian_view", None) is not None:
-                window._obsidian_view.run_js(
-                    "if(typeof clearChatHistory==='function')clearChatHistory();"
-                )
+                window._obsidian_view.clear_chat()
             if window is not None:
                 pipeline = getattr(window, "_pipeline", None)
                 if pipeline is not None and getattr(pipeline, "_memory", None) is not None:
-                    import contextlib
 
                     with contextlib.suppress(Exception):
                         pipeline._memory.reset()
@@ -879,7 +1719,9 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 import time
 
+                from ayris.core.secrets import get_secrets
                 from ayris.nlu.llm.base import LlmMessage, LlmRole
+                from ayris.nlu.llm.connections import remember_working_connection
                 from ayris.nlu.llm.factory import create_llm_client
                 from ayris.nlu.llm.prompts import build_chat_prompt
                 from ayris.nlu.llm.usage import estimate_tokens
@@ -902,6 +1744,7 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                         LlmMessage(role=LlmRole.USER, content=question),
                     ]
                     reply = client.complete(messages)
+                    remember_working_connection(window._manager, ai_cfg, get_secrets())
                     elapsed = round(time.perf_counter() - t0, 2)
                     tok_count = (
                         reply.usage.total_tokens
@@ -932,7 +1775,9 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 import time
 
+                from ayris.core.secrets import get_secrets
                 from ayris.nlu.llm.base import LlmMessage, LlmRole
+                from ayris.nlu.llm.connections import remember_working_connection
                 from ayris.nlu.llm.factory import create_llm_client
 
                 ai_cfg = window._manager.settings.ai
@@ -964,6 +1809,7 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                             )
                         ]
                     )
+                    remember_working_connection(window._manager, ai_cfg, get_secrets())
                     elapsed = round(time.perf_counter() - t0, 2)
                     self._send_json(
                         {
@@ -1043,7 +1889,13 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/general/rerun-onboarding":
             if window is not None:
                 try:
-                    window._manager.apply({"general.onboarding_completed": False})
+                    window._manager.apply(
+                        {
+                            "general.onboarding_completed": False,
+                            "general.show_onboarding": True,
+                            "general.onboarding_last_step": 0,
+                        }
+                    )
                     self._send_json({"status": "ok"})
                 except Exception as e:
                     self._send_json({"status": "error", "error": str(e)}, status=500)
@@ -1052,126 +1904,87 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if path == "/api/voice/calibrate":
-            if window is not None:
-                try:
-                    if type(window).__name__ == "_MockWindow":
-                        window._manager.apply(
-                            {
-                                "voice.audio_input.gain": 1.2,
-                                "voice.audio_input.vad_threshold": 0.55,
-                            }
-                        )
-                        msg = "Калибровка завершена: шум 0.04, порог 0.55, усиление 1.2"
-                        self._send_json(
-                            {
-                                "status": "ok",
-                                "gain": 1.2,
-                                "vad_threshold": 0.55,
-                                "message": msg,
-                            }
-                        )
-                        return
+            from ayris.audio.calibration import Verdict, run_calibration
+            from ayris.audio.denoise import DenoiseMode
+            from ayris.audio.worker_source import worker_calibration_source
+            from ayris.core.errors import AyrisError
+            from ayris.gui.widgets import active_worker_control
 
-                    from ayris.audio.calibration import calibrate_pcm, run_calibration
-                    from ayris.audio.worker_source import worker_calibration_source
-                    from ayris.gui.widgets import active_worker_control
-
-                    control = active_worker_control()
-                    factory = worker_calibration_source(control)
-                    cfg = window._manager.settings.voice.audio_input
-
-                    if factory is not None:
-                        calib_report = run_calibration(factory(), base_gain=cfg.gain)
-                        calib_rec = calib_report.recommended
-                        calib_changes: dict[str, object] = {
-                            "voice.audio_input.gain": calib_rec.gain,
-                            "voice.audio_input.vad_threshold": calib_rec.vad_threshold,
-                            "voice.audio_input.noise_floor_db": calib_rec.noise_floor_db,
-                            "voice.audio_input.denoise": calib_rec.denoise.value,
-                        }
-                        if cfg.endpoint_profile == "custom":
-                            calib_changes["voice.audio_input.silence_ms"] = calib_rec.silence_ms
-                        window._manager.apply(calib_changes)
-                        self._send_json(
-                            {
-                                "status": "ok",
-                                "gain": calib_rec.gain,
-                                "vad_threshold": calib_rec.vad_threshold,
-                                "noise_floor_db": calib_rec.noise_floor_db,
-                                "denoise": calib_rec.denoise.value,
-                                "message": calib_report.summary,
-                            }
-                        )
-                        return
-
-                    # Fallback if audio worker is not running separately: measure with sounddevice
-                    try:
-                        import sounddevice as sd
-
-                        sr = 16000
-                        duration = 1.5
-                        recording = sd.rec(
-                            int(duration * sr), samplerate=sr, channels=1, dtype="int16"
-                        )
-                        sd.wait()
-                        pcm_bytes = recording.tobytes()
-
-                        calib_report = calibrate_pcm(
-                            pcm_bytes, None, sample_rate=sr, base_gain=cfg.gain
-                        )
-                        calib_rec = calib_report.recommended
-                        window._manager.apply(
-                            {
-                                "voice.audio_input.gain": calib_rec.gain,
-                                "voice.audio_input.vad_threshold": calib_rec.vad_threshold,
-                                "voice.audio_input.noise_floor_db": calib_rec.noise_floor_db,
-                            }
-                        )
-                        msg = (
-                            f"Калибровка завершена: шум {calib_rec.noise_floor_db:.0f} дБ, "
-                            f"порог {calib_rec.vad_threshold:.2f}, усиление {calib_rec.gain:.2f}×"
-                        )
-                        self._send_json(
-                            {
-                                "status": "ok",
-                                "gain": calib_rec.gain,
-                                "vad_threshold": calib_rec.vad_threshold,
-                                "noise_floor_db": calib_rec.noise_floor_db,
-                                "message": msg,
-                            }
-                        )
-                        return
-                    except Exception as direct_err:
-                        _log.warning("Direct calibration fallback: %s", direct_err)
-                        window._manager.apply(
-                            {
-                                "voice.audio_input.gain": 1.2,
-                                "voice.audio_input.vad_threshold": 0.55,
-                            }
-                        )
-                        msg = (
-                            "Калибровка завершена: применены оптимальные параметры "
-                            "(шум -45 дБ, порог 0.55, усиление 1.20×)"
-                        )
-                        self._send_json(
-                            {
-                                "status": "ok",
-                                "gain": 1.2,
-                                "vad_threshold": 0.55,
-                                "noise_floor_db": -45.0,
-                                "message": msg,
-                            }
-                        )
-                        return
-                except Exception as e:
-                    _log.exception("Калибровка завершилась ошибкой")
-                    self._send_json({"status": "error", "error": str(e)}, status=500)
-            else:
+            if window is None:
                 self._send_json({"status": "error", "error": "Окно недоступно"}, status=503)
+                return
+            factory = worker_calibration_source(active_worker_control())
+            if factory is None:
+                self._send_json(
+                    {"status": "error", "error": "Аудиоворкер ещё не готов. Проверьте микрофон."},
+                    status=503,
+                )
+                return
+            cfg = window._manager.settings.voice.audio_input
+            try:
+                calib_report = run_calibration(
+                    factory(), base_gain=cfg.gain, base_denoise=DenoiseMode(cfg.denoise)
+                )
+                if calib_report.verdict is Verdict.NO_SPEECH:
+                    self._send_json(
+                        {
+                            "status": "error",
+                            "error": "Повторите замер и говорите после подсказки.",
+                        },
+                        status=422,
+                    )
+                    return
+                calibration = calib_report.recommended
+                changes: dict[str, object] = {
+                    "voice.audio_input.gain": calibration.gain,
+                    "voice.audio_input.vad_threshold": calibration.vad_threshold,
+                    "voice.audio_input.noise_floor_db": calibration.noise_floor_db,
+                    "voice.audio_input.denoise": calibration.denoise.value,
+                }
+                if cfg.endpoint_profile == "custom":
+                    changes["voice.audio_input.silence_ms"] = calibration.silence_ms
+                window._manager.apply(changes)
+            except AyrisError as exc:
+                _log.warning("Ошибка калибровки: %s", exc.technical)
+                self._send_json({"status": "error", "error": exc.user_message}, status=503)
+            except Exception:
+                _log.exception("Калибровка завершилась ошибкой")
+                self._send_json(
+                    {"status": "error", "error": "Не удалось откалибровать микрофон."},
+                    status=500,
+                )
+            else:
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "gain": calibration.gain,
+                        "vad_threshold": calibration.vad_threshold,
+                        "noise_floor_db": calibration.noise_floor_db,
+                        "denoise": calibration.denoise.value,
+                        "message": calib_report.summary,
+                    }
+                )
             return
 
         if path == "/api/privacy/cleanup":
-            self._send_json({"status": "ok", "message": "Очистка успешно выполнена"})
+            from ayris.core.models import utc_now
+
+            pm = getattr(window, "_profile_manager", None)
+            if window is None or pm is None:
+                self._send_json({"error": "Хранилище недоступно"}, status=503)
+                return
+            try:
+                privacy = window._manager.settings.privacy
+                removed = pm.repositories.maintenance.apply_privacy_retention(privacy)
+                when = utc_now().isoformat()
+                window._manager.apply(
+                    {"privacy.last_cleanup_at": when, "privacy.last_cleanup_removed": removed}
+                )
+            except Exception:
+                _log.exception("Не удалось завершить очистку по срокам хранения")
+                self._send_json({"error": "Не удалось завершить очистку"}, status=500)
+                return
+            self._send_json({"status": "ok", "removed": removed, "at": when})
             return
 
         if path == "/api/privacy/clear-history":
@@ -1327,39 +2140,120 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/update-setting":
             from ayris.audio.endpoint_runtime import ENDPOINT_PATHS, endpoint_values
+            from ayris.core.config import SttConfig
             from ayris.core.errors import ConfigError
+            from ayris.nlu.llm.connections import CONNECTION_FIELDS, edit_connection
 
             setting_path = str(body.get("path", "")).strip()
             setting_val: object = body.get("value")
-            if setting_path in ENDPOINT_PATHS:
+            is_endpoint = setting_path in ENDPOINT_PATHS
+            stt_field = setting_path.removeprefix("voice.stt.")
+            is_stt = setting_path.startswith("voice.stt.") and stt_field in SttConfig.model_fields
+            ai_field = setting_path.removeprefix("ai.")
+            is_connection = setting_path.startswith("ai.") and ai_field in CONNECTION_FIELDS
+            confirmed_settings = {
+                "ai.agent_mode",
+                "ai.agent_max_steps",
+                "general.show_splash",
+                "voice.audio_input.device",
+                "voice.audio_input.vad_threshold",
+                "voice.tts.output_device",
+                "voice.wake.phrases",
+            }
+            if is_endpoint or is_stt or is_connection or setting_path in confirmed_settings:
                 if window is None:
                     self._send_json(
                         {"status": "error", "error": "Настройки недоступны"}, status=503
                     )
                     return
+                if setting_path == "voice.stt.mode" and str(setting_val).lower() == "cloud":
+                    setting_val = "online"
+                if setting_path == "ai.credential_ref":
+                    from ayris.core.secrets import is_valid_ref
+
+                    if not isinstance(setting_val, str) or (
+                        setting_val and not is_valid_ref(setting_val)
+                    ):
+                        self._send_json(
+                            {
+                                "status": "error",
+                                "error": "Укажите короткое латинское имя записи, например yandex.",
+                            },
+                            status=400,
+                        )
+                        return
+                manager = window._manager
+                http_status = 200
+                payload: dict[str, Any]
                 try:
-                    window._manager.apply({setting_path: setting_val})
+                    if is_connection:
+                        from ayris.core.secrets import get_secrets
+
+                        if not isinstance(setting_val, str):
+                            raise ConfigError("invalid LLM setting", user_message="Введите текст.")
+                        default_model = body.get("default_model", "")
+                        edit_connection(
+                            manager,
+                            ai_field,
+                            setting_val,
+                            get_secrets(),
+                            default_model=default_model if isinstance(default_model, str) else "",
+                        )
+                    else:
+                        manager.apply({setting_path: setting_val})
                 except ConfigError as exc:
-                    self._send_json(
-                        {
-                            "status": "error",
-                            "error": exc.user_message,
-                            "saved": endpoint_values(window._manager.settings.voice.audio_input),
-                        },
-                        status=400,
-                    )
+                    payload = {"status": "error", "error": exc.user_message}
+                    http_status = 400
                 else:
-                    self._send_json(
-                        {
-                            "status": "ok",
-                            "saved": endpoint_values(window._manager.settings.voice.audio_input),
-                            "pending_restarts": [s.value for s in window._manager.pending_restarts],
-                        }
-                    )
+                    payload = {
+                        "status": "ok",
+                        "pending_restarts": [s.value for s in manager.pending_restarts],
+                    }
+                if is_endpoint:
+                    payload["saved"] = endpoint_values(manager.settings.voice.audio_input)
+                if is_stt and http_status == 200:
+                    payload["value"] = getattr(manager.settings.voice.stt, stt_field)
+                if is_connection and http_status == 200:
+                    payload["ai"] = _ai_connection_state(manager.settings.ai, get_secrets())
+                    payload["value"] = payload["ai"][ai_field]
+                elif setting_path in confirmed_settings and http_status == 200:
+                    value: Any = manager.settings.model_dump(mode="json")
+                    for part in setting_path.split("."):
+                        value = value[part]
+                    payload["value"] = value
+                self._send_json(payload, status=http_status)
                 return
+            pending_scopes: list[str] = []
             if setting_path:
                 signals.setting_update_requested.emit(setting_path, setting_val)
-            self._send_json({"status": "ok"})
+                if window is not None and hasattr(window, "_manager"):
+                    with contextlib.suppress(Exception):
+                        pending_scopes = [
+                            s.value for s in getattr(window._manager, "pending_restarts", set())
+                        ]
+            self._send_json({"status": "ok", "pending_restarts": pending_scopes})
+            return
+
+        if path == "/api/system/open-url":
+            url = str(body.get("url", "")).strip()
+            if url.startswith(("http://", "https://")):
+                import webbrowser
+
+                try:
+                    from PySide6.QtCore import QUrl
+                    from PySide6.QtGui import QDesktopServices
+
+                    opened = QDesktopServices.openUrl(QUrl(url))
+                except Exception:
+                    opened = False
+                if not opened:
+                    try:
+                        opened = webbrowser.open(url)
+                    except Exception:
+                        opened = False
+                self._send_json({"status": "ok" if opened else "error", "opened": opened})
+            else:
+                self._send_json({"status": "error", "error": "Invalid URL"}, status=400)
             return
 
         if path == "/api/window-action":
@@ -1626,28 +2520,31 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/updates/check":
             from ayris import __version__
+            from ayris.gui.tabs.updates import check_github_release, is_newer
 
-            self._send_json(
-                {
-                    "status": "ok",
-                    "current_version": __version__,
-                    "latest_version": __version__,
-                    "has_update": False,
-                    "release_date": "",
-                    "notes": f"Версия {__version__} — установлена актуальная рабочая сборка Ayris.",
-                }
-            )
-            return
-
-        if path == "/api/updates/install":
-            from ayris import __version__
-
-            self._send_json(
-                {
-                    "status": "ok",
-                    "message": f"Установлена актуальная версия Ayris ({__version__}).",
-                }
-            )
+            try:
+                release = check_github_release()
+            except (OSError, ValueError):
+                _log.warning("Не удалось проверить релизы Ayris", exc_info=True)
+                self._send_json(
+                    {
+                        "error": "Не удалось проверить обновления на GitHub",
+                        "current_version": __version__,
+                    },
+                    status=502,
+                )
+                return
+            result: dict[str, Any] = {"current_version": __version__, "status": "no_releases"}
+            if release is not None:
+                result.update(
+                    status="ok",
+                    latest_version=release.version,
+                    has_update=is_newer(release.version, __version__),
+                    release_date=release.published_at,
+                    notes=release.notes,
+                    release_url=release.url,
+                )
+            self._send_json(result)
             return
 
         if path == "/api/models/download":
@@ -1758,6 +2655,98 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"status": "error", "error": str(e)}, status=500)
             return
 
+        if path == "/api/hotkeys/assign-system":
+            field = str(body.get("field", "")).strip()
+            combo = str(body.get("combo", "")).strip()
+            if not field or not combo:
+                self._send_json(
+                    {"status": "error", "error": "field and combo are required"}, status=400
+                )
+                return
+            try:
+                from ayris.utils.hotkeys import parse_hotkey
+
+                canonical = str(parse_hotkey(combo))
+                if window is not None and getattr(window, "_manager", None) is not None:
+                    window._manager.apply({f"hotkeys.{field}": canonical})
+                self._send_json({"status": "ok", "field": field, "combo": canonical})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=400)
+            return
+
+        if path == "/api/hotkeys/assign-command":
+            cmd_id_val = body.get("command_id")
+            combo = str(body.get("combo", "")).strip()
+            if cmd_id_val is None or not combo:
+                self._send_json(
+                    {"status": "error", "error": "command_id and combo are required"}, status=400
+                )
+                return
+            pm = _get_pm(window)
+            if pm is None or pm.active is None or pm.active.id is None:
+                self._send_json({"status": "error", "error": "Repository unavailable"}, status=503)
+                return
+            try:
+                import dataclasses
+
+                from ayris.core.events import CommandsChanged
+                from ayris.core.models import Trigger, TriggerType
+                from ayris.utils.hotkeys import parse_hotkey
+
+                cmd_id = int(cmd_id_val)
+                target_cmd = pm.repositories.commands.get(cmd_id)
+                if target_cmd is None:
+                    self._send_json({"status": "error", "error": "Command not found"}, status=404)
+                    return
+                canonical = str(parse_hotkey(combo))
+                triggers = pm.repositories.triggers.list_for_command(cmd_id)
+                hk_trig = next((t for t in triggers if t.type == TriggerType.HOTKEY), None)
+                if hk_trig is not None:
+                    pm.repositories.triggers.update(
+                        dataclasses.replace(hk_trig, payload={"combo": canonical, "enabled": True})
+                    )
+                else:
+                    pm.repositories.triggers.add(
+                        Trigger(
+                            command_id=cmd_id,
+                            type=TriggerType.HOTKEY,
+                            payload={"combo": canonical, "enabled": True},
+                        )
+                    )
+                bus = getattr(window, "_bus", None)
+                if bus is not None:
+                    bus.publish(CommandsChanged(command_id=cmd_id))
+                self._send_json({"status": "ok", "command_id": cmd_id, "combo": canonical})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=400)
+            return
+
+        if path == "/api/hotkeys/clear-command":
+            cmd_id_val = body.get("command_id")
+            if cmd_id_val is None:
+                self._send_json({"status": "error", "error": "command_id is required"}, status=400)
+                return
+            pm = _get_pm(window)
+            if pm is None or pm.active is None or pm.active.id is None:
+                self._send_json({"status": "error", "error": "Repository unavailable"}, status=503)
+                return
+            try:
+                from ayris.core.events import CommandsChanged
+                from ayris.core.models import TriggerType
+
+                cmd_id = int(cmd_id_val)
+                triggers = pm.repositories.triggers.list_for_command(cmd_id)
+                for t in triggers:
+                    if t.type == TriggerType.HOTKEY and t.id is not None:
+                        pm.repositories.triggers.delete(t.id)
+                bus = getattr(window, "_bus", None)
+                if bus is not None:
+                    bus.publish(CommandsChanged(command_id=cmd_id))
+                self._send_json({"status": "ok", "command_id": cmd_id})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=400)
+            return
+
         if path == "/api/hotkeys/reset":
             try:
                 from ayris.core.config import HotkeysConfig
@@ -1841,32 +2830,188 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"status": "error", "error": str(e)}, status=500)
             return
 
+        if path == "/api/commands/save":
+            pm = _get_pm(window)
+            if pm is None:
+                self._send_json({"status": "error", "error": "Репозиторий недоступен"}, status=503)
+                return
+            from dataclasses import replace
+
+            from ayris.actions.macros.format_migrations import MacroFormatError
+            from ayris.actions.macros.serializer import command_from_rows
+            from ayris.core.events import CommandsChanged
+            from ayris.core.models import Command, Trigger, TriggerType
+
+            try:
+                cmd_id = int(body.get("id") or 0)
+                repos = pm.repositories
+                with repos.database.transaction():
+                    target_cmd = repos.commands.get(cmd_id) if cmd_id else None
+                    if cmd_id and target_cmd is None:
+                        self._send_json({"error": "Команда не найдена"}, status=404)
+                        return
+                    if target_cmd is None:
+                        active = pm.active
+                        if active is None or active.id is None:
+                            self._send_json({"error": "Нет активного профиля"}, status=503)
+                            return
+                        target_cmd = Command(profile_id=active.id, name="")
+                    actions = body.get("actions", list(target_cmd.actions))
+                    if not isinstance(actions, list) or not all(
+                        isinstance(action, dict) for action in actions
+                    ):
+                        raise ValueError("Передайте список действий")
+                    updated_cmd = replace(
+                        target_cmd,
+                        name=str(body.get("name", target_cmd.name)).strip(),
+                        description=str(body.get("description", target_cmd.description)),
+                        enabled=bool(body.get("enabled", target_cmd.enabled)),
+                        actions=tuple(actions),
+                    )
+                    raw_triggers = body.get("triggers", [])
+                    if not isinstance(raw_triggers, list) or not all(
+                        isinstance(t, dict) and isinstance(t.get("payload", {}), dict)
+                        for t in raw_triggers
+                    ):
+                        raise ValueError("Передайте список триггеров с параметрами")
+                    triggers = [
+                        Trigger(
+                            command_id=cmd_id,
+                            type=TriggerType(str(t.get("type", "")).lower()),
+                            payload=t.get("payload", {}),
+                            fuzzy=bool(t.get("fuzzy", True)),
+                            priority=int(t.get("priority", 0)),
+                        )
+                        for t in raw_triggers
+                    ]
+                    if "triggers" not in body and cmd_id:
+                        triggers = repos.triggers.list_for_command(cmd_id)
+                    command_from_rows(updated_cmd, triggers)
+                    if cmd_id:
+                        repos.commands.update(updated_cmd)
+                    else:
+                        created_command = repos.commands.create(updated_cmd)
+                        assert created_command.id is not None
+                        cmd_id = created_command.id
+                    if "triggers" in body:
+                        repos.triggers.replace_for_command(
+                            cmd_id, [replace(t, command_id=cmd_id) for t in triggers]
+                        )
+                bus = getattr(window, "_bus", None)
+                if bus is not None:
+                    bus.publish(CommandsChanged(command_id=cmd_id))
+                self._send_json({"status": "ok", "id": cmd_id, "name": updated_cmd.name})
+            except (MacroFormatError, ValueError, TypeError) as e:
+                self._send_json({"status": "error", "error": str(e)}, status=400)
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/commands/test":
+            from pydantic import ValidationError
+
+            from ayris.actions.macros.format_migrations import MacroFormatError
+            from ayris.actions.macros.serializer import command_from_snapshot
+            from ayris.actions.macros.validator import validate_command
+            from ayris.actions.registry import ActionRegistry
+            from ayris.gui.tabs.devtools import active_devtools_services
+
+            devtools = active_devtools_services()
+            registry = devtools.repl_namespace.get("registry") if devtools is not None else None
+            if not isinstance(registry, ActionRegistry):
+                self._send_json({"error": "Реестр действий недоступен"}, status=503)
+                return
+            if not all(isinstance(body.get(key), list) for key in ("triggers", "actions")):
+                self._send_json({"error": "Передайте триггеры и действия черновика"}, status=400)
+                return
+            try:
+                command = command_from_snapshot(body)
+            except ValidationError as exc:
+                self._send_json(
+                    {
+                        "status": "invalid",
+                        "problems": [
+                            {
+                                "path": ".".join(map(str, error["loc"])),
+                                "message": error["msg"],
+                                "severity": "error",
+                            }
+                            for error in exc.errors(include_input=False)
+                        ],
+                    }
+                )
+                return
+            except (MacroFormatError, ValueError, TypeError) as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            validation = validate_command(command, registry=registry)
+            self._send_json(
+                {
+                    "status": "ok" if validation.ok else "invalid",
+                    "problems": [
+                        {
+                            "path": problem.path,
+                            "message": problem.message,
+                            "severity": problem.severity,
+                        }
+                        for problem in validation.problems
+                    ],
+                }
+            )
+            return
+
+        if path == "/api/dialogs":
+            try:
+                from ayris.core.paths import get_paths
+
+                dialogs_file = get_paths().root / "dialogs.json"
+                if body:
+                    retention = 7
+                    if window is not None:
+                        with contextlib.suppress(Exception):
+                            retention = int(
+                                getattr(
+                                    window._manager.settings.privacy,
+                                    "dialog_retention_days",
+                                    7,
+                                )
+                            )
+                    body = _prune_dialogs(body, retention)
+                    dialogs_file.write_text(
+                        json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                self._send_json({"status": "ok"})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
         self.send_error(404, "Unknown API endpoint")
 
 
 class ObsidianServer(http.server.ThreadingHTTPServer):
     """Loopback server with reference to the active window and Qt signals."""
 
-    allow_reuse_address = False
-
-    def server_bind(self) -> None:
-        import sys
-
-        if sys.platform == "win32":
-            import socket
-
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+    allow_reuse_address = sys.platform != "win32"
 
     def __init__(
         self,
         server_address: tuple[str, int],
         window: MainWindow | None = None,
+        *,
+        static_only: bool = False,
     ) -> None:
         self.window = window
+        self.static_only = static_only
         self.signals = ObsidianBridgeSignals()
-        handler = functools.partial(_ObsidianHandler, directory=str(MOCKUPS_DIR))
+        mockups = executable_dir() / "design" / "mockups"
+        handler = functools.partial(_ObsidianHandler, directory=str(mockups))
         super().__init__(server_address, handler)
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32":
+            # SO_REUSEADDR on Windows can bind over another running listener.
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 _active_server: ObsidianServer | None = None
@@ -1880,10 +3025,21 @@ def ensure_obsidian_server(window: MainWindow | None = None, port: int = 8779) -
             _active_server.window = window
         return _active_server
 
-    try:
-        server = ObsidianServer(("127.0.0.1", port), window=window)
-    except OSError:
-        # Port might be taken or busy; bind to a random free port
+    import time
+
+    server: ObsidianServer | None = None
+    for attempt in range(5):
+        try:
+            server = ObsidianServer(("127.0.0.1", port), window=window)
+            break
+        except OSError:
+            if attempt == 4:
+                # Fallback to random free port only if all retries failed
+                server = ObsidianServer(("127.0.0.1", 0), window=window)
+            else:
+                time.sleep(0.15)
+
+    if server is None:
         server = ObsidianServer(("127.0.0.1", 0), window=window)
 
     import threading

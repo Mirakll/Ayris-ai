@@ -517,3 +517,150 @@ def test_run_action_maps_registry_outcomes() -> None:
         _FakeRegistry(raises=ActionError("boom", user_message="Не вышло."))
     ).run_action("Broken")
     assert failed.ok is False and failed.dangerous is False and failed.spoken == "Не вышло."
+    assert failed.content == ""
+
+    outside = RegistryGateway(
+        _FakeRegistry(
+            raises=ActionError(
+                r"path outside allowed roots: C:\Users\Public\Desktop\погода",
+                user_message="Эта папка не разрешена в настройках.",
+            )
+        )
+    ).run_action("CreateFolder", {"path": r"C:\Users\Public\Desktop\погода"})
+    assert outside.ok is False
+    assert outside.spoken == "Эта папка не разрешена в настройках."
+    assert "~/Desktop" in outside.content
+    assert "~/Desktop" in outside.for_agent
+
+
+def test_looks_multi_step_detects_general_action_chains() -> None:
+    """Многошаговые запросы распознаются по структуре, а не по конкретной теме."""
+    from ayris.nlu.llm.agent import _looks_multi_step
+
+    assert _looks_multi_step(
+        "создай на рабочем столе папку погода и в этой папке создай текстовый файл и напиши привет"
+    )
+    assert _looks_multi_step("поставь громкость на 50 и включи мою волну")
+    assert _looks_multi_step("проверь погоду в Москве, потом запиши её в файл")
+    assert _looks_multi_step("выключи блютуз; поставь таймер на 5 минут")
+    assert _looks_multi_step("create a folder and write a note inside")
+
+    assert not _looks_multi_step("создай папку кошки и собаки")
+    assert not _looks_multi_step("включи песню дождь и ветер")
+    assert not _looks_multi_step("какая погода в Москве и Питере")
+    assert not _looks_multi_step("открой калькулятор")
+
+
+def test_run_agent_nudges_premature_stop_on_multi_step_request() -> None:
+    """Если модель остановилась текстом после первого шага цепочки, агент просит доделать."""
+    from ayris.nlu.llm.agent import run_agent
+    from ayris.nlu.llm.base import LlmMessage, LlmResponse, LlmTool, LlmToolCall
+    from ayris.nlu.llm.tools import ActionReply
+
+    prompts_seen: list[str] = []
+    responses = iter(
+        [
+            LlmResponse(
+                text="",
+                model="test",
+                tool_calls=(LlmToolCall(name="StepOne", arguments={"x": 1}),),
+            ),
+            # Модель преждевременно отвечает текстом после первого шага
+            LlmResponse(text="Первый шаг выполнен.", model="test"),
+            # После напоминания вызывает второй шаг
+            LlmResponse(
+                text="",
+                model="test",
+                tool_calls=(LlmToolCall(name="StepTwo", arguments={"y": 2}),),
+            ),
+            LlmResponse(text="Оба шага выполнены.", model="test"),
+        ]
+    )
+
+    def complete(messages: object, _tools: object) -> LlmResponse:
+        msgs = list(messages)  # type: ignore[arg-type]
+        prompts_seen.append(msgs[-1].content)
+        return next(responses)
+
+    executed: list[str] = []
+
+    def execute(name: str, _args: object) -> ActionReply:
+        executed.append(name)
+        return ActionReply(ok=True, spoken=f"{name} готово")
+
+    outcome = run_agent(
+        [LlmMessage.user("поставь громкость на 50 и включи мою волну")],
+        [LlmTool("StepOne", "one", {}), LlmTool("StepTwo", "two", {})],
+        complete=complete,
+        execute=execute,
+        max_steps=6,
+    )
+
+    assert outcome.stop_reason == "answered"
+    assert executed == ["StepOne", "StepTwo"]
+    assert outcome.answer == "Оба шага выполнены."
+    assert any("Сверься с исходным запросом" in p for p in prompts_seen)
+    assert any("Выполнена не вся цепочка исходного запроса" in p for p in prompts_seen)
+
+
+def test_run_agent_nudges_fallback_branch_after_failed_first_step() -> None:
+    """Если первый шаг цепочки упал, агент напоминает проверить альтернативную ветку."""
+    from ayris.nlu.llm.agent import run_agent
+    from ayris.nlu.llm.base import LlmMessage, LlmResponse, LlmTool, LlmToolCall
+    from ayris.nlu.llm.tools import ActionReply
+
+    responses = iter(
+        [
+            LlmResponse(
+                text="",
+                model="test",
+                tool_calls=(LlmToolCall(name="CreateFolder", arguments={"path": "~/Desktop/a"}),),
+            ),
+            LlmResponse(text="Такая папка уже есть.", model="test"),
+            LlmResponse(
+                text="",
+                model="test",
+                tool_calls=(LlmToolCall(name="CreateFolder", arguments={"path": "~/Desktop/b"}),),
+            ),
+            # Модель снова останавливается текстом после создания запасной папки
+            LlmResponse(text="Создала папку b.", model="test"),
+            LlmResponse(
+                text="",
+                model="test",
+                tool_calls=(
+                    LlmToolCall(
+                        name="WriteTextFile", arguments={"path": "~/Desktop/b/f.txt", "text": "hi"}
+                    ),
+                ),
+            ),
+            LlmResponse(text="Создала папку b и файл внутри.", model="test"),
+        ]
+    )
+
+    executed: list[tuple[str, str]] = []
+
+    def execute(name: str, args: object) -> ActionReply:
+        path = str(args["path"])  # type: ignore[index]
+        executed.append((name, path))
+        if path == "~/Desktop/a":
+            return ActionReply(ok=False, spoken="Такая папка уже есть.")
+        return ActionReply(ok=True, spoken="Готово.")
+
+    outcome = run_agent(
+        [
+            LlmMessage.user(
+                "создай папку a и файл внутри, если папка a уже существует то создай папку b"
+            )
+        ],
+        [LlmTool("CreateFolder", "mkdir", {}), LlmTool("WriteTextFile", "write", {})],
+        complete=lambda _m, _t: next(responses),
+        execute=execute,
+        max_steps=8,
+    )
+
+    assert outcome.stop_reason == "answered"
+    assert executed == [
+        ("CreateFolder", "~/Desktop/a"),
+        ("CreateFolder", "~/Desktop/b"),
+        ("WriteTextFile", "~/Desktop/b/f.txt"),
+    ]

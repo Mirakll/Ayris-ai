@@ -665,9 +665,9 @@ class MacroEditor(QWidget):
         self._status.setProperty("badge", "muted")
         self._status.setWordWrap(False)
 
-        self._test_button = QPushButton("Тест")
+        has_runner = self._services.test_runner is not None
+        self._test_button = QPushButton("Тест" if has_runner else "Проверить")
         self._test_button.setProperty("textButton", True)
-        self._test_button.setEnabled(self._services.test_runner is not None)
         self._test_button.clicked.connect(self._on_test)
         self._save_button = QPushButton("Сохранить")
         self._save_button.setProperty("kind", "primary")
@@ -1039,10 +1039,15 @@ class MacroEditor(QWidget):
 
     def _on_test(self) -> None:
         runner = self._services.test_runner
-        if runner is None or self._model is None:
+        if self._model is None:
             return
         if not self._header.is_name_valid():
             self._set_status("Исправьте имя команды перед тестом.", "error")
+            return
+        if runner is None:
+            report = validate_command(self._model, registry=self._catalog.registry)
+            self._log.setPlainText("\n".join(problem.text for problem in report.problems))
+            self._on_validation(report)
             return
         try:
             self._store.save_command(self._model)
@@ -1063,7 +1068,7 @@ class MacroEditor(QWidget):
         return bool(meta is not None and meta.is_dangerous)
 
     def _on_test_finished(self, result: object) -> None:
-        self._test_button.setEnabled(self._services.test_runner is not None)
+        self._test_button.setEnabled(True)
         if not isinstance(result, MacroTestResult):
             return
         lines = [
@@ -1083,7 +1088,7 @@ class MacroEditor(QWidget):
         self._set_status(f"{prefix}{result.message}", kind)
 
     def _on_test_failed(self, message: str) -> None:
-        self._test_button.setEnabled(self._services.test_runner is not None)
+        self._test_button.setEnabled(True)
         self._set_status(f"Тест не выполнен: {message}", "error")
 
     # -- helpers ------------------------------------------------------------

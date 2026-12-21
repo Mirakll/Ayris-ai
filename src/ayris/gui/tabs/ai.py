@@ -77,6 +77,12 @@ from ayris.nlu.llm.catalog import (
     verdict_for,
     verdict_label,
 )
+from ayris.nlu.llm.connections import (
+    credentials_changed,
+    edit_connection,
+    remember_model,
+    save_connection_key,
+)
 from ayris.nlu.llm.factory import (
     HOST_PROVIDERS,
     LLAMACPP_PROVIDER,
@@ -262,16 +268,20 @@ class _KeyField(QWidget):
     сообщает лишь «ключ сохранён», а значение уходит в хранилище и стирается из поля.
     """
 
+    deleted = Signal(str)
+
     def __init__(
         self,
         theme: ThemeManager,
         secrets: SecretsStore,
         ref_getter: Callable[[], str],
+        save_key: Callable[[str, str], None],
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._secrets = secrets
         self._ref_getter = ref_getter
+        self._save_key = save_key
         self.setProperty("transparent", True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -330,8 +340,8 @@ class _KeyField(QWidget):
             self.status.setText("Сначала задайте корректное имя записи.")
             return
         try:
-            self._secrets.save(ref, value)
-        except SecretsError as exc:
+            self._save_key(ref, value)
+        except AyrisError as exc:
             self.status.setText(exc.user_message)
             return
         self.edit.clear()
@@ -348,6 +358,7 @@ class _KeyField(QWidget):
             return
         self.edit.clear()
         self.refresh()
+        self.deleted.emit(ref)
 
 
 class _PullRunner(QObject):
@@ -967,7 +978,10 @@ class AiTab(SettingsTab):
         ref_row.addWidget(ref_label)
         ref_row.addWidget(self._key_ref_edit, 1)
         layout.addLayout(ref_row)
-        self._key_field = _KeyField(self._theme, self.services.secrets, self._key_ref_edit.text)
+        self._key_field = _KeyField(
+            self._theme, self.services.secrets, self._key_ref_edit.text, self._save_cloud_key
+        )
+        self._key_field.deleted.connect(lambda ref: credentials_changed(self._manager, (ref,)))
         self._key_ref_edit.textChanged.connect(lambda _t: self._key_field.refresh())
         layout.addWidget(self._key_field)
         self._key_block = self._model_block(
@@ -975,6 +989,10 @@ class AiTab(SettingsTab):
             "Ключ хранится в диспетчере учётных данных Windows, а не в config.toml.",
             body,
         )
+
+    def _save_cloud_key(self, ref: str, value: str) -> None:
+        self.flush_pending()
+        save_connection_key(self._manager, ref, value, self.services.secrets)
 
     def _build_probe_block(self) -> None:
         body = self.panel()
@@ -1057,20 +1075,10 @@ class AiTab(SettingsTab):
 
     # -- выбор модели через пикер -------------------------------------------
 
-    #: Сколько недавних моделей помнить на каждого поставщика.
-    _MAX_HISTORY = 12
-
     def _provider_signature(self) -> str:
         """Ключ кэша списка моделей: у разных ключей/адресов свой список."""
         ai = self._manager.settings.ai
         return f"{ai.provider}|{ai.host}|{ai.credential_ref}"
-
-    def _merge_history(self, provider: str, model: str) -> dict[str, list[str]]:
-        """Новый словарь истории с ``model`` в начале списка ``provider``."""
-        history = {k: list(v) for k, v in self._manager.settings.ai.model_history.items()}
-        recent = [model, *(m for m in history.get(provider, ()) if m != model)]
-        history[provider] = recent[: self._MAX_HISTORY]
-        return history
 
     def _apply_model(self, model: str) -> None:
         """Записать выбранную модель в конфиг и запомнить её для поставщика.
@@ -1085,9 +1093,14 @@ class AiTab(SettingsTab):
         if not model:
             return
         provider = self._manager.settings.ai.provider
+        if is_cloud_provider(provider):
+            edit_connection(self._manager, "model", model, self.services.secrets)
+            return
         updates: dict[str, object] = {
             "ai.model": model,
-            "ai.model_history": self._merge_history(provider, model),
+            "ai.model_history": remember_model(
+                self._manager.settings.ai.model_history, provider, model
+            ),
         }
         path = self._local_models.get(model, "")
         if provider == LLAMACPP_PROVIDER and path:
@@ -1214,7 +1227,14 @@ class AiTab(SettingsTab):
         cloud = is_cloud_provider(provider)
         local = is_local_provider(provider)
         is_llamacpp = provider == LLAMACPP_PROVIDER
-        self._host_card.setVisible(provider in HOST_PROVIDERS)
+        has_host = provider in HOST_PROVIDERS or provider == "gemini"
+        self._host_card.setVisible(has_host)
+        if provider == "gemini":
+            self._host_edit.setPlaceholderText(
+                "Пусто — официальный адрес Google, или https://... (Cloudflare Worker)"
+            )
+        else:
+            self._host_edit.setPlaceholderText("http://127.0.0.1:11434")
         self._key_block.setVisible(cloud)
         self._catalog_block.setVisible(local)
         self._probe_block.setVisible(cloud or (local and provider in HOST_PROVIDERS))
@@ -1520,7 +1540,9 @@ class AiTab(SettingsTab):
             {
                 "ai.model_path": resolved,
                 "ai.model": name,
-                "ai.model_history": self._merge_history(LLAMACPP_PROVIDER, name),
+                "ai.model_history": remember_model(
+                    self._manager.settings.ai.model_history, LLAMACPP_PROVIDER, name
+                ),
             }
         )
         self._refresh_model_path_label()
@@ -1674,6 +1696,16 @@ class AiTab(SettingsTab):
             self._agent_toggle,
         )
 
+        self._agent_steps_slider = SliderField(
+            self._theme, minimum=1, maximum=50, value=8, label="Лимит шагов"
+        )
+        self.bind_int_slider(self._agent_steps_slider, "ai.agent_max_steps", "Лимит шагов")
+        self.add_card(
+            "Лимит шагов",
+            "Сколько раз агент может обратиться к модели за один запрос.",
+            self._agent_steps_slider,
+        )
+
         self._allowed_dirs = _AllowedDirsEditor(self._manager, self._theme)
         self.register_refresh(self._allowed_dirs.refresh)
         self.add_block(
@@ -1682,6 +1714,18 @@ class AiTab(SettingsTab):
             "внутри этих папок. Пусто — файловые действия отключены. Относится "
             "и к агенту, и к обычным командам.",
             self._allowed_dirs,
+        )
+        self._file_consent_toggle = ToggleSwitch(self._theme, label="Запомнить разрешение")
+        self.bind_toggle(
+            self._file_consent_toggle,
+            "actions.files.allow_safe_without_confirmation",
+            "Разрешение для файлов",
+        )
+        self.add_card(
+            "Корзина и перемещение без подтверждения",
+            "Только в разрешённых папках и без замены существующих файлов. "
+            "Удаление навсегда требует подтверждения. Разрешение сохраняется после перезапуска.",
+            self._file_consent_toggle,
         )
 
     def _build_prompts_section(self) -> None:

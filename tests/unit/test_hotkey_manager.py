@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -105,6 +106,10 @@ def test_winapi_backend_creates_and_stops_real_message_window() -> None:
 
 @pytest.mark.hardware
 @pytest.mark.skipif(sys.platform != "win32", reason="нужен настоящий WinAPI")
+@pytest.mark.skipif(
+    os.environ.get("AYRIS_TEST_DESKTOP") != "1",
+    reason="Нужен AYRIS_TEST_DESKTOP=1: тест меняет реальный рабочий стол",
+)
 def test_winapi_backend_installs_capture_hook_without_overflow() -> None:
     # Regression for «Назначить сочетание» recording nothing: an undeclared
     # SetWindowsHookExW received the 64-bit GetModuleHandleW result and raised on

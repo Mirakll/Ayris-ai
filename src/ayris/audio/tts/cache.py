@@ -101,6 +101,9 @@ def phrase_key(text: str, voice: VoiceSpec, speed: float, pitch: float) -> str:
             f"{round(pitch, 2):.2f}",
         )
     )
+    if voice.engine == "silero":
+        # Silero used to cache partial audio when it silently dropped Latin text.
+        payload += "\x00latin-pronunciation-v1"
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return f"{voice_key(voice)}_{digest[:_PHRASE_HASH_CHARS]}{_SUFFIX}"
 

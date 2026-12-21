@@ -71,12 +71,15 @@ import socket
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from string import Template
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from ayris.actions import registry as registry_module
 from ayris.actions.base import FieldKind, build_schema
 from ayris.actions.input.backend import (
     RecordingBackend,
@@ -262,6 +265,9 @@ class FakeClock:
 @pytest.fixture(autouse=True)
 def _reset_media_seams() -> Iterator[None]:
     """Ни один тест не должен унести с собой ни бэкенд, ни транспорт, ни лаунчер."""
+    # CDP/JS-тесты тоже читают текущий трек. Только TestRealSmtc разрешает
+    # настоящий backend явно; остальные не зависят от плееров пользователя.
+    set_sessions(NullSessions())
     yield
     set_sessions(None)
     set_transport(None)
@@ -533,6 +539,293 @@ class TestTransport:
         set_sessions(NullSessions())
         with pytest.raises(ActionUnavailable):
             run(YMPlay)
+
+
+class TestAddressedTransport:
+    """Адресная команда не может выбрать соседний плеер или выдать клавишу."""
+
+    @pytest.fixture(autouse=True)
+    def _no_builtin_fallback(self, monkeypatch) -> None:
+        from ayris.actions.media import ym_player
+
+        monkeypatch.setattr(ym_player, "get_ym_player", lambda: pytest.fail("builtin fallback"))
+        monkeypatch.setattr(ym_player, "peek_ym_player", lambda: pytest.fail("builtin fallback"))
+
+    @pytest.mark.parametrize(
+        "action_class,command,before,after",
+        [
+            (YMPlay, TransportCommand.PLAY, replace(PAUSED, can_play=True), PLAYING),
+            (
+                YMPause,
+                TransportCommand.PAUSE,
+                PLAYING,
+                replace(PLAYING, status=PlaybackStatus.PAUSED),
+            ),
+            (YMNext, TransportCommand.NEXT, PLAYING, replace(PLAYING, title="Другой трек")),
+            (
+                YMPrev,
+                TransportCommand.PREVIOUS,
+                PLAYING,
+                replace(PLAYING, title="Предыдущий трек"),
+            ),
+        ],
+    )
+    def test_success_requires_readback_from_the_exact_session(
+        self, action_class, command, before, after
+    ):
+        class ChangingSessions(RecordingSessions):
+            def send(self, app_id: str, command: TransportCommand) -> bool:
+                accepted = super().send(app_id, command)
+                self._sessions = (BROWSER, after)
+                return accepted
+
+        backend = ChangingSessions([BROWSER, before])
+        set_sessions(backend)
+        player_id = f"smtc:{YANDEX_MUSIC_APP_ID}"
+        result = run(action_class, player_id=player_id)
+        assert result.ok and result.value == after
+        assert result.data["player_id"] == player_id
+        assert result.data["verified"] is True
+        assert backend.commands == [(YANDEX_MUSIC_APP_ID, command)]
+
+    @pytest.mark.parametrize("targets", [[], [BROWSER], [PLAYING, PLAYING]])
+    def test_absent_or_ambiguous_target_has_no_fallback(self, targets, monkeypatch, keyboard):
+        use_config(monkeypatch, config(media_keys_fallback=True))
+        backend = RecordingSessions(targets)
+        set_sessions(backend)
+        with pytest.raises(ActionUnavailable):
+            run(YMNext, player_id=f"smtc:{YANDEX_MUSIC_APP_ID}")
+        assert backend.commands == []
+        assert keyboard.events == []
+
+    @pytest.mark.parametrize(
+        "action_class,capability",
+        [(YMNext, "can_next"), (YMPrev, "can_previous"), (YMPause, "can_pause")],
+    )
+    def test_a_disabled_control_is_never_sent(self, action_class, capability):
+        backend = RecordingSessions([replace(PLAYING, **{capability: False})])
+        set_sessions(backend)
+        with pytest.raises(ActionError):
+            run(action_class, player_id=f"smtc:{YANDEX_MUSIC_APP_ID}")
+        assert backend.commands == []
+
+    def test_refused_command_never_falls_back_to_keys(self, monkeypatch, keyboard):
+        use_config(monkeypatch, config(media_keys_fallback=True))
+        backend = RecordingSessions([PLAYING], accept=False)
+        set_sessions(backend)
+        with pytest.raises(ActionError):
+            run(YMNext, player_id=f"smtc:{YANDEX_MUSIC_APP_ID}")
+        assert backend.commands == [(YANDEX_MUSIC_APP_ID, TransportCommand.NEXT)]
+        assert keyboard.events == []
+
+    @pytest.mark.parametrize("failure", ["unchanged", "gone", "duplicate", "error"])
+    def test_accepted_command_without_postcondition_is_a_failure(self, failure, monkeypatch):
+        class UnconfirmedSessions(RecordingSessions):
+            def sessions(self) -> tuple[MediaSession, ...]:
+                if not self.commands:
+                    return (PLAYING,)
+                if failure == "error":
+                    raise OSError("readback lost")
+                if failure == "gone":
+                    return (BROWSER,)
+                if failure == "duplicate":
+                    return (PLAYING, PLAYING)
+                return (PLAYING,)
+
+        backend = UnconfirmedSessions([PLAYING])
+        set_sessions(backend)
+        monkeypatch.setattr(smtc_module, "_VERIFY_TIMEOUT_S", 0.0)
+        with pytest.raises(ActionError):
+            run(YMNext, player_id=f"smtc:{YANDEX_MUSIC_APP_ID}")
+        assert backend.commands == [(YANDEX_MUSIC_APP_ID, TransportCommand.NEXT)]
+
+    def test_cancellation_between_read_and_send_prevents_side_effect(self):
+        cancelled = threading.Event()
+
+        class CancellingSessions(RecordingSessions):
+            def sessions(self) -> tuple[MediaSession, ...]:
+                cancelled.set()
+                return super().sessions()
+
+        backend = CancellingSessions([PLAYING])
+        set_sessions(backend)
+        token = registry_module._ACTION_DEADLINE.set((None, threading.Event(), cancelled.is_set))
+        try:
+            with pytest.raises(ActionError, match="cancelled"):
+                run(YMNext, player_id=f"smtc:{YANDEX_MUSIC_APP_ID}")
+        finally:
+            registry_module._ACTION_DEADLINE.reset(token)
+        assert backend.commands == []
+
+
+def test_winrt_rejects_duplicate_ids_at_dispatch(monkeypatch):
+    raw = SimpleNamespace(source_app_user_model_id=YANDEX_MUSIC_APP_ID)
+    backend = smtc_module.WinRtSessions()
+    monkeypatch.setattr(
+        backend, "_manager", lambda: SimpleNamespace(get_sessions=lambda: [raw, raw])
+    )
+    monkeypatch.setattr(backend, "_order", lambda *_args: pytest.fail("ambiguous dispatch"))
+    assert not backend.send(YANDEX_MUSIC_APP_ID, TransportCommand.NEXT)
+
+
+def test_winrt_rechecks_controls_at_dispatch(monkeypatch):
+    raw = SimpleNamespace(
+        source_app_user_model_id=YANDEX_MUSIC_APP_ID,
+        get_playback_info=lambda: SimpleNamespace(controls=SimpleNamespace(is_next_enabled=False)),
+    )
+    backend = smtc_module.WinRtSessions()
+    monkeypatch.setattr(backend, "_manager", lambda: SimpleNamespace(get_sessions=lambda: [raw]))
+    monkeypatch.setattr(backend, "_order", lambda *_args: pytest.fail("disabled dispatch"))
+    assert not backend.send(YANDEX_MUSIC_APP_ID, TransportCommand.NEXT)
+
+
+@pytest.mark.parametrize("operation", ["read", "send", "cancel", "timeout", "failure"])
+def test_winrt_objects_live_and_die_in_one_apartment(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """В другой поток выходят только данные; guard реестра остаётся действующим."""
+    caller = threading.get_ident()
+    owners: list[int] = []
+    live: set[int] = set()
+    releases: list[tuple[int, int]] = []
+    effects: list[int] = []
+    cancelled = threading.Event()
+    expired = threading.Event()
+
+    @contextlib.contextmanager
+    def apartment() -> Iterator[None]:
+        owners.append(threading.get_ident())
+        assert owners[-1] != caller
+        try:
+            yield
+        finally:
+            # И в исключении traceback не должен унести COM locals в caller.
+
+            assert not live
+
+    class Bound:
+        def __init__(self, **values: Any) -> None:
+            self.owner = threading.get_ident()
+            self.values = values
+            assert self.owner == owners[-1]
+            live.add(id(self))
+
+        def __getattr__(self, name: str) -> Any:
+            assert threading.get_ident() == self.owner
+            return self.values[name]
+
+        def __del__(self) -> None:
+            releases.append((self.owner, threading.get_ident()))
+            live.discard(id(self))
+
+    def playback() -> Bound:
+        return Bound(
+            playback_status=4,
+            controls=Bound(
+                is_play_enabled=True,
+                is_pause_enabled=True,
+                is_next_enabled=True,
+                is_previous_enabled=True,
+            ),
+        )
+
+    def metadata() -> Bound:
+        if operation == "failure":
+            try:
+                raise KeyError("session closed")
+            except KeyError as exc:
+                raise ValueError("metadata failed") from exc
+        return Bound(title="Трек", artist="Исполнитель", album_artist="", album_title="Альбом")
+
+    def send() -> Bound:
+        effects.append(threading.get_ident())
+        return Bound(get=lambda: True)
+
+    def raw_sessions() -> list[Bound]:
+        if operation == "cancel":
+            cancelled.set()
+        elif operation == "timeout":
+            expired.set()
+        return [
+            Bound(
+                source_app_user_model_id=YANDEX_MUSIC_APP_ID,
+                get_playback_info=playback,
+                get_timeline_properties=lambda: Bound(position=0, end_time=10_000_000),
+                try_get_media_properties_async=lambda: Bound(get=metadata),
+                try_play_async=send,
+                try_pause_async=send,
+                try_toggle_play_pause_async=send,
+                try_skip_next_async=send,
+                try_skip_previous_async=send,
+                try_stop_async=send,
+            )
+        ]
+
+    manager = SimpleNamespace(
+        request_async=lambda: Bound(get=lambda: Bound(get_sessions=raw_sessions))
+    )
+    monkeypatch.setattr(smtc_module, "_mta_apartment", apartment)
+    monkeypatch.setattr(smtc_module._Winrt, "load", lambda: True)
+    monkeypatch.setattr(smtc_module._Winrt, "manager", manager)
+    backend = smtc_module.WinRtSessions()
+    token = registry_module._ACTION_DEADLINE.set((None, expired, cancelled.is_set))
+    try:
+        if operation == "read":
+            result = backend.sessions()
+            assert len(result) == 1
+            assert result[0].title == "Трек"
+            assert result[0].duration_s == 1.0
+            assert result[0].can_next
+        elif operation == "failure":
+            with pytest.raises(ValueError, match="metadata failed") as caught:
+                backend.sessions()
+            assert isinstance(caught.value.__cause__, KeyError)
+        elif operation in {"cancel", "timeout"}:
+            error = (
+                registry_module._ActionCancelledError
+                if operation == "cancel"
+                else registry_module.ActionTimeout
+            )
+            with pytest.raises(error):
+                backend.send(YANDEX_MUSIC_APP_ID, TransportCommand.NEXT)
+        else:
+            assert backend.send(YANDEX_MUSIC_APP_ID, TransportCommand.NEXT)
+    finally:
+        registry_module._ACTION_DEADLINE.reset(token)
+    assert len(owners) == 1
+    assert releases and all(owner == released for owner, released in releases)
+    assert effects == (owners if operation == "send" else [])
+
+
+@pytest.mark.parametrize("matched,succeeded", [(False, False), (True, False), (True, True)])
+def test_music_command_wrapper_keeps_the_real_outcome(monkeypatch, matched, succeeded):
+    from ayris.actions.media import ym_player
+    from ayris.core.models import ExecutionResult
+
+    reply = ym_player.MusicCommandResult(
+        matched=matched,
+        text="Ответ плеера",
+        speak_aloud=False,
+        extra_chat="Подробности",
+        outcome=ExecutionResult.OK if succeeded else ExecutionResult.ERROR,
+    )
+    calls = []
+
+    def execute(phrase: str, *, allow_search: bool) -> ym_player.MusicCommandResult:
+        calls.append((phrase, allow_search))
+        return reply
+
+    monkeypatch.setattr(ym_player, "execute_music_command", execute)
+    result = run(smtc_module.MusicCommand, phrase="лайк")
+    assert result.ok is succeeded
+    assert result.message_ru == reply.text
+    assert result.data == {
+        "matched": matched,
+        "speak_aloud": False,
+        "extra_chat": "Подробности",
+        "outcome": str(reply.outcome),
+    }
+    assert calls == [("лайк", False)]
 
 
 class TestMediaKeys:
@@ -1675,6 +1968,7 @@ class TestSchemas:
         "YMWave",
         "YMLike",
         "YMAddToPlaylist",
+        "MusicCommand",
     )
 
     def test_all_eleven_actions_are_registered(self) -> None:
@@ -1693,8 +1987,11 @@ class TestSchemas:
         assert schema.category_title_ru == "Музыка и медиа"
         assert all(field.label_ru or field.description_ru for field in schema.fields)
 
-    def test_the_transport_actions_take_no_parameters(self) -> None:
-        for action_class in (YMPlay, YMPause, YMToggle, YMNext, YMPrev, NowPlaying):
+    def test_the_transport_actions_accept_an_optional_exact_player(self) -> None:
+        for action_class in (YMPlay, YMPause, YMNext, YMPrev):
+            field = build_schema(action_class).field_by_name("player_id")
+            assert field is not None and not field.required and field.default == ""
+        for action_class in (YMToggle, NowPlaying):
             assert build_schema(action_class).fields == ()
 
     def test_a_search_query_is_required_text(self) -> None:

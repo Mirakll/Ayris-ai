@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol
 from pydantic import Field, model_validator
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.actions.system.app_index import (
     AppAmbiguous,
@@ -706,12 +706,14 @@ def set_audio_backend(backend: AudioBackend | None) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _target_device(kind: DeviceKind, device: str) -> str:
+def _target_device(kind: DeviceKind, device: str, device_id: str = "") -> str:
     """Endpoint id for a spoken device name, or ``""`` for the default one.
 
     Raises:
         DeviceNotFound: nothing of this kind answers to that name.
     """
+    if device_id:
+        return device_id
     if not device.strip():
         return ""
     return find_device(list_audio_devices(kind), device, kind=kind).device_id
@@ -721,19 +723,23 @@ def _read_state(
     backend: AudioBackend,
     kind: DeviceKind,
     device_id: str,
-    fallback: VolumeState,
+    expected: VolumeState,
 ) -> VolumeState:
-    """Read the endpoint back, keeping ``fallback`` if the read fails.
-
-    A setter that worked and a read-back that did not is still a success, and
-    answering «сделала 60» from what we asked for beats answering with an error
-    about something that already happened.
-    """
+    """Подтвердить состояние устройства чтением после записи."""
     try:
-        return backend.get_master_volume(kind, device_id)
+        state = backend.get_master_volume(kind, device_id)
     except _READBACK_ERRORS as exc:
         _log.debug("не удалось перечитать громкость: %s", exc)
-        return fallback
+        raise ActionError(
+            f"could not verify volume of {device_id or kind}: {exc}",
+            user_message="Команду отправила, но не смогла проверить громкость устройства.",
+        ) from exc
+    if state.level != expected.level or state.muted != expected.muted or state.kind is not kind:
+        raise ActionError(
+            f"volume readback differs: expected {expected.as_dict()}, got {state.as_dict()}",
+            user_message="Устройство не подтвердило нужную громкость.",
+        )
+    return state
 
 
 def _apply_level(
@@ -748,8 +754,10 @@ def _apply_level(
     Setting a level also lifts mute, which is what «сделай громкость 40» means to
     everyone who has ever said it to a muted machine.
     """
+    check_action_active()
     backend.set_master_volume(percent_to_scalar(level), kind, device_id)
     if current.muted:
+        check_action_active()
         backend.set_master_mute(False, kind, device_id)
     return _read_state(backend, kind, device_id, current.with_level(level).with_mute(False))
 
@@ -762,7 +770,9 @@ def _undo_volume(kind: DeviceKind, token: str) -> ActionResult[VolumeState]:
     """
     level, muted, device_id = _parse_token(token)
     backend = get_audio_backend()
+    check_action_active()
     backend.set_master_volume(percent_to_scalar(level), kind, device_id)
+    check_action_active()
     backend.set_master_mute(muted, kind, device_id)
     state = _read_state(
         backend,
@@ -813,6 +823,12 @@ class _EndpointParams(ActionParams):
         title="Устройство",
         description="Часть названия устройства; пусто — то, что используется сейчас",
     )
+    device_id: str = Field(
+        default="",
+        max_length=1024,
+        title="Идентификатор устройства",
+        description="Точное устройство из контекста; имеет приоритет над названием",
+    )
 
 
 @register
@@ -839,7 +855,7 @@ class SetVolume(Action):
 
     def run(self, params: Params) -> ActionResult[VolumeState]:
         backend = get_audio_backend()
-        device_id = _target_device(DeviceKind.OUTPUT, params.device)
+        device_id = _target_device(DeviceKind.OUTPUT, params.device, params.device_id)
         before = backend.get_master_volume(DeviceKind.OUTPUT, device_id)
         level = clamp_volume(params.level)
         if level == before.level and not before.muted:
@@ -896,7 +912,7 @@ class AdjustVolume(Action):
 
     def run(self, params: Params) -> ActionResult[VolumeState]:
         backend = get_audio_backend()
-        device_id = _target_device(DeviceKind.OUTPUT, params.device)
+        device_id = _target_device(DeviceKind.OUTPUT, params.device, params.device_id)
         before = backend.get_master_volume(DeviceKind.OUTPUT, device_id)
         change = RelativeValue(
             direction=params.direction,
@@ -980,7 +996,7 @@ class MuteToggle(Action):
 
     def run(self, params: Params) -> ActionResult[VolumeState]:
         backend = get_audio_backend()
-        device_id = _target_device(params.kind, params.device)
+        device_id = _target_device(params.kind, params.device, params.device_id)
         before = backend.get_master_volume(params.kind, device_id)
         muted = params.mode.applies(before.muted)
         if muted == before.muted:
@@ -989,6 +1005,7 @@ class MuteToggle(Action):
                 value=before,
                 data=before.as_dict(),
             )
+        check_action_active()
         backend.set_master_mute(muted, params.kind, device_id)
         state = _read_state(backend, params.kind, device_id, before.with_mute(muted))
         return ActionResult.done(
@@ -1136,7 +1153,7 @@ class SetMicVolume(Action):
         timeout_ms=5_000,
     )
 
-    class Params(_LevelAndMuteParams):
+    class Params(_LevelAndMuteParams, _EndpointParams):
         device: str = Field(
             default="",
             max_length=160,
@@ -1147,12 +1164,14 @@ class SetMicVolume(Action):
     def run(self, params: Params) -> ActionResult[VolumeState]:
         backend = get_audio_backend()
         kind = DeviceKind.INPUT
-        device_id = _target_device(kind, params.device)
+        device_id = _target_device(kind, params.device, params.device_id)
         before = backend.get_master_volume(kind, device_id)
 
         if params.level is not None:
+            check_action_active()
             backend.set_master_volume(percent_to_scalar(params.level), kind, device_id)
         if params.mute is not None:
+            check_action_active()
             backend.set_master_mute(params.mute, kind, device_id)
 
         expected = before

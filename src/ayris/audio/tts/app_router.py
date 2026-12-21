@@ -24,7 +24,7 @@ goes in which slot follows from the settings:
   ``credential_ref`` (when that names a provider) so ``cloud_fallback`` can be
   toggled live without a restart — the mode gates whether it is used.
 
-``engine``/``voice``/``output_device`` are ``RestartScope.TTS``, which restarts
+``engine``/``voice`` are ``RestartScope.TTS``, which restarts
 the TTS *worker*; this router, though, lives in the UI process and is both what
 the settings window previews through and what the pipeline speaks answers with.
 So the ``ConfigChanged`` handler rebuilds the slots in place when the engine,
@@ -140,6 +140,7 @@ def build_tts_router(app: AyrisApp, player: TtsPlayer) -> tuple[TtsRouter, Calla
         on_spoken=None,
         cache=cache,
         default_voice=default_voice,
+        cloud_retry_sec=60.0,
     )
     # Take the local engine's cold start off the first reply. warm() loads the
     # primary local voice for the offline-first modes; preload() warms the local
@@ -231,7 +232,7 @@ def _default_cache_voice(cfg: TtsConfig) -> VoiceSpec | None:
     return _resolve_local_voice(cfg.engine, cfg.voice)
 
 
-def _slot_key(cfg: TtsConfig) -> tuple[str, str, float, str, str, str]:
+def _slot_key(cfg: TtsConfig) -> tuple[str, str, float, str, str, str, str, str, str, str]:
     """The fields that decide how the slots are built.
 
     When any of these changes the providers must be rebuilt; speed, pitch, volume,
@@ -246,6 +247,10 @@ def _slot_key(cfg: TtsConfig) -> tuple[str, str, float, str, str, str]:
         cfg.credential_ref,
         cfg.endpoint,
         cfg.model,
+        cfg.yandex_voice,
+        cfg.yandex_folder_id,
+        cfg.local_fallback_engine,
+        cfg.local_fallback_voice,
     )
 
 
@@ -260,16 +265,19 @@ def _providers(
     ticked rather than only after the next restart.
     """
     if is_cloud_engine(cfg.engine):
+        credential_ref = cfg.engine if cfg.credential_ref == "yandex" else cfg.credential_ref
         cloud: EngineProvider | None = _cloud_provider(
             cfg.engine,
-            cfg.voice,
-            cfg.credential_ref,
-            endpoint=cfg.endpoint,
-            model=cfg.model,
+            (cfg.yandex_voice or cfg.voice) if cfg.engine == "yandex" else cfg.voice,
+            credential_ref,
+            endpoint=cfg.endpoint if cfg.engine != "yandex" else "",
+            model=cfg.model if cfg.engine != "yandex" else "",
+            folder_id=cfg.yandex_folder_id if cfg.engine == "yandex" else "",
         )
         local = _local_provider(
-            _DEFAULT_LOCAL_ENGINE,
-            _DEFAULT_LOCAL_VOICE,
+            cfg.local_fallback_engine,
+            cfg.local_fallback_voice
+            or (_DEFAULT_LOCAL_VOICE if cfg.local_fallback_engine == _DEFAULT_LOCAL_ENGINE else ""),
             noise_scale=cfg.expressiveness,
             threads=threads,
             gpu=gpu,
@@ -281,10 +289,11 @@ def _providers(
     cloud = (
         _cloud_provider(
             cfg.credential_ref,
-            "",
+            cfg.yandex_voice if cfg.credential_ref == "yandex" else "",
             cfg.credential_ref,
-            endpoint=cfg.endpoint,
-            model=cfg.model,
+            endpoint=cfg.endpoint if cfg.credential_ref != "yandex" else "",
+            model=cfg.model if cfg.credential_ref != "yandex" else "",
+            folder_id=cfg.yandex_folder_id if cfg.credential_ref == "yandex" else "",
         )
         if is_cloud_engine(cfg.credential_ref)
         else None
@@ -323,6 +332,7 @@ def _cloud_provider(
     *,
     endpoint: str = "",
     model: str = "",
+    folder_id: str = "",
 ) -> EngineProvider:
     """A provider that constructs and loads a cloud engine on first use.
 
@@ -340,11 +350,15 @@ def _cloud_provider(
     def provide() -> TtsEngine:
         engine = create_cloud_engine(engine_name)
         voice = VoiceSpec(engine=engine_name, voice_id=voice_id)
-        extra: dict[str, str] = {"credential_ref": credential_ref}
+        extra: dict[str, object] = {"credential_ref": credential_ref}
         if endpoint:
             extra["endpoint"] = endpoint
         if model:
             extra["model"] = model
+        if folder_id:
+            extra["folder_id"] = folder_id
+        if engine_name == "yandex":
+            extra.update(read_timeout_sec=5.0, max_retries=0)
         engine.load(voice, TtsOptions(extra=extra))
         return engine
 

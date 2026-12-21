@@ -95,6 +95,7 @@ class LlmMessage:
     content: str
     name: str = ""
     tool_call_id: str = ""
+    tool_calls: tuple[LlmToolCall, ...] = ()
 
     @classmethod
     def system(cls, content: str) -> Self:
@@ -105,8 +106,8 @@ class LlmMessage:
         return cls(role=LlmRole.USER, content=content)
 
     @classmethod
-    def assistant(cls, content: str) -> Self:
-        return cls(role=LlmRole.ASSISTANT, content=content)
+    def assistant(cls, content: str, *, tool_calls: Sequence[LlmToolCall] = ()) -> Self:
+        return cls(role=LlmRole.ASSISTANT, content=content, tool_calls=tuple(tool_calls))
 
     @classmethod
     def tool(cls, content: str, *, tool_call_id: str, name: str = "") -> Self:
@@ -120,6 +121,18 @@ class LlmMessage:
             payload["name"] = self.name
         if self.tool_call_id:
             payload["tool_call_id"] = self.tool_call_id
+        if self.tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": call.call_id or f"call_{index}",
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": json.dumps(call.arguments, ensure_ascii=False),
+                    },
+                }
+                for index, call in enumerate(self.tool_calls, 1)
+            ]
         return payload
 
 

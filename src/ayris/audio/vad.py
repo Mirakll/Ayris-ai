@@ -19,12 +19,9 @@ Two engines implement :class:`Vad`.
     (the import is deferred, so a broken install degrades instead of refusing to
     start) and when a user with an unusual microphone turns the classifier off.
 
-Both are wrapped by a level gate derived from calibration:
-``noise_floor_db + margin``, where the margin comes from
-``voice.audio_input.vad_threshold``.  WebRTC's classifier has no notion of how
-loud a room is, and in a noisy one it happily reports speech for background
-chatter from a television; the gate is what makes the calibration procedure in
-:mod:`ayris.audio.calibration` worth running.
+Both classifiers can be supplemented by a user-adjustable level gate.
+The scale covers the full meter range, with its midpoint relative to the
+calibrated noise floor and its left endpoint disabling the manual gate.
 
 Everything is stdlib-only and works on ``bytes``, matching
 :mod:`ayris.audio.capture`: the audio worker should not import NumPy just to
@@ -85,10 +82,8 @@ DEFAULT_THRESHOLD: Final = 0.5
 #: Room tone of a quiet room with a decent microphone.  Calibration replaces it.
 DEFAULT_NOISE_FLOOR_DB: Final = -45.0
 
-#: How far above the noise floor a frame must sit at ``threshold == 0``.
+#: Bounds for the calibration margin above the measured noise floor.
 MIN_MARGIN_DB: Final = 3.0
-
-#: The same at ``threshold == 1``.  Above ~18 dB only shouting gets through.
 MAX_MARGIN_DB: Final = 18.0
 
 #: Once the gate is open it stays open for slightly quieter frames, so that the
@@ -128,9 +123,7 @@ class VadSettings:
             :data:`VAD_SAMPLE_RATES`.
         frame_ms: Frame length, one of :data:`VAD_FRAME_MS`.
         aggressiveness: WebRTC mode, 0 (permissive) to 3 (strict).
-        threshold: Sensitivity of the level gate, 0.0-1.0, from
-            ``voice.audio_input.vad_threshold``.  Higher means the speaker has
-            to be louder relative to the room.
+        threshold: Manual level gate, from off (0.0) to full scale (1.0).
         noise_floor_db: Measured room tone, from calibration.
         engine: Which classifier to build.
 
@@ -180,17 +173,28 @@ class VadSettings:
         return self.frame_samples * SAMPLE_WIDTH
 
     @property
-    def margin_db(self) -> float:
-        """How far above the noise floor speech has to be."""
-        return MIN_MARGIN_DB + (MAX_MARGIN_DB - MIN_MARGIN_DB) * self.threshold
+    def midpoint_db(self) -> float:
+        """Keep the previous default gate at 50%, with room for both halves."""
+        return min(-10.0, max(MIN_DBFS + 5.0, self.noise_floor_db + 10.5))
 
     @property
-    def gate_db(self) -> float:
-        """Absolute level below which a frame is never speech.
+    def gate_db(self) -> float | None:
+        """Absolute cut-off drawn by the microphone meter, or None when off."""
+        if self.threshold == 0.0:
+            return None
+        midpoint = self.midpoint_db
+        if self.threshold <= 0.5:
+            return MIN_DBFS + (midpoint - MIN_DBFS) * (2.0 * self.threshold)
+        return midpoint * (2.0 - 2.0 * self.threshold)
 
-        This is the number the microphone meter draws its cut-off line at.
-        """
-        return max(MIN_DBFS, self.noise_floor_db + self.margin_db)
+    def threshold_for_gate(self, gate_db: float) -> float:
+        """Convert a calibration target into an enabled slider value."""
+        midpoint = self.midpoint_db
+        if gate_db <= midpoint:
+            threshold = 0.5 * (gate_db - MIN_DBFS) / (midpoint - MIN_DBFS)
+        else:
+            threshold = 1.0 - 0.5 * gate_db / midpoint
+        return min(1.0, max(0.01, round(threshold, 2)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,10 +234,6 @@ class Vad(ABC):
 
     #: Value of ``voice.audio_input`` engine selection this class implements.
     name: ClassVar[str] = "vad"
-
-    #: Whether :class:`VadStream` should apply the calibrated level gate on top
-    #: of this engine's answer.  False for engines that already measure level.
-    needs_level_gate: ClassVar[bool] = True
 
     __slots__ = ("_settings",)
 
@@ -288,7 +288,6 @@ class WebRtcVad(Vad):
     """
 
     name: ClassVar[str] = "webrtc"
-    needs_level_gate: ClassVar[bool] = True
 
     __slots__ = ("_vad",)
 
@@ -334,10 +333,6 @@ class EnergyVad(Vad):
     """
 
     name: ClassVar[str] = "energy"
-    #: It *is* the level gate; applying the static one on top would fight the
-    #: adaptive floor every time the room turns out quieter than calibration.
-    needs_level_gate: ClassVar[bool] = False
-
     __slots__ = ("_floor_db", "_open")
 
     def __init__(self, settings: VadSettings | None = None) -> None:
@@ -354,8 +349,8 @@ class EnergyVad(Vad):
         """Classify one frame and update the noise floor."""
         self._check_frame(frame)
         level = rms_dbfs(frame)
-        threshold = self._floor_db + self._settings.margin_db
-        self._open = level >= (threshold - _HYSTERESIS_DB if self._open else threshold)
+        offset = MIN_MARGIN_DB - _HYSTERESIS_DB if self._open else MIN_MARGIN_DB
+        self._open = level > MIN_DBFS and level >= self._floor_db + offset
         if not self._open:
             # Track only while closed: adapting during speech would raise the
             # floor to the speaker's own level and shut the gate mid-phrase.
@@ -457,13 +452,14 @@ class VadStream:
             reconfiguration.  Built from ``settings`` when omitted.
     """
 
-    __slots__ = ("_gate_db", "_index", "_settings", "_speech", "_splitter", "_vad")
+    __slots__ = ("_gate_db", "_index", "_rms_db", "_settings", "_speech", "_splitter", "_vad")
 
     def __init__(self, settings: VadSettings | None = None, *, vad: Vad | None = None) -> None:
         self._settings = settings or (vad.settings if vad is not None else VadSettings())
         self._vad = vad if vad is not None else create_vad(self._settings)
         self._splitter = FrameSplitter(self._settings.frame_bytes)
         self._gate_db = self._settings.gate_db
+        self._rms_db: float | None = None
         self._index = 0
         self._speech = False
 
@@ -483,9 +479,14 @@ class VadStream:
         return self._vad.name
 
     @property
-    def gate_db(self) -> float:
+    def gate_db(self) -> float | None:
         """Level cut-off currently applied, in dBFS.  Drawn by the UI meter."""
         return self._gate_db
+
+    @property
+    def rms_db(self) -> float | None:
+        """Level of the last frame presented to the classifier."""
+        return self._rms_db
 
     @property
     def is_speech(self) -> bool:
@@ -529,19 +530,22 @@ class VadStream:
         self._vad.reset()
         self._index = 0
         self._speech = False
+        self._rms_db = None
 
     def _classify(self, frame: bytes) -> VadFrame:
         """Run one frame through the engine and the level gate."""
         voiced = self._vad.is_speech(frame)
         rms_db = rms_dbfs(frame)
-        speech = voiced and (not self._vad.needs_level_gate or rms_db >= self._gate_db)
+        self._rms_db = rms_db
+        speech = voiced and (self._gate_db is None or rms_db >= self._gate_db)
         index = self._index
         self._index += 1
         self._speech = speech
         return VadFrame(pcm=frame, index=index, speech=speech, voiced=voiced, rms_db=rms_db)
 
     def __repr__(self) -> str:
-        return f"VadStream(engine={self.engine}, gate={self._gate_db:.1f} dBFS)"
+        gate = "off" if self._gate_db is None else f"{self._gate_db:.1f} dBFS"
+        return f"VadStream(engine={self.engine}, gate={gate})"
 
 
 def webrtcvad_available() -> bool:

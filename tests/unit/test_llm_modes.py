@@ -347,9 +347,11 @@ def make_gateway() -> Iterator[Callable[..., RegistryGateway]]:
 # --- матрица режимов на совпавшей фразе -------------------------------------
 
 
-@pytest.mark.parametrize("settings", [_commands(), _hybrid_fallback()], ids=["commands", "hybrid"])
+@pytest.mark.parametrize(
+    "settings", [_commands(), _hybrid_fallback(), _ai()], ids=["commands", "hybrid", "ai"]
+)
 def test_matched_phrase_runs_command_without_model(settings: Settings) -> None:
-    """И в «только командах», и в гибриде матчер побеждает — модель не трогаем."""
+    """Явное пользовательское назначение побеждает модель во всех режимах."""
     llm = ScriptedLlm(_text("Модель не должна отвечать."))
     pipeline, _tts, actions = _build(settings=settings, llm=llm)
     result = pipeline.run_text("громкость 50")
@@ -357,17 +359,6 @@ def test_matched_phrase_runs_command_without_model(settings: Settings) -> None:
     assert actions.last.command_id == 7
     assert llm.calls == 0
     assert result.command_id == 7
-
-
-def test_matched_phrase_in_ai_mode_goes_to_model() -> None:
-    """В режиме «только ИИ» матчер выключен: та же фраза уходит к модели."""
-    llm = ScriptedLlm(_text("Пятьдесят чего?"))
-    pipeline, _tts, actions = _build(settings=_ai(), llm=llm)
-    result = pipeline.run_text("громкость 50")
-    assert llm.calls == 1
-    assert actions.calls == 0
-    assert result.spoken == "Пятьдесят чего?"
-    assert result.outcome is ExecutionResult.OK
 
 
 # --- матрица режимов на незнакомой фразе ------------------------------------
@@ -466,19 +457,21 @@ def test_builtin_action_tool_runs_through_registry(
     assert actions.calls == 0
 
 
-@pytest.mark.parametrize("route", ["open", "instant", "tool", "agent"])
+@pytest.mark.parametrize("route", ["bluetooth", "open", "instant", "tool", "agent"])
 @pytest.mark.parametrize("succeeded", [True, False], ids=["completed", "failed"])
 def test_speech_interruption_preserves_gateway_result_in_history_and_audit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, succeeded: bool
 ) -> None:
     """Отменяется настоящий проход с реестром и SQLite, но без внешнего эффекта."""
     names = {
+        "bluetooth": "SetBluetooth",
         "open": "OpenURL",
         "instant": "InstantAnswer",
         "tool": "EchoPing",
         "agent": "SetBluetooth",
     }
     phrases = {
+        "bluetooth": "включи блютуз",
         "open": "открой сайт example.invalid",
         "instant": "сколько времени",
         "tool": "пингани сервер",
@@ -772,6 +765,77 @@ def test_compound_bluetooth_request_skips_music_search() -> None:
     assert not is_bluetooth_control_request("включи песню Bluetooth")
 
 
+@pytest.mark.parametrize(
+    "utterance,expected_state,switched",
+    [
+        ("включи блютуз", "on", True),
+        ("выключи блютуз", "off", False),
+        ("переключи Bluetooth", "on", True),
+        ("включён ли Bluetooth?", "off", False),
+    ],
+)
+def test_bluetooth_runs_through_registry_before_music_or_llm(
+    make_gateway: Callable[..., RegistryGateway],
+    monkeypatch: pytest.MonkeyPatch,
+    utterance: str,
+    expected_state: str,
+    switched: bool,
+) -> None:
+    from ayris.actions.system import network
+
+    radio = network.RecordingRadio(states={network.RadioKind.BLUETOOTH: network.RadioState.OFF})
+    monkeypatch.setattr(network, "get_radio", lambda: radio)
+    monkeypatch.setattr(
+        "ayris.actions.media.ym_player.parse_music_command",
+        lambda *_args, **_kwargs: pytest.fail("Bluetooth попал в поиск музыки"),
+    )
+    llm = ToolLlm(_text("Модель не должна отвечать."))
+    pipeline, tts, _actions = _build(
+        settings=_ai(),
+        llm=llm,
+        gateway=make_gateway(network.SetBluetooth, network.GetBluetoothState),
+    )
+    result = pipeline.run_text(utterance)
+    assert result.outcome is ExecutionResult.OK
+    assert result.intent == "bluetooth"
+    assert radio.state(network.RadioKind.BLUETOOTH).value == expected_state
+    assert bool(radio.switches) is switched
+    assert tts.said == [result.spoken]
+    assert llm.calls == 0
+
+
+def test_bluetooth_settings_execute_an_action_before_answering(
+    make_gateway: Callable[..., RegistryGateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, str]] = []
+
+    class OpenSettings(Action):
+        meta: ClassVar[ActionMeta] = ActionMeta(
+            name="RunApp", category=ActionCategory.SYSTEM, title_ru="Открыть настройки"
+        )
+
+        class Params(ActionParams):
+            app: str
+            arguments: str
+
+        def run(self, params: OpenSettings.Params) -> ActionResult[None]:
+            calls.append(params.model_dump())
+            return ActionResult.done("Настройки Bluetooth открыты.")
+
+    monkeypatch.setattr(
+        "ayris.actions.media.ym_player.parse_music_command",
+        lambda *_args, **_kwargs: pytest.fail("Настройки попали в поиск музыки"),
+    )
+    llm = ToolLlm(_text("Модель не должна отвечать."))
+    pipeline, tts, _actions = _build(settings=_ai(), llm=llm, gateway=make_gateway(OpenSettings))
+    result = pipeline.run_text("открой настройки Bluetooth")
+    assert result.outcome is ExecutionResult.OK
+    assert result.trace is not None and result.trace.action == "RunApp"
+    assert calls == [{"app": "проводник", "arguments": "ms-settings:bluetooth"}]
+    assert tts.said == ["Настройки Bluetooth открыты."]
+    assert llm.calls == 0
+
+
 def test_instant_answer_intercepts_before_model(
     make_gateway: Callable[..., RegistryGateway],
 ) -> None:
@@ -818,6 +882,8 @@ def test_weather_failure_is_reported_without_asking_model_to_invent_a_forecast(
         "открой калькулятор и посчитай два плюс два",
         "открой стим и запусти Portal",
         "открой браузер и напиши привет",
+        "открой приложение забор зайди во вкладку друзья найди человека",
+        "открой приложение забор зайди во вкладку друзья найди человека и напиши привет",
     ],
 )
 def test_compound_command_reaches_agent_whole(
@@ -864,6 +930,69 @@ def test_timed_out_launch_is_not_retried_by_the_agent(
     assert calls == ["открой стим"]
     assert tts.said == [result.spoken]
     assert llm.calls == 0
+
+
+def test_compound_navigation_uses_registry_before_the_model(
+    make_gateway: Callable[..., RegistryGateway], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ayris.actions.system.apps import RunApp
+    from ayris.actions.system.ui_tree import UiClick, UiInspect
+
+    window = {"hwnd": 101, "pid": 201, "title": "Демо"}
+    clicks: list[str] = []
+
+    class OpenDemo(RunApp):
+        def run(self, params: RunApp.Params) -> ActionResult[int]:
+            assert params.app == "Демо" and params.reuse_existing
+            return ActionResult.done("Открыла окно.", data={"title": "Демо", "window": window})
+
+    class InspectDemo(UiInspect):
+        def run(self, params: UiInspect.Params) -> ActionResult[str]:
+            assert params.window == "Демо"
+            label = "Настройки" if not clicks else "Звук"
+            return ActionResult.done(
+                "Нашла элемент.",
+                data={
+                    "window": window,
+                    "snapshot": label,
+                    "total": 1,
+                    "elements": [
+                        {
+                            "name": label,
+                            "control_type": "tabitem",
+                            "element_id": label,
+                            "offscreen": False,
+                            "enabled": True,
+                        }
+                    ],
+                },
+            )
+
+    class ClickDemo(UiClick):
+        def run(self, params: UiClick.Params) -> ActionResult[bool]:
+            assert params.window == "Демо" and params.name == params.element_id
+            clicks.append(params.name)
+            return ActionResult.done(
+                f"Нажала «{params.name}».", data={"window": window, "element": params.name}
+            )
+
+    gateway = make_gateway(OpenDemo, InspectDemo, ClickDemo)
+    monkeypatch.setattr(
+        gateway, "agent_app_params", lambda _mode, name: {"app": name, "reuse_existing": True}
+    )
+    llm = ToolLlm(_text("Модель не должна вызываться."))
+    with_pipeline, _, _ = _build(
+        settings=_settings(free_chat=True, agent_mode=True, provider="gemini"),
+        llm=llm,
+        gateway=gateway,
+    )
+    try:
+        result = with_pipeline.run_text("открой Демо зайди в настройки и нажми Звук")
+        assert result.outcome is ExecutionResult.OK
+        assert result.spoken == "Открыла окно. Нажала «Настройки». Нажала «Звук»."
+        assert clicks == ["Настройки", "Звук"] and llm.calls == 0
+    finally:
+        with_pipeline.close()
 
 
 # --- история диалога: окно, суммаризация, персистентность -------------------

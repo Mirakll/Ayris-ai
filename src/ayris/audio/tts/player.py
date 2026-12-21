@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from array import array
 from collections import deque
 from contextvars import copy_context
@@ -52,9 +53,11 @@ from typing import TYPE_CHECKING, Final
 
 from ayris.audio.capture import Resampler, apply_gain
 from ayris.audio.devices import (
-    DeviceDirection,
+    AudioDevice,
     PlaybackRequest,
-    resolve_device,
+    SoundDeviceBackend,
+    register_portaudio_owner,
+    resolve_playback_device,
 )
 from ayris.audio.render_reference import RenderPacket, RenderSink, RenderTap, silent_source
 from ayris.audio.tts.base import SAMPLE_WIDTH, AudioChunk
@@ -386,6 +389,7 @@ class TtsPlayer:
     """
 
     __slots__ = (
+        "__weakref__",
         "_backend",
         "_cancel",
         "_cancelled_mix",
@@ -405,10 +409,13 @@ class TtsPlayer:
         "_reference_failed",
         "_reference_sink",
         "_render_epoch",
+        "_rescan_active",
         "_running",
         "_stats",
         "_stream",
+        "_stream_busy",
         "_thread",
+        "_unregister_rescan",
         "_urgent",
         "_volume",
     )
@@ -447,6 +454,9 @@ class TtsPlayer:
         self._running = False
         self._thread: threading.Thread | None = None
         self._stream: _Stream | None = None
+        self._stream_busy = False
+        self._rescan_active = False
+        self._unregister_rescan: Callable[[], None] | None = None
         self._stats = _Counters()
 
     # ------------------------------------------------------------- properties
@@ -487,6 +497,8 @@ class TtsPlayer:
                 return
             self._running = True
             self._cancel.clear()
+            if isinstance(self._backend, SoundDeviceBackend) and self._unregister_rescan is None:
+                self._unregister_rescan = register_portaudio_owner(self, self._suspend_for_rescan)
             self._thread = threading.Thread(target=self._run, name="ayris-tts-player", daemon=True)
             self._thread.start()
 
@@ -498,11 +510,15 @@ class TtsPlayer:
         thread is left to die on its own rather than hanging shutdown.
         """
         with self._condition:
+            unregister = self._unregister_rescan
+            self._unregister_rescan = None
             if not self._running:
                 return
             self._running = False
             self._clear_locked()
             self._condition.notify_all()
+        if unregister is not None:
+            unregister()
         self._cancel.set()
         self._abort_stream()
         thread = self._thread
@@ -512,6 +528,31 @@ class TtsPlayer:
                 _log.warning("tts player thread did not stop in %.1f s", _JOIN_TIMEOUT_S)
         self._thread = None
         self._close_stream()
+
+    @contextlib.contextmanager
+    def _suspend_for_rescan(self) -> Iterator[bool]:
+        """Close any idle output stream and block stream opens while PortAudio rescans."""
+        deadline = time.monotonic() + 1.5
+        acquired = False
+        with self._condition:
+            while self._stream_busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._condition.wait(remaining)
+            if not self._stream_busy:
+                self._rescan_active = True
+                acquired = True
+        if not acquired:
+            yield False
+            return
+        try:
+            self._close_stream()
+            yield True
+        finally:
+            with self._condition:
+                self._rescan_active = False
+                self._condition.notify_all()
 
     def speak(self, request: SpeechRequest) -> None:
         """Queue a phrase.
@@ -734,21 +775,30 @@ class TtsPlayer:
                 request = self._next_request()
                 if request is None:
                     break
-                if request.trace is None:
-                    with bind_lifetime(request.lifetime):
-                        reason = self._play(request)
-                else:
-                    with request.trace.bound(), bind_lifetime(request.lifetime):
-                        reason = self._play(request)
-                if reason == PlaybackReason.ERROR:
-                    self._abort_stream()
-                self._finish(request, reason)
-                self._drain_mix_voices()
-                if not self._mix_voices:
-                    stream = self._stream
-                    if stream is not None and stream.tap is not None:
-                        stream.tap.idle()
-                    self._output(False)
+                with self._condition:
+                    while self._rescan_active:
+                        self._condition.wait()
+                    self._stream_busy = True
+                try:
+                    if request.trace is None:
+                        with bind_lifetime(request.lifetime):
+                            reason = self._play(request)
+                    else:
+                        with request.trace.bound(), bind_lifetime(request.lifetime):
+                            reason = self._play(request)
+                    if reason == PlaybackReason.ERROR:
+                        self._abort_stream()
+                    self._finish(request, reason)
+                    self._drain_mix_voices()
+                    if not self._mix_voices:
+                        stream = self._stream
+                        if stream is not None and stream.tap is not None:
+                            stream.tap.idle()
+                        self._output(False)
+                finally:
+                    with self._condition:
+                        self._stream_busy = False
+                        self._condition.notify_all()
         finally:
             self._close_stream()
             self._output(False)
@@ -1164,24 +1214,82 @@ class TtsPlayer:
             AudioError: Every rate was refused, or the device is gone.
         """
         device_spec, raw = self._device_spec, self._raw
-        device = resolve_device(
-            self._backend,
-            device_spec,
-            direction=DeviceDirection.OUTPUT,
-            fallback=not raw,
-        )
-        channels = max(1, min(chunk.channels, max(1, device.channels)))
-        if raw:
-            channels = max(1, min(2, device.channels))
+        # Release _stream_busy while resolving/rescanning (stream is already closed)
+        # so a concurrent rescan from another playback owner cannot deadlock.
+        with self._condition:
+            was_busy = self._stream_busy
+            self._stream_busy = False
+            self._condition.notify_all()
+        try:
+            device, effective_raw = resolve_playback_device(
+                self._backend,
+                device_spec,
+                fallback=not raw,
+                raw=raw,
+                owner=self,
+            )
+        finally:
+            with self._condition:
+                while self._rescan_active:
+                    self._condition.wait()
+                self._stream_busy = was_busy
+
+        attempts: list[bool] = [True, False] if effective_raw else [False]
         errors: list[str] = []
-        rates = (int(device.default_sample_rate),) if raw else _rate_candidates(chunk.sample_rate)
+        for attempt_raw in attempts:
+            stream = self._try_open_output(
+                chunk,
+                device,
+                device_spec=device_spec,
+                config_raw=raw,
+                attempt_raw=attempt_raw,
+                errors=errors,
+            )
+            if stream is not None:
+                if effective_raw and not attempt_raw:
+                    _log.warning(
+                        "tts: устройство %s отклонило WASAPI RAW, открыто в обычном режиме",
+                        device.label,
+                    )
+                return stream
+        raise AudioError(
+            f"cannot open output device {device.id!r}: {'; '.join(errors)}",
+            user_message=(
+                f"Не удалось открыть устройство вывода «{device.label}». "
+                "Выберите другое в настройках."
+            ),
+        )
+
+    def _try_open_output(
+        self,
+        chunk: AudioChunk,
+        device: AudioDevice,
+        *,
+        device_spec: str,
+        config_raw: bool,
+        attempt_raw: bool,
+        errors: list[str],
+    ) -> _Stream | None:
+        channels = (
+            max(1, min(2, device.channels))
+            if attempt_raw
+            else max(1, min(chunk.channels, max(1, device.channels)))
+        )
+        default_rate = int(device.default_sample_rate)
+        if attempt_raw:
+            rates: tuple[int, ...] = (default_rate,)
+        else:
+            candidates = list(_rate_candidates(chunk.sample_rate))
+            if default_rate > 0 and default_rate not in candidates:
+                candidates.append(default_rate)
+            rates = tuple(candidates)
         for rate in rates:
             request = PlaybackRequest(
                 device_index=device.index,
                 sample_rate=rate,
                 channels=channels,
                 block_frames=max(1, rate * BLOCK_MS // 1000),
-                raw=raw,
+                raw=attempt_raw,
             )
             stream = None
             try:
@@ -1204,22 +1312,16 @@ class TtsPlayer:
                 sample_rate=stream.sample_rate,
                 channels=stream.channels,
                 device_spec=device_spec,
-                raw=raw,
+                raw=config_raw,
                 tap=RenderTap(
                     "tts",
                     stream.sample_rate,
                     stream.channels,
                     self._render,
-                    route_snapshot=getattr(stream, "route_snapshot", None),
+                    route_snapshot=getattr(stream, "route_snapshot", None) if attempt_raw else None,
                 ),
             )
-        raise AudioError(
-            f"cannot open output device {device.id!r}: {'; '.join(errors)}",
-            user_message=(
-                f"Не удалось открыть устройство вывода «{device.label}». "
-                "Выберите другое в настройках."
-            ),
-        )
+        return None
 
     def _abort_stream(self) -> None:
         """Throw away what the driver still holds, without closing the device."""

@@ -36,6 +36,7 @@ dependencies = [
     # --- Audio capture / VAD ---
     "sounddevice==0.5.1",
     "numpy==1.26.4",
+    # Silero v5 imports scipy from its package. Newer scipy requires NumPy 2.x.
     "scipy==1.15.3",
     "webrtcvad-wheels==2.0.14",
     # Ships a prebuilt RNNoise for win_amd64, manylinux и macOS; ayris.audio.denoise
@@ -107,10 +108,11 @@ dependencies = [
     "winrt-Windows.Media.Control==3.2.1; sys_platform == 'win32'",
     "winrt-Windows.Storage.Streams==3.2.1; sys_platform == 'win32'",
     "winrt-Windows.Security.Credentials.UI==3.2.1; sys_platform == 'win32'",
+    # Управление Bluetooth и чтение сопряжённых устройств через Windows Radio API.
+    "winrt-Windows.Devices.Radios==3.2.1; sys_platform == 'win32'",
+    "winrt-Windows.Devices.Enumeration==3.2.1; sys_platform == 'win32'",
     # --- Web ---
     "requests==2.32.3",
-    "av==18.1.0",
-    "yandex-music==3.2.2",
     # Windows не носит с собой базу таймзон IANA, поэтому `zoneinfo` там
     # падает на любом `ZoneInfo("Asia/Tokyo")` с ZoneInfoNotFoundError и пустым
     # TZPATH. Мгновенные ответы («сколько времени в Токио») получают имя зоны от
@@ -129,7 +131,6 @@ dev = [
     "ruff==0.9.6",
     "black==25.1.0",
     "mypy==1.15.0",
-    "types-requests==2.33.0.20260712",
     "pytest==8.3.4",
     "pytest-asyncio==0.25.3",
     "pytest-cov==6.0.0",
@@ -338,7 +339,6 @@ module = [
     "vosk.*",
     "webrtcvad.*",
     "winrt.*",
-    "yandex_music.*",
 ]
 ignore_missing_imports = true
 
@@ -369,7 +369,13 @@ markers = [
     "hardware: требует реального аудио-устройства или монитора",
     "slow: длительные тесты",
 ]
-filterwarnings = ["error", "ignore::DeprecationWarning:pkg_resources.*"]
+filterwarnings = [
+    "error",
+    "ignore::DeprecationWarning:pkg_resources.*",
+    "ignore:.*NumPy version.*:UserWarning",
+    "ignore:.*np\\.long.*:FutureWarning",
+    "ignore:.*np\\.ulong.*:FutureWarning",
+]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
 # Потолок на один тест. Самый долгий обычный тест — 15 с (настоящий

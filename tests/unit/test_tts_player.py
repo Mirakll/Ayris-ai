@@ -1687,3 +1687,55 @@ class TestStats:
         backend.release()
         wait_for_finish(observer, "req-1")
         assert not player.speaking
+
+    def test_raw_output_falls_back_to_shared_mode_when_bluetooth_rejects_raw(
+        self, observer: Observer
+    ):
+        """Bluetooth WASAPI rejecting eStreamOptionRaw still plays without RAW verification."""
+        from ayris.audio.devices import RawDevice
+
+        opened_raw_flags: list[bool] = []
+
+        class _BtNoRawBackend(FakeBackend):
+            def raw_devices(self) -> list[RawDevice]:
+                return [
+                    RawDevice(
+                        index=3,
+                        name="Наушники (BTSP4)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        default_sample_rate=48000.0,
+                        host_default_output=True,
+                    )
+                ]
+
+            def open_output_stream(self, request: object) -> object:
+                opened_raw_flags.append(bool(getattr(request, "raw", False)))
+                if getattr(request, "raw", False):
+                    raise AudioError("AUDCLNT_E_RAW_MODE_UNSUPPORTED")
+                return super().open_output_stream(request)  # type: ignore[arg-type]
+
+        bt_backend = _BtNoRawBackend()
+        instance = TtsPlayer(
+            bt_backend,
+            device="output:windows wasapi:наушники (btsp4)",
+            raw=True,
+            on_started=observer.on_started,
+            on_finished=observer.on_finished,
+        )
+        instance.start()
+        try:
+            instance.speak(speech("req-1", ms=40))
+            assert wait_for_finish(observer, "req-1") == PlaybackReason.COMPLETED
+            # First attempt tried RAW, fell back to shared mode cleanly.
+            assert opened_raw_flags == [True, False]
+            # Second phrase reuses the open shared stream without re-failing RAW.
+            instance.speak(speech("req-2", ms=40))
+            assert wait_for_finish(observer, "req-2") == PlaybackReason.COMPLETED
+            assert opened_raw_flags == [True, False]
+            # Idle stream is closed safely when PortAudio needs a rescan.
+            with instance._suspend_for_rescan() as paused:
+                assert paused is True
+                assert instance._stream is None
+        finally:
+            instance.stop()

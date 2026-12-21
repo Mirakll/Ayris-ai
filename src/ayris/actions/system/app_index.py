@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -62,7 +63,7 @@ from ayris.nlu.apps import (
 from ayris.nlu.matcher import similarity
 from ayris.nlu.normalize import normalize_text
 from ayris.utils.logger import get_logger
-from ayris.utils.winapi import COM_ERRORS
+from ayris.utils.winapi import COM_ERRORS, desktop_folder
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -149,6 +150,18 @@ _LEADING_WORDS: Final = frozenset(
         "включи",
         "включить",
         "покажи",
+        "привет",
+        "пожалуйста",
+        "слушай",
+        "айрис",
+        "приложение",
+        "приложения",
+        "программа",
+        "программу",
+        "прогу",
+        "игру",
+        "игра",
+        "софт",
     }
 )
 
@@ -278,8 +291,8 @@ class IndexedApp:
 
     @property
     def is_shortcut(self) -> bool:
-        """Whether the target is a Start-menu ``.lnk``."""
-        return self.target.lower().endswith(".lnk")
+        """Whether the target is a Start-menu ``.lnk`` or ``.url``."""
+        return self.target.lower().endswith(".lnk") or self.target.lower().endswith(".url")
 
     @property
     def key(self) -> str:
@@ -466,7 +479,7 @@ def parse_uninstall_entry(values: Mapping[str, object]) -> IndexedApp | None:
 
 
 def parse_shortcut(path: Path) -> IndexedApp | None:
-    """One Start-menu ``.lnk``, labelled by its file name.
+    """One Start-menu or desktop shortcut (``.lnk`` or ``.url``), labelled by file name.
 
     The file name is the label because that is what the Start menu shows and
     therefore what the user says. Where the shortcut points is deliberately not
@@ -478,7 +491,7 @@ def parse_shortcut(path: Path) -> IndexedApp | None:
     match «удали …» far better than anything the user wants launched by voice, and
     a wrong hit here is destructive.
     """
-    if path.suffix.lower() != ".lnk":
+    if path.suffix.lower() not in (".lnk", ".url"):
         return None
     label = path.stem.strip()
     if not label or _is_uninstaller(label):
@@ -627,7 +640,15 @@ def scan_installed(*, limit: int = MAX_INDEXED_APPS) -> list[IndexedApp]:
         return []
     started = time.monotonic()
     found: list[IndexedApp] = []
-    for scanner in (_scan_app_paths, _scan_uninstall, _scan_start_menu, _scan_path, _scan_uwp):
+    for scanner in (
+        _scan_app_paths,
+        _scan_uninstall,
+        _scan_start_menu,
+        _scan_desktop,
+        _scan_steam,
+        _scan_path,
+        _scan_uwp,
+    ):
         try:
             found.extend(scanner())
         except OSError as exc:
@@ -681,11 +702,103 @@ def _scan_uninstall() -> Iterator[IndexedApp]:
                 yield app
 
 
+def _desktop_dirs() -> tuple[Path, ...]:
+    """Desktop folders to walk: the machine's and the current user's."""
+    known_paths = (desktop_folder(), desktop_folder(public=True))
+    profiles = (os.environ.get("USERPROFILE", ""), os.environ.get("PUBLIC", ""))
+    candidates = (
+        Path(known) if known else Path(profile) / "Desktop"
+        for known, profile in zip(known_paths, profiles, strict=True)
+        if known or profile
+    )
+    return tuple(dict.fromkeys(path for path in candidates if path.is_dir()))
+
+
+def _scan_desktop() -> Iterator[IndexedApp]:
+    """Ярлыки и исполняемые файлы на личном и общем рабочем столе."""
+    for root in _desktop_dirs():
+        try:
+            items = sorted(root.iterdir())
+        except OSError as exc:
+            _log.debug("рабочий стол %s не прочитан: %s", root, exc)
+            continue
+        for path in items:
+            app = parse_shortcut(path) or parse_path_executable(path)
+            if app is not None and path.is_file() and not _is_uninstaller(app.name):
+                yield app
+
+
+def _scan_steam() -> Iterator[IndexedApp]:
+    """Apps and tools installed in Steam libraries."""
+    steam_roots = [
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Steam",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Steam",
+    ]
+    lib_paths: list[Path] = []
+    for sr in steam_roots:
+        vdf = sr / "steamapps" / "libraryfolders.vdf"
+        if not vdf.exists():
+            continue
+        try:
+            content = vdf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in re.finditer(r'"path"\s+"([^"]+)"', content):
+            p = Path(m.group(1).replace("\\\\", "\\"))
+            if p.exists() and p not in lib_paths:
+                lib_paths.append(p)
+
+    for lp in lib_paths:
+        sa = lp / "steamapps"
+        if not sa.exists():
+            continue
+        try:
+            manifests = list(sa.glob("appmanifest_*.acf"))
+        except OSError:
+            continue
+        for acf in manifests:
+            try:
+                txt = acf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            name_m = re.search(r'"name"\s+"([^"]+)"', txt)
+            dir_m = re.search(r'"installdir"\s+"([^"]+)"', txt)
+            if not name_m or not dir_m:
+                continue
+            name = name_m.group(1).strip()
+            idir_name = dir_m.group(1).strip()
+            if not name or _is_uninstaller(name):
+                continue
+            idir = sa / "common" / idir_name
+            if not idir.exists():
+                continue
+            try:
+                exes = [e for e in idir.glob("*.exe") if not _is_uninstaller(e.stem)]
+            except OSError:
+                continue
+            best_exe: Path | None = None
+            for e in exes:
+                if e.stem.lower() in (idir_name.lower(), name.lower()):
+                    best_exe = e
+                    break
+            if not best_exe and exes:
+                best_exe = exes[0]
+            target = str(best_exe) if best_exe else str(idir)
+            yield IndexedApp(
+                name=name,
+                target=target,
+                source=IndexSource.START_MENU,
+                executable=best_exe.name if best_exe else "",
+                working_dir=str(idir),
+                icon=target,
+            )
+
+
 def _scan_start_menu() -> Iterator[IndexedApp]:
-    """Every ``.lnk`` under the machine's and the user's Start menu."""
+    """Every ``.lnk`` and ``.url`` under the machine's and the user's Start menu."""
     for root in _start_menu_dirs():
         try:
-            shortcuts = sorted(root.rglob("*.lnk"))
+            shortcuts = sorted(list(root.rglob("*.lnk")) + list(root.rglob("*.url")))
         except OSError as exc:
             _log.debug("меню «Пуск» %s не прочитано: %s", root, exc)
             continue
@@ -852,6 +965,12 @@ def phrase_key(text: str) -> str:
     return " ".join(words[index:])
 
 
+def _spoken_name_key(key: str) -> str:
+    """Свернуть удвоенные согласные и русское окончание заимствованного имени."""
+    key = re.sub(r"([бвгджзклмнпрстфхцчшщ])\1+", r"\1", key)
+    return re.sub(r"\b([а-я]{4,}[бвгджзклмнпрстфхцчшщ])[ауыяю]\b", r"\1", key)
+
+
 @dataclass(frozen=True, slots=True)
 class AppCandidate:
     """One answer to «which program did they mean», ranked against the others."""
@@ -930,8 +1049,27 @@ class AppIndexResolver:
         apps: dict[str, IndexedApp] = {}
         for app in snapshot.apps:
             current = apps.get(app.key)
-            if current is None or app.source.weight > current.source.weight:
+            if (
+                current is None
+                or app.source.weight > current.source.weight
+                or (
+                    app.source.weight == current.source.weight
+                    and (
+                        (app.executable and not current.executable)
+                        or (
+                            app.target.lower().endswith(".exe")
+                            and current.target.lower().endswith((".url", ".lnk"))
+                        )
+                    )
+                )
+            ):
                 apps[app.key] = app
+                if app.catalog_id:
+                    apps[app.catalog_id] = app
+                else:
+                    match_entry = catalog.resolve(app.name)
+                    if match_entry and match_entry.confidence >= 0.8:
+                        apps[match_entry.app_id] = app
         kinds = {entry.id: entry.kind for entry in catalog_entries if entry.kind}
         return cls(
             catalog=catalog,
@@ -967,13 +1105,47 @@ class AppIndexResolver:
                 return self._resolve_kind(kind, phrase)
 
         match = self.catalog.resolve(phrase)
+        if match is None and (
+            re.search(r"\.(?:exe|lnk|bat|cmd)$", phrase.strip(), re.I)
+            or "/" in phrase
+            or "\\" in phrase
+        ):
+            clean_stem = Path(
+                re.sub(r"\.(?:exe|lnk|bat|cmd)$", "", phrase.strip(), flags=re.I)
+            ).stem
+            match = self.catalog.resolve(clean_stem)
+            if match is None:
+                clean_lower = clean_stem.lower()
+                for app_key, app in self.apps.items():
+                    if app.executable and Path(app.executable).stem.lower() == clean_lower:
+                        return self._candidate(app.catalog_id or app_key, app.name, 1.0)
         if match is None:
+            spoken = self._resolve_spoken_name(key)
+            if spoken is not None:
+                return spoken
             raise AppNotFound(
                 f"no application matches {phrase!r}",
                 user_message=f"Не нашла приложение «{phrase.strip()}».",
             )
         if mine:
             return self._candidate(match.app_id, match.name, match.confidence)
+        if match.confidence == 1.0 and self.catalog.entry(match.app_id) is None:
+            owner_ids = self.catalog.installed_alias_owners.get(key, ())
+            if len(owner_ids) > 1:
+                targets = {
+                    (installed.executable or installed.target).casefold(): app_id
+                    for app_id in owner_ids
+                    if (installed := self.apps.get(app_id)) is not None
+                }
+                if key in owner_ids and key in self.apps:
+                    return self._candidate(key, "", 1.0)
+                if len(targets) > 1:
+                    options = tuple(self._display_name(app_id) for app_id in targets.values())
+                    raise AppAmbiguous(
+                        f"{phrase!r} is a shared application alias",
+                        options=options,
+                        user_message=f"Какое приложение открыть: {_enumerate_ru(options)}?",
+                    )
         rivals = self._rivals(key, match.app_id)
         if rivals:
             options = tuple(self._display_name(app_id) for app_id in (match.app_id, *rivals))
@@ -984,15 +1156,45 @@ class AppIndexResolver:
             )
         return self._candidate(match.app_id, match.name, match.confidence)
 
+    def _resolve_spoken_name(self, key: str) -> AppCandidate | None:
+        if not re.search(r"[а-я]", key):
+            return None
+        spoken = _spoken_name_key(key)
+        scores: dict[str, float] = {}
+        for alias, app_id in self._aliases():
+            if app_id not in self.apps or not re.search(r"\b[а-я]{5,}\b", alias):
+                continue
+            folded = _spoken_name_key(alias)
+            if spoken == key and folded == alias:
+                continue
+            score = similarity(spoken, folded, floor=self.threshold)
+            if score >= self.threshold and score > scores.get(app_id, 0.0):
+                scores[app_id] = score
+        if not scores:
+            return None
+        ordered = sorted(scores, key=lambda name: (-scores[name], -self.launches.get(name, 0)))
+        best = ordered[0]
+        rivals = [name for name in ordered[1:3] if scores[name] >= scores[best] - AMBIGUITY_GAP]
+        if rivals:
+            options = tuple(self._display_name(name) for name in (best, *rivals))
+            raise AppAmbiguous(
+                f"multiple installed apps match {key!r}: {options}",
+                options=options,
+                user_message=f"Какое приложение открыть: {_enumerate_ru(options)}?",
+            )
+        return self._candidate(best, "", scores[best])
+
     def candidates(self, phrase: str) -> list[AppCandidate]:
         """Everything that could be meant, best first. For the settings window."""
         key = phrase_key(phrase)
         if not key:
             return []
-        if key not in self.catalog.user_aliases:
-            kind = GENERIC_ALIASES.get(key)
-            if kind is not None:
-                return self._of_kind(kind)
+        if key in self.catalog.user_aliases:
+            app_id = self.catalog.user_aliases[key]
+            return [self._candidate(app_id, "", 1.0)]
+        kind = GENERIC_ALIASES.get(key)
+        if kind is not None:
+            return self._of_kind(kind)
         scored = self._scores(key)
         found = [self._candidate(app_id, "", score) for app_id, score in scored.items()]
         return sorted(found, key=lambda item: item.rank, reverse=True)
@@ -1227,6 +1429,11 @@ class AppIndex:
     def resolve(self, phrase: str) -> AppCandidate:
         """Shorthand for ``resolver().resolve(phrase)``, which is the common case."""
         return self.resolver().resolve(phrase)
+
+    def resolve_desktop(self, phrase: str) -> AppCandidate:
+        """Найти ярлык на текущем рабочем столе, включая добавленные после сканирования."""
+        snapshot = AppIndexSnapshot(apps=tuple(_scan_desktop()))
+        return AppIndexResolver.build(snapshot, threshold=self._fuzzy_threshold()).resolve(phrase)
 
     # -- writing ----------------------------------------------------------- #
 

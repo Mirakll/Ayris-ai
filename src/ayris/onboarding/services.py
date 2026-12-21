@@ -36,3 +36,5 @@ class WizardServices:
     importer: ProfileImporter | None = None
     audio_probe: AudioProbe | None = None
     submit_text: Callable[[str], None] | None = None
+    submit_probe: Callable[[str, str], None] | None = None
+    command_name: Callable[[int], str] | None = None

@@ -27,14 +27,15 @@ That field addresses a *local* model server (its default is the Ollama URL);
 handing it to OpenAI as a base URL would send its traffic to ``localhost``. Each
 branded client uses its own
 :attr:`~ayris.nlu.llm.cloud.CloudLlmClient.default_base_url`, and a genuine proxy
-override rides in ``extra``. Gemini also accepts a known Ayris gateway when the
-user explicitly selects one in ``ai.host``.
+override rides in ``extra`` instead. Only the providers in :data:`HOST_PROVIDERS`
+— ``custom`` and the two local servers — take an endpoint from config.
 
 **The ``custom`` provider is the reason ``base_url`` exists for the cloud side.**
 It pins no host of its own, so any OpenAI-compatible service — an OpenRouter-style
 broker, Together, Groq, a self-hosted server — works once its endpoint, model and
 key are filled in. The worker passes ``ai.host`` as ``base_url`` for the
-:data:`HOST_PROVIDERS`, or for Gemini when it matches an Ayris gateway.
+:data:`HOST_PROVIDERS` only; for every branded provider it passes nothing and the
+branded default stands.
 """
 
 from __future__ import annotations
@@ -167,8 +168,9 @@ def create_llm_client(
         model: Model to ask for; empty uses the client's default.
         base_url: Endpoint the request is sent to. Meaningful for the providers in
             :data:`HOST_PROVIDERS` — the ``custom`` provider and the local Ollama
-            and LM Studio servers — or a known Ayris gateway for Gemini. Empty
-            for ``custom`` leaves the client unconfigured.
+            and LM Studio servers, none of which pin a host of their own; for the
+            branded providers it is ignored and their pinned host stands. Empty for
+            ``custom`` leaves the client unconfigured (nowhere to send to).
         credential_ref: Name of the credential entry to read the key from,
             before falling back to the slot named after the provider.
         api_key: A key handed over directly, skipping the store. Mainly for
@@ -208,13 +210,17 @@ def create_llm_client(
     resolved_key = resolve_api_key(
         key, credential_ref=credential_ref, explicit=api_key, store=store
     )
-    resolved_base_url = base_url.strip() if key in HOST_PROVIDERS else ""
-    if key == "gemini":
-        from ayris.nlu.llm.gemini_client import GeminiLlmClient
-
-        gateway = base_url.strip().rstrip("/")
-        if gateway in GeminiLlmClient.DEFAULT_GATEWAYS:
-            resolved_base_url = gateway
+    # Only the fill-in custom provider, the local HTTP servers, and gemini (when a
+    # remote gateway/proxy is configured) take an endpoint from config; other branded
+    # providers keep their pinned host so their traffic can never be redirected.
+    if key in HOST_PROVIDERS or (
+        key == "gemini"
+        and base_url.strip()
+        and not base_url.strip().startswith(("http://127.0.0.1", "http://localhost"))
+    ):
+        resolved_base_url = base_url.strip()
+    else:
+        resolved_base_url = ""
     options = CloudOptions(
         model=model,
         api_key=resolved_key,

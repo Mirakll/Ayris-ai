@@ -1016,6 +1016,27 @@ class TestPiperEngine:
 class TestSileroEngine:
     """The same, for Silero."""
 
+    def test_mixed_text_supplies_pronounceable_names_to_silero(self):
+        from ayris.audio.tts.silero_engine import _prepare_russian_text
+
+        speech = _prepare_russian_text("Сейчас играет: The Weeknd — Save Your Tears.")
+        prefix, artist, title = speech.replace(" — ", ": ").split(": ")
+        assert prefix == "Сейчас играет"
+        assert artist and title
+        assert not any(char.isascii() and char.isalpha() for char in artist + title)
+
+    def test_digits_are_expanded_to_russian_words_for_silero(self):
+        from ayris.audio.tts.silero_engine import _prepare_russian_text
+
+        speech = _prepare_russian_text(
+            "В Санкт-Петербурге минус 4 градуса, ощущается как -9. Время 14:30, курс 92.5."
+        )
+        assert not any(ch.isdigit() for ch in speech)
+        assert "минус четыре градуса" in speech
+        assert "минус девять" in speech
+        assert "четырнадцать" in speech and "тридцать" in speech
+        assert "девяносто два целых пять" in speech
+
     @pytest.mark.parametrize("factor", [0.5, 1 / 1.08, 1.0, 1.37, 2.0])
     def test_whole_sentence_conversion_preserves_pcm(self, factor):
         from types import SimpleNamespace

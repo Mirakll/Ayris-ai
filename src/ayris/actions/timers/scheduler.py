@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Final, Protocol
 
+from ayris.actions.registry import check_action_active
 from ayris.actions.timers.schedule import MissedPolicy, is_recurring, next_fire
 from ayris.core.events import EventBus, NotificationRequested, TimerFired
 from ayris.core.models import Timer, TimerKind, utc_now
@@ -31,6 +32,7 @@ __all__ = [
     "TimerNotifier",
     "TimerScheduler",
     "active_scheduler",
+    "cancel_timer_checked",
     "set_active_scheduler",
 ]
 
@@ -39,6 +41,39 @@ _log = get_logger(__name__)
 # Never sleep longer than this in one hop: a longer wait would not survive the
 # machine sleeping, so we re-check on waking rather than trust one long timer.
 _MAX_WAIT_SECONDS: Final = 60.0
+
+
+def cancel_timer_checked(
+    repos: Repositories,
+    timer_id: int,
+    *,
+    expected_kind: TimerKind | None = None,
+    expected_fire_at: datetime | None = None,
+) -> bool:
+    """Проверить и удалить одну актуальную запись в общей транзакции."""
+    check_action_active()
+    with repos.database.transaction():
+        timer = repos.timers.get(timer_id)
+        if timer is None or not timer.enabled:
+            return False
+        if expected_kind is not None and timer.kind is not expected_kind:
+            return False
+        if expected_fire_at is not None:
+            expected = (
+                expected_fire_at
+                if expected_fire_at.tzinfo is not None
+                else expected_fire_at.replace(tzinfo=UTC)
+            )
+            if timer.fire_at != expected:
+                return False
+        if timer.kind is TimerKind.TIMER and (
+            timer.fire_at is None or timer.fire_at <= utc_now() or timer.cron
+        ):
+            return False
+        check_action_active()
+        removed = repos.timers.delete(timer_id)
+        check_action_active()
+        return removed and repos.timers.get(timer_id) is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,12 +199,35 @@ class TimerScheduler:
         if timer.cron and timer.fire_at is None:
             upcoming = next_fire(timer, now=self._clock(), tz=self._tz)
             timer = replace(timer, fire_at=upcoming)
-        created = self._repos.timers.create(timer)
+        with self._repos.database.transaction():
+            check_action_active()
+            created = self._repos.timers.create(timer)
+            check_action_active()
         self._arm()
         return created
 
     def cancel(self, timer_id: int) -> bool:
         deleted = self._repos.timers.delete(timer_id)
+        self._arm()
+        return deleted
+
+    def get(self, timer_id: int) -> Timer | None:
+        """Текущая запись из той же базы, по которой работает планировщик."""
+        return self._repos.timers.get(timer_id)
+
+    def cancel_checked(
+        self,
+        timer_id: int,
+        *,
+        expected_kind: TimerKind | None = None,
+        expected_fire_at: datetime | None = None,
+    ) -> bool:
+        deleted = cancel_timer_checked(
+            self._repos,
+            timer_id,
+            expected_kind=expected_kind,
+            expected_fire_at=expected_fire_at,
+        )
         self._arm()
         return deleted
 

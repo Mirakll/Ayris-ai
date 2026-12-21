@@ -49,7 +49,7 @@ from PIL import Image
 from pydantic import Field, model_validator
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.actions.system.windows import WindowQuery, list_windows, select_window
 from ayris.core.config import get_settings
@@ -500,6 +500,7 @@ def capture_rect(
     limits = monitors.virtual_bounds() if bounds is None else bounds
     wanted = clamp_rect(rect, limits) if not limits.is_empty else rect
     _check_rect(wanted, what="capture rect")
+    winapi.ensure_input_desktop()
     frame = (backend or get_capture_backend()).grab(wanted)
     if (frame.monitor, frame.window) == (monitor, window):
         return frame
@@ -564,6 +565,10 @@ def capture_window(hwnd: int, *, title: str = "", backend: CaptureBackend | None
     window is a legitimate thing to want, and stealing the focus to take one is
     not something an assistant should do behind the user's back.
     """
+    if winapi.is_window(hwnd) and winapi.is_iconic(hwnd):
+        check_action_active()
+        winapi.show_window(hwnd, winapi.SW_RESTORE)
+        time.sleep(0.2)
     frame_rect = window_bounds(hwnd)
     if frame_rect.is_empty:
         raise CaptureFailed(
@@ -753,6 +758,7 @@ def save_frame(
         if kind == "jpeg"
         else frame.to_png()
     )
+    check_action_active()
     try:
         target.write_bytes(payload)
     except OSError as exc:
@@ -775,6 +781,7 @@ def copy_frame(frame: Frame) -> bool:
     png_format = winapi.register_clipboard_format("PNG")
     if png_format:
         payloads.append((png_format, frame.to_png()))
+    check_action_active()
     try:
         winapi.clipboard_set_binary(payloads)
     except winapi.WinApiError as exc:

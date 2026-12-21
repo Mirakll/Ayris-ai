@@ -215,6 +215,11 @@ class WindowInfo:
     title: str = ""
     process: str = ""
     pid: int = 0
+    hwnd: int = 0
+
+    @property
+    def identity(self) -> tuple[int, int]:
+        return self.hwnd, self.pid
 
     @property
     def is_empty(self) -> bool:
@@ -363,7 +368,7 @@ def _probe_active_window() -> WindowInfo | None:
     except OSError as exc:
         _log.debug("Активное окно недоступно: %s", exc)
         return None
-    info = WindowInfo(title=title, process=process, pid=pid)
+    info = WindowInfo(title=title, process=process, pid=pid, hwnd=handle)
     return None if info.is_empty else info
 
 
@@ -391,6 +396,8 @@ class ObjectKind(StrEnum):
     URL = "url"
     DEVICE = "device"
     TEXT = "text"
+    PLAYER = "player"
+    TIMER = "timer"
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,6 +414,11 @@ class ContextObject:
     value: str = ""
     gender: Gender = Gender.MASCULINE
     at: datetime = field(default_factory=utc_now)
+    source: str = "mention"
+    verified: bool = False
+    params: Mapping[str, Any] = field(default_factory=dict)
+    profile_id: int | None = None
+    window_identity: tuple[int, int] | None = None
 
     @property
     def target(self) -> str:
@@ -451,6 +463,7 @@ class LastCommand:
     result: str = ""
     dangerous: bool = False
     at: datetime = field(default_factory=utc_now)
+    target: ContextObject | None = None
 
     @property
     def title(self) -> str:
@@ -513,6 +526,7 @@ class PendingKind(StrEnum):
 
     SLOT = "slot"
     CONFIRM = "confirm"
+    CHOICE = "choice"
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,7 +547,15 @@ class PendingRequest:
     known: Mapping[str, Any] = field(default_factory=dict)
     attempts: int = 0
     at: datetime = field(default_factory=utc_now)
+    action: str = ""
+    phrase: str = ""
     request_id: str = ""
+    profile_id: int | None = None
+    window_identity: tuple[int, int] | None = None
+    choices: tuple[ContextObject, ...] = ()
+    target: ContextObject | None = None
+    remaining_slots: tuple[tuple[str, str], ...] = ()
+    # Текущий отвечающий ход; request_id и at сохраняют исходный запрос/дедлайн.
     owner_request_id: str = ""
 
 
@@ -587,7 +609,7 @@ class ContextSnapshot:
         """Whether the follow-up window is still open."""
         if self.touched_at is None or self.ttl.followup <= 0:
             return False
-        return _elapsed(self.at, self.touched_at) <= self.ttl.followup
+        return 0 <= (self.at - self.touched_at).total_seconds() <= self.ttl.followup
 
     @property
     def last_object(self) -> ContextObject | None:
@@ -636,6 +658,25 @@ class ContextSnapshot:
     def can_repeat_action(self) -> bool:
         """Whether the last command is still close enough to be repeated."""
         return self.command is not None and self.follow_up_active
+
+    def target_is_fresh(self, target: ContextObject) -> bool:
+        """Проверить источник, профиль и TTL без привязки к активному окну."""
+        age = (self.at - target.at).total_seconds()
+        return (
+            target.verified
+            and target.source != "mention"
+            and bool(target.value)
+            and self.ttl.objects > 0
+            and 0 <= age <= self.ttl.objects
+            and target.profile_id == self.profile_id
+        )
+
+    def target_is_current(self, target: ContextObject) -> bool:
+        """Only an in-process observation can authorize a contextual target."""
+        return self.target_is_fresh(target) and (
+            target.window_identity is None
+            or (self.window is not None and self.window.identity == target.window_identity)
+        )
 
 
 def _elapsed(now: datetime, then: datetime) -> float:
@@ -831,6 +872,7 @@ class DialogContext:
         "_ttl",
         "_unsubscribe",
         "_variables",
+        "_window_identity",
         "_window_probe",
     )
 
@@ -849,6 +891,7 @@ class DialogContext:
         self._store: ContextStore = store or MemoryContextStore()
         self._clock = clock
         self._window_probe = window_probe
+        self._window_identity: tuple[int, int] | None = None
         self._autosave = autosave
         self._profile_id = profile_id
         self._touched_at: datetime | None = None
@@ -870,6 +913,21 @@ class DialogContext:
         """
         with self._lock:
             now = self._now()
+            window = self._window()
+            identity = window.identity if window is not None else None
+            if identity != self._window_identity:
+                self._objects = tuple(
+                    item for item in self._objects if item.window_identity is None
+                )
+                if (
+                    self._command is not None
+                    and self._command.target is not None
+                    and self._command.target.window_identity is not None
+                ):
+                    self._command = None
+                if self._pending is not None and self._pending.window_identity is not None:
+                    self._pending = None
+                self._window_identity = identity
             self._prune(now)
             return ContextSnapshot(
                 at=now,
@@ -879,7 +937,7 @@ class DialogContext:
                 objects=self._objects,
                 answer=self._answer,
                 pending=self._pending,
-                window=self._window(),
+                window=window,
                 variables=dict(self._variables),
                 ttl=self._ttl,
             )
@@ -897,9 +955,36 @@ class DialogContext:
 
     def pending(self) -> PendingRequest | None:
         """The outstanding question, or ``None``. Expired ones are dropped here."""
+        return self.snapshot().pending
+
+    def configure(self, ttl: ContextTtl) -> None:
         with self._lock:
+            self._ttl = ttl
             self._prune(self._now())
-            return self._pending
+
+    def target_is_fresh(self, target: ContextObject) -> bool:
+        """Дешёвая проверка для cancel callback, без чтения рабочего стола.
+
+        Foreground проверяется при выборе цели; адрес проверяет действие.
+        Его собственная смена фокуса не должна отменять успешное исполнение.
+        """
+        with self._lock:
+            return ContextSnapshot(
+                at=self._now(), profile_id=self._profile_id, ttl=self._ttl
+            ).target_is_fresh(target)
+
+    def remember_target(self, item: ContextObject) -> None:
+        """Keep a verified observation without extending its original deadline."""
+        with self._lock:
+            if not self.snapshot().target_is_current(item):
+                return
+            rest = [
+                other
+                for other in self._objects
+                if not (other.kind is item.kind and other.target == item.target)
+            ]
+            self._objects = (item, *rest)[:MAX_OBJECTS]
+            self._persist()
 
     # ------------------------------------------------------------------ writing
 
@@ -961,6 +1046,7 @@ class DialogContext:
         result: str = "",
         dangerous: bool = False,
         command_id: int | None = None,
+        target: ContextObject | None = None,
     ) -> LastCommand:
         """Note the command that just ran, so that it can be repeated.
 
@@ -979,6 +1065,7 @@ class DialogContext:
                 result=result,
                 dangerous=dangerous,
                 at=now,
+                target=target,
             )
             self._command = command
             self._touched_at = now
@@ -1074,6 +1161,7 @@ class DialogContext:
             self._answer = None
             self._pending = None
             self._variables = {}
+            self._window_identity = None
             self._store_clear()
 
     # -------------------------------------------------------------- persistence
@@ -1184,26 +1272,27 @@ class DialogContext:
         """Drop what has expired. Must be called with the lock held."""
         ttl = self._ttl
         if (
-            ttl.followup > 0
-            and self._touched_at is not None
-            and _elapsed(now, self._touched_at) > ttl.followup
+            ttl.followup <= 0
+            or (
+                self._touched_at is not None
+                and not 0 <= (now - self._touched_at).total_seconds() <= ttl.followup
+            )
+            or (self._command is not None and self._command.at > now)
         ):
             self._touched_at = None
             self._command = None
-        if ttl.objects > 0 and self._objects:
+        if self._objects:
             self._objects = tuple(
-                item for item in self._objects if _elapsed(now, item.at) <= ttl.objects
+                item
+                for item in self._objects
+                if ttl.objects > 0 and 0 <= (now - item.at).total_seconds() <= ttl.objects
             )
-        if (
-            ttl.answer > 0
-            and self._answer is not None
-            and _elapsed(now, self._answer.at) > ttl.answer
+        if self._answer is not None and (
+            ttl.answer <= 0 or not 0 <= (now - self._answer.at).total_seconds() <= ttl.answer
         ):
             self._answer = None
-        if (
-            ttl.pending > 0
-            and self._pending is not None
-            and _elapsed(now, self._pending.at) > ttl.pending
+        if self._pending is not None and (
+            ttl.pending <= 0 or not 0 <= (now - self._pending.at).total_seconds() <= ttl.pending
         ):
             _log.info("контекст: уточнение «%s» просрочено", self._pending.question)
             self._pending = None

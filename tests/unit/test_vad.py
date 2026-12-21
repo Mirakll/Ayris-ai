@@ -40,6 +40,7 @@ import json
 import math
 import wave
 from array import array
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -234,17 +235,12 @@ class TestVadSettings:
         assert settings.frame_samples == TARGET_SAMPLE_RATE * frame_ms // 1000
         assert settings.frame_bytes == settings.frame_samples * 2
 
-    def test_the_threshold_slides_the_gate_above_the_noise_floor(self):
-        """One user-facing 0..1 knob, expressed as decibels over the measured floor."""
-        low = VadSettings(threshold=0.0, noise_floor_db=-60.0)
-        high = VadSettings(threshold=1.0, noise_floor_db=-60.0)
-        assert low.gate_db < high.gate_db
-        assert low.gate_db == pytest.approx(-57.0)
-        assert high.gate_db == pytest.approx(-42.0)
-
-    def test_the_gate_never_drops_below_the_dynamic_range(self):
-        """A floor at digital silence must not put the gate at minus infinity."""
-        assert VadSettings(threshold=0.0, noise_floor_db=-200.0).gate_db > -200.0
+    def test_the_threshold_covers_the_meter_and_keeps_the_default_midpoint(self):
+        settings = VadSettings(noise_floor_db=-60.0)
+        assert replace(settings, threshold=0.0).gate_db is None
+        assert replace(settings, threshold=0.01).gate_db == pytest.approx(-98.99)
+        assert settings.gate_db == pytest.approx(-49.5)
+        assert replace(settings, threshold=1.0).gate_db == pytest.approx(0.0)
 
 
 # ----------------------------------------------------------------------
@@ -315,8 +311,31 @@ class TestVad:
         stream.push(wav("phrase.wav"))
         assert stream.engine == "webrtc"
         assert stream.index == 110
-        assert stream.gate_db < 0.0
+        assert stream.gate_db is not None and stream.gate_db < 0.0
         assert not stream.is_speech, "фикстура заканчивается тишиной"
+
+    @pytest.mark.parametrize("engine", [VadEngine.WEBRTC, VadEngine.ENERGY])
+    def test_live_threshold_change_controls_the_same_audio(self, engine: VadEngine):
+        settings = VadSettings(engine=engine)
+        stream = VadStream(settings)
+        pcm = wav("phrase.wav")
+
+        stream.configure(replace(settings, threshold=0.0))
+        frames = stream.push(pcm)
+        assert any(frame.speech for frame in frames)
+        assert all(frame.speech == frame.voiced for frame in frames)
+
+        stream.configure(replace(settings, threshold=0.2))
+        assert any(frame.speech for frame in stream.push(pcm))
+
+        stream.configure(replace(settings, threshold=1.0))
+        frames = stream.push(pcm)
+        assert any(frame.voiced for frame in frames)
+        assert not any(frame.speech for frame in frames)
+        assert stream.rms_db == frames[-1].rms_db
+
+        stream.configure(replace(settings, threshold=0.0))
+        assert any(frame.speech for frame in stream.push(pcm))
 
     def test_frames_of_is_the_one_shot_form_of_the_stream(self):
         assert len(list(frames_of(wav("phrase.wav")))) == 110
@@ -844,6 +863,7 @@ class TestCalibration:
         settings = report.recommended.vad_settings(VadSettings(frame_ms=30))
         assert settings.frame_ms == 30, "чужие поля не затираются"
         assert settings.noise_floor_db == report.recommended.noise_floor_db
+        assert report.recommended.gate_db == pytest.approx(settings.gate_db, abs=0.05)
 
     def test_skipping_the_phrase_still_produces_a_usable_report(self):
         """Somebody presses «пропустить» — the floor alone is enough for a threshold."""
@@ -944,10 +964,14 @@ class TestWorkerWiring:
     def test_the_level_event_carries_the_speech_flag_the_overlay_animates(self):
         from ayris.core.events import AudioLevelChanged
 
-        event = translate_audio_event("level", {"rms": 0.2, "peak": 0.5, "is_speech": True})
+        event = translate_audio_event(
+            "level", {"rms": 0.2, "peak": 0.5, "is_speech": True, "gate_db": -40, "vad_db": -24}
+        )
         assert isinstance(event, AudioLevelChanged)
         assert event.is_speech
         assert event.rms == pytest.approx(0.2)
+        assert event.gate_db == -40
+        assert event.vad_db == -24
 
     def test_an_onset_becomes_a_speech_started_event(self):
         from ayris.core.events import SpeechStarted

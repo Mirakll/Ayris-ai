@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QFont, QFontDatabase
@@ -20,7 +20,7 @@ __all__ = [
     "resolve_font_family",
 ]
 
-ThemeMode = Literal["dark", "light", "system"]
+ThemeMode = Literal["dark_purple", "dark", "system", "light"]
 _TOKEN = re.compile(r"{{\s*(color|metric|typography)\.([a-zA-Z0-9_]+)\s*}}")
 
 DEFAULT_QSS_TEMPLATE = """
@@ -713,17 +713,24 @@ class ThemeManager(QObject):
         self._scale = scale
         self._apply()
 
-    def set_mode(self, mode: ThemeMode) -> None:
-        if mode not in ("dark", "light", "system"):
+    def set_mode(self, mode: ThemeMode | str) -> None:
+        if mode not in ("dark_purple", "dark", "system", "light"):
             raise ValueError(f"Неизвестный режим темы: {mode}")
-        self._mode = mode
+        self._mode = cast(ThemeMode, mode)
         if mode == "system":
             self._watcher.start()
             selected = self._watcher.current
+            theme_name = "dark" if selected == "dark" else "dark_purple"
+        elif mode == "dark":
+            self._watcher.stop()
+            theme_name = "dark"
+        elif mode == "light":
+            self._watcher.stop()
+            theme_name = "light"
         else:
             self._watcher.stop()
-            selected = mode
-        self._theme = self._load_named("light" if selected == "light" else "dark_purple")
+            theme_name = "dark_purple"
+        self._theme = self._load_named(theme_name)
         self._apply()
 
     def apply(self) -> None:
@@ -736,7 +743,7 @@ class ThemeManager(QObject):
     def _system_changed(self, mode: str) -> None:
         if self._mode != "system":
             return
-        self._theme = self._load_named("light" if mode == "light" else "dark_purple")
+        self._theme = self._load_named("dark" if mode == "dark" else "dark_purple")
         self._apply()
 
     def _apply(self) -> None:

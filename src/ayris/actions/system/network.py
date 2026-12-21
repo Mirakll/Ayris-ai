@@ -43,6 +43,7 @@ import hashlib
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol
@@ -65,6 +66,7 @@ __all__ = [
     "NETSH_TIMEOUT_S",
     "BluetoothDevice",
     "ConnectWifi",
+    "GetBluetoothState",
     "ListBluetooth",
     "ListWifi",
     "NetshResult",
@@ -112,6 +114,11 @@ NETSH_TIMEOUT_S: Final = 20.0
 #: ``CREATE_NO_WINDOW``: ``netsh`` must not flash a console window at the user.
 #: Spelled out because :mod:`subprocess` only defines it on Windows.
 _CREATE_NO_WINDOW: Final = 0x08000000
+_WINRT_ERRORS: Final[tuple[type[Exception], ...]] = (
+    *winapi.COM_ERRORS,
+    RuntimeError,
+    AttributeError,
+)
 
 #: Encoding to fall back on when Windows has no console to report a code page for.
 _FALLBACK_ENCODING: Final = "utf-8"
@@ -1000,9 +1007,8 @@ class WinRtRadio:
 
     The projection is imported on first use and may be either ``winrt`` (the
     current package) or ``winsdk`` (its predecessor, still what many machines
-    have). Neither is a dependency of Ayris: Wi-Fi degrades to ``netsh`` without
-    them and Bluetooth says so plainly, which is better than making every install
-    carry a projection for a feature not everyone uses.
+    have). Windows builds include the small modular projections. Wi-Fi degrades
+    to ``netsh`` if they are missing; Bluetooth reports the missing dependency.
 
     ``Radio.request_access_async`` is asked once. A user who declines gets a
     sentence about it and no retry loop — the setting lives in Windows privacy
@@ -1016,6 +1022,8 @@ class WinRtRadio:
         "{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}",
         "{bb7bb05e-5972-42b5-bfaf-6c1c123a4f9d}",
     )
+    _STATE_TIMEOUT_S: ClassVar[float] = 2.0
+    _STATE_POLL_S: ClassVar[float] = 0.05
 
     def __init__(self) -> None:
         self._radios: Any = None
@@ -1033,10 +1041,15 @@ class WinRtRadio:
         for package in ("winrt.windows.devices", "winsdk.windows.devices"):
             try:
                 radios = __import__(f"{package}.radios", fromlist=["Radio"])
-                enumeration = __import__(f"{package}.enumeration", fromlist=["DeviceInformation"])
             except ImportError:
                 continue
-            self._radios, self._enumeration = radios, enumeration
+            self._radios = radios
+            try:
+                self._enumeration = __import__(
+                    f"{package}.enumeration", fromlist=["DeviceInformation"]
+                )
+            except ImportError:
+                _log.info("Нет WinRT Enumeration: список Bluetooth-устройств недоступен")
             _log.debug("WinRT-проекция: %s", package)
             return
         _log.info("WinRT-проекции нет, Wi-Fi пойдёт через netsh, Bluetooth недоступен")
@@ -1063,11 +1076,17 @@ class WinRtRadio:
                 "no WinRT projection",
                 user_message="Нет WinRT — переключение радио недоступно",
             )
-        status = str(_await(self._radios.Radio.request_access_async())).lower()
-        self._access = "allowed" if "allowed" in status else status
+        if not self._access:
+            try:
+                self._access = _enum_name(_await(self._radios.Radio.request_access_async()))
+            except _WINRT_ERRORS as exc:
+                raise ActionUnavailable(
+                    f"radio access request failed: {exc}",
+                    user_message="Не удалось получить у Windows разрешение на управление радио",
+                ) from exc
         if self._access != "allowed":
             raise ActionUnavailable(
-                f"radio access {status}",
+                f"radio access {self._access}",
                 user_message=(
                     "Windows не разрешила управлять радио — "
                     "включите доступ в «Параметры → Конфиденциальность → Радио»"
@@ -1076,23 +1095,43 @@ class WinRtRadio:
 
     def _find(self, kind: RadioKind) -> Any:
         """The first radio of ``kind``, or ``None`` when the machine has none."""
-        self._ensure_access()
+        self._load()
+        if self._radios is None:
+            raise ActionUnavailable(
+                "no WinRT radio projection",
+                user_message=f"Управление {kind.title_ru} недоступно: нет компонента WinRT Radios",
+            )
         wanted = "wifi" if kind is RadioKind.WIFI else "bluetooth"
-        for radio in _await(self._radios.Radio.get_radios_async()) or ():
-            if str(radio.kind).rsplit(".", 1)[-1].casefold() == wanted:
-                return radio
+        try:
+            for radio in _await(self._radios.Radio.get_radios_async()) or ():
+                if _enum_name(radio.kind) == wanted:
+                    return radio
+        except _WINRT_ERRORS as exc:
+            raise ActionUnavailable(
+                f"radio enumeration failed: {exc}",
+                user_message=f"Не удалось найти {kind.title_ru}-адаптер через Windows",
+            ) from exc
         return None
 
     # -- the interface ----------------------------------------------------- #
 
     def state(self, kind: RadioKind) -> RadioState:
-        try:
-            radio = self._find(kind)
-        except ActionError:
+        if not self.available:
             return RadioState.UNKNOWN
+        radio = self._find(kind)
         if radio is None:
             return RadioState.UNKNOWN
-        return _radio_state(radio.state)
+        return self._read_state(radio, kind)
+
+    @staticmethod
+    def _read_state(radio: Any, kind: RadioKind) -> RadioState:
+        try:
+            return _radio_state(radio.state)
+        except _WINRT_ERRORS as exc:
+            raise ActionUnavailable(
+                f"radio state read failed: {exc}",
+                user_message=f"Windows не дала прочитать состояние {kind.title_ru}",
+            ) from exc
 
     def switch(self, kind: RadioKind, *, on: bool) -> RadioState:
         radio = self._find(kind)
@@ -1101,14 +1140,32 @@ class WinRtRadio:
                 f"no {kind} radio present",
                 user_message=f"{kind.title_ru}-адаптер не найден",
             )
+        self._ensure_access()
         target = self._radios.RadioState.ON if on else self._radios.RadioState.OFF
-        status = str(_await(radio.set_state_async(target))).lower()
-        if "allowed" not in status:
+        try:
+            status = _enum_name(_await(radio.set_state_async(target)))
+        except _WINRT_ERRORS as exc:
+            raise ActionError(
+                f"radio switch failed: {exc}",
+                user_message=f"Не удалось переключить {kind.title_ru} через Windows",
+            ) from exc
+        if status != "allowed":
             raise ActionError(
                 f"set_state_async answered {status}",
                 user_message=f"Windows не дала переключить {kind.title_ru}",
             )
-        return _radio_state(radio.state)
+        expected = RadioState.ON if on else RadioState.OFF
+        deadline = time.monotonic() + self._STATE_TIMEOUT_S
+        while True:
+            state = self._read_state(radio, kind)
+            if state is expected:
+                return state
+            if time.monotonic() >= deadline:
+                raise ActionError(
+                    f"{kind} stayed {state.value}, expected {expected.value}",
+                    user_message=f"Не удалось переключить {kind.title_ru}: состояние не изменилось",
+                )
+            time.sleep(self._STATE_POLL_S)
 
     def devices(self) -> tuple[BluetoothDevice, ...]:
         """Paired Bluetooth devices, classic and LE, with their connection state.
@@ -1121,7 +1178,12 @@ class WinRtRadio:
         """
         self._load()
         if self._enumeration is None:
-            return ()
+            raise ActionUnavailable(
+                "no WinRT Enumeration projection",
+                user_message=(
+                    "Список Bluetooth-устройств недоступен: нет компонента WinRT Enumeration"
+                ),
+            )
         wanted = ["System.Devices.Aep.IsConnected", "System.Devices.Aep.IsPaired"]
         found: list[BluetoothDevice] = []
         for protocol in self._PROTOCOLS:
@@ -1137,18 +1199,20 @@ class WinRtRadio:
                         self._enumeration.DeviceInformationKind.ASSOCIATION_ENDPOINT,
                     )
                 )
-            except (OSError, RuntimeError, AttributeError) as exc:
-                _log.warning("не удалось перечислить Bluetooth-устройства: %s", exc)
-                continue
-            kind = "Bluetooth" if protocol == self._PROTOCOLS[0] else "Bluetooth LE"
-            for info in infos or ():
-                found.append(
-                    BluetoothDevice(
-                        name=str(info.name or ""),
-                        kind=kind,
-                        connected=bool(_prop(info, "System.Devices.Aep.IsConnected")),
+                kind = "Bluetooth" if protocol == self._PROTOCOLS[0] else "Bluetooth LE"
+                for info in infos or ():
+                    found.append(
+                        BluetoothDevice(
+                            name=str(info.name or ""),
+                            kind=kind,
+                            connected=bool(_prop(info, "System.Devices.Aep.IsConnected")),
+                        )
                     )
-                )
+            except _WINRT_ERRORS as exc:
+                raise ActionUnavailable(
+                    f"bluetooth enumeration failed: {exc}",
+                    user_message="Не удалось получить полный список Bluetooth-устройств из Windows",
+                ) from exc
         return tuple(found)
 
 
@@ -1160,15 +1224,18 @@ def _prop(info: Any, name: str) -> Any:
         return None
 
 
-def _radio_state(value: Any) -> RadioState:
-    """Map a WinRT ``RadioState`` onto ours by name, not by number.
+def _enum_name(value: Any) -> str:
+    """Read projection IntEnum names; ``str(IntEnum)`` is a number on Python 3.11+."""
+    name = getattr(value, "name", None)
+    if name is None:
+        name = str(value).rsplit(".", 1)[-1].strip("_")
+        name = re.sub(r"^(?:RadioState|RadioKind|RadioAccessStatus)_", "", name, flags=re.I)
+    return str(name).casefold()
 
-    By name because the numbers are an ABI detail and the projections spell the
-    value differently — ``RadioState.ON``, ``RadioState_On``, ``2`` — while the
-    last component of the string is stable across both.
-    """
-    name = str(value).rsplit(".", 1)[-1].strip("_").casefold()
-    return _WINRT_STATES.get(name, RadioState.UNKNOWN)
+
+def _radio_state(value: Any) -> RadioState:
+    """Map a WinRT radio state by its enum name across both projections."""
+    return _WINRT_STATES.get(_enum_name(value), RadioState.UNKNOWN)
 
 
 _WINRT_STATES: Final[dict[str, RadioState]] = {
@@ -1324,6 +1391,14 @@ def switch_radio(kind: RadioKind, mode: RadioMode) -> ActionResult[RadioState]:
                 "Bluetooth нельзя переключить без WinRT — "
                 "netsh этого не умеет, установите пакет winrt"
             ),
+        )
+    expected = RadioState.ON if target else RadioState.OFF
+    if state is not expected:
+        return ActionResult.failed(
+            f"Не удалось переключить {kind.title_ru}: сейчас {state.title_ru}",
+            detail=f"expected {expected.value}, got {state.value}",
+            value=state,
+            data={"radio": kind.value, "state": state.value, "changed": False},
         )
     return ActionResult.done(
         f"{kind.title_ru} {state.title_ru}",
@@ -1570,6 +1645,37 @@ class SetBluetooth(Action):
 
     def run(self, params: Params) -> ActionResult[RadioState]:
         return switch_radio(RadioKind.BLUETOOTH, params.mode)
+
+
+@register
+class GetBluetoothState(Action):
+    """Read Bluetooth state without requesting access or changing it."""
+
+    meta: ClassVar = ActionMeta(
+        name="GetBluetoothState",
+        category=ActionCategory.SYSTEM,
+        title_ru="Состояние Bluetooth",
+        description_ru="Проверить, включён ли Bluetooth, без переключения",
+        timeout_ms=15_000,
+    )
+
+    def run(self, params: ActionParams) -> ActionResult[RadioState]:
+        del params
+        radio = get_radio()
+        if not radio.available:
+            raise ActionUnavailable(
+                "bluetooth state needs WinRT",
+                user_message="Состояние Bluetooth недоступно без WinRT",
+            )
+        state = radio.state(RadioKind.BLUETOOTH)
+        if state is RadioState.UNKNOWN:
+            raise ActionUnavailable(
+                "no bluetooth radio",
+                user_message="Bluetooth-адаптер не найден или его состояние недоступно",
+            )
+        return ActionResult.done(
+            f"Bluetooth {state.title_ru}", value=state, data={"state": state.value}
+        )
 
 
 @register

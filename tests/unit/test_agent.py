@@ -15,12 +15,13 @@ from ayris.nlu.llm.agent import (
     AgentOutcome,
     AgentStep,
     command_answer,
+    parse_ui_goals,
     run_agent,
     unresolved_failures,
     unverified_action_claim,
 )
-from ayris.nlu.llm.base import LlmMessage, LlmResponse, LlmRole, LlmToolCall
-from ayris.nlu.llm.tools import ActionReply
+from ayris.nlu.llm.base import LlmMessage, LlmResponse, LlmRole, LlmTool, LlmToolCall
+from ayris.nlu.llm.tools import ActionReply, parse_open_sequence
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -32,8 +33,8 @@ def _seed() -> list[LlmMessage]:
     return [LlmMessage(role=LlmRole.USER, content="сделай что-нибудь")]
 
 
-def _tool(name: str, **arguments: object) -> LlmResponse:
-    return LlmResponse(tool_calls=(LlmToolCall(name=name, arguments=dict(arguments)),))
+def _tool(tool: str, **arguments: object) -> LlmResponse:
+    return LlmResponse(tool_calls=(LlmToolCall(name=tool, arguments=dict(arguments)),))
 
 
 class _Scripted:
@@ -250,6 +251,153 @@ class TestCommandRecovery:
         assert outcome.answer == "Приложение не ответило."
         assert [name for name, _ in recorder.calls] == ["RunApp"]
         assert len(model.seen) == 1
+
+
+class TestAppNavigation:
+    def test_launch_waiting_for_window_is_not_resubmitted_with_another_alias(self) -> None:
+        model = _Scripted(
+            _tool("RunApp", app="Редактор"),
+            _tool("RunApp", app="editor", arguments=""),
+            _tool("UiInspect", window="Редактор"),
+            LlmResponse(text="Окно видно."),
+        )
+        calls: list[str] = []
+
+        def execute(name: str, arguments: Mapping[str, object]) -> ActionReply:
+            calls.append(name)
+            if name == "RunApp":
+                return ActionReply(
+                    ok=False,
+                    data={"launch_requested": True, "name": "Editor", "app_id": "editor"},
+                )
+            return ActionReply(ok=True)
+
+        run_agent(_seed(), (), complete=model, execute=execute, max_steps=4)
+        assert calls == ["RunApp", "UiInspect"]
+
+    def test_a_pair_of_exact_clicks_needs_no_model_calls(self) -> None:
+        goals = parse_ui_goals(("зайди в библиотеку", "кликни Рисование"))
+        model = _Scripted()
+        window = {"hwnd": 101, "pid": 201, "title": "Demo"}
+        calls: list[tuple[str, Mapping[str, object]]] = []
+        clicked: list[str] = []
+
+        def execute(name: str, args: Mapping[str, object]) -> ActionReply:
+            calls.append((name, args))
+            if name == "RunApp":
+                return ActionReply(ok=True, data={"title": "Demo", "window": window})
+            if name == "UiClick":
+                element = str(args["name"])
+                clicked.append(element)
+                return ActionReply(ok=True, data={"element": element, "window": window})
+            label = "Рисование" if clicked else "Библиотека"
+            row = {"name": label, "element_id": label}
+            return ActionReply(
+                ok=True,
+                data={
+                    "window": window,
+                    "snapshot": "after" if clicked else "before",
+                    "total": 1,
+                    "elements": [row],
+                    "target_name": args.get("target_name", ""),
+                    "target_navigation": args.get("target_navigation", False),
+                    "named_target": row,
+                },
+            )
+
+        outcome = run_agent(
+            _seed(),
+            [LlmTool("UiInspect"), LlmTool("UiClick")],
+            complete=model,
+            execute=execute,
+            max_steps=4,
+            app_open={"app": "Demo"},
+            ui_goals=goals,
+        )
+        assert outcome.stop_reason == "answered" and not outcome.remaining
+        assert clicked == ["Библиотека", "Рисование"]
+        assert model.seen == []
+        assert all(args.get("window") == "Demo" for _, args in calls[1:])
+
+    @pytest.mark.parametrize("finish", [True, False])
+    def test_upper_row_and_text_are_checked_before_reporting_success(self, finish: bool) -> None:
+        request = (
+            "открой чат зайди во вкладку друзья кликни верхнего друга и напиши ему в чат привет"
+        )
+        opening = parse_open_sequence(request)
+        assert opening is not None
+        goals = parse_ui_goals(opening[2])
+        window = {"hwnd": 105, "pid": 11, "title": "Подставной чат"}
+        responses = (
+            (
+                _tool("UiClick", name="Учебный контакт", element_id="friend"),
+                LlmResponse(
+                    tool_calls=(
+                        LlmToolCall("UiClick", {"name": "Текст сообщения", "element_id": "edit"}),
+                        LlmToolCall("TypeText", {"text": "привет"}),
+                        LlmToolCall("KeyPress", {"combo": "enter"}),
+                    )
+                ),
+            )
+            if finish
+            else (LlmResponse(text="Готово."), LlmResponse(text="Открыла друзей."))
+        )
+        model = _Scripted(*responses)
+        clicks: list[str] = []
+        typed: list[str] = []
+
+        def execute(name: str, args: Mapping[str, object]) -> ActionReply:
+            data: dict[str, object] = {"window": window}
+            if name == "RunApp":
+                return ActionReply(
+                    ok=True, spoken="Открыла чат.", data={**data, "title": window["title"]}
+                )
+            if name == "UiClick":
+                label = str(args["name"])
+                clicks.append(label)
+                data.update(
+                    clicked=True,
+                    element=label,
+                    control_type="edit" if args["element_id"] == "edit" else "button",
+                )
+                return ActionReply(ok=True, spoken=f"Нажала «{label}».", data=data)
+            if name == "UiInspect":
+                row = {"name": "друзья", "element_id": "tab"}
+                data.update(
+                    snapshot=str(len(clicks)),
+                    total=1,
+                    elements=[row],
+                    target_name=args.get("target_name", ""),
+                    target_navigation=args.get("target_navigation", False),
+                )
+                if args.get("target_name") == "друзья":
+                    data["named_target"] = row
+                return ActionReply(ok=True, data=data)
+            assert name == "TypeText"
+            assert (args["expected_hwnd"], args["expected_pid"]) == (105, 11)
+            typed.append(str(args["text"]))
+            return ActionReply(ok=True, spoken="Ввела текст.", data=data)
+
+        outcome = run_agent(
+            [LlmMessage.user(request)],
+            [LlmTool(name) for name in ("UiInspect", "UiClick", "TypeText", "KeyPress")],
+            complete=model,
+            execute=execute,
+            max_steps=5,
+            app_open={"app": "chat"},
+            ui_goals=goals,
+        )
+        if finish:
+            assert outcome.stop_reason == "answered"
+            assert clicks == ["друзья", "Учебный контакт", "Текст сообщения"]
+            assert typed == ["привет"]
+            assert outcome.remaining == ()
+        else:
+            assert outcome.stop_reason == "incomplete"
+            assert clicks == ["друзья"] and not typed
+            assert outcome.remaining == ("кликни верхнего друга", "напиши ему в чат привет")
+            assert "Осталось выполнить" in command_answer(request, outcome)
+        assert len(model.seen) == 2
 
 
 class TestCommandAnswer:

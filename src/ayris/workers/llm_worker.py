@@ -35,6 +35,7 @@ no request leaves without the user having set a key.
 
 from __future__ import annotations
 
+import json
 import threading
 from time import perf_counter
 from typing import TYPE_CHECKING, ClassVar, Final
@@ -50,6 +51,7 @@ from ayris.nlu.llm.base import (
     LlmRole,
     LlmTextDelta,
     LlmTool,
+    LlmToolCall,
     LlmToolCallDelta,
     LlmUsage,
     LlmUsageDelta,
@@ -107,7 +109,7 @@ class LlmWorker(Worker):
         #: there because the in-process engine is bound to a file, not to a name:
         #: two GGUFs can carry the same display model and swapping between them
         #: must still unload the one that was open.
-        self._client_key: tuple[str, str, str, str, str] = ("", "", "", "", "")
+        self._client_key: tuple[str, str, str, str, str, int] | None = None
         self._meter = UsageMeter()
         self._assembler = SentenceAssembler()
         #: Set by :meth:`cancel` and polled by the stream. Distinct from the
@@ -470,7 +472,7 @@ class LlmWorker(Worker):
         """Close the current client and forget it. Safe when there is none."""
         with self._model_lock:
             client, self._client = self._client, None
-            self._client_key = ("", "", "", "", "")
+            self._client_key = None
         if client is not None:
             try:
                 client.close()
@@ -506,7 +508,7 @@ class LlmWorker(Worker):
         except Exception:  # pragma: no cover - a warm-up bug must not kill the worker
             self.log.exception("llm: прогрев локальной модели не удался")
 
-    def _client_identity(self) -> tuple[str, str, str, str, str]:
+    def _client_identity(self) -> tuple[str, str, str, str, str, int]:
         """What a client is bound to: change any of these and it is rebuilt."""
         return (
             self._provider(),
@@ -514,6 +516,7 @@ class LlmWorker(Worker):
             self._credential_ref(),
             self._base_url(),
             self._model_file(),
+            _as_opt_int(self.params.get("credential_revision")) or 0,
         )
 
     # -- idle -----------------------------------------------------------
@@ -673,12 +676,39 @@ def _messages(params: JsonObject) -> list[LlmMessage]:
     for item in raw:
         if not isinstance(item, dict):
             continue
+        raw_calls = item.get("tool_calls")
+        parsed_calls: list[LlmToolCall] = []
+        if isinstance(raw_calls, list):
+            for entry in raw_calls:
+                if not isinstance(entry, dict):
+                    continue
+                fn = entry.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                fn_name = str(fn.get("name", ""))
+                if not fn_name:
+                    continue
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                parsed_calls.append(
+                    LlmToolCall(
+                        name=fn_name,
+                        arguments=args,
+                        call_id=str(entry.get("id", "")),
+                    )
+                )
         messages.append(
             LlmMessage(
                 role=_role_of(str(item.get("role", "user"))),
                 content=str(item.get("content", "")),
                 name=str(item.get("name", "")),
                 tool_call_id=str(item.get("tool_call_id", "")),
+                tool_calls=tuple(parsed_calls),
             )
         )
     return messages

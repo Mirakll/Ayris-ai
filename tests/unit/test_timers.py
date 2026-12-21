@@ -8,7 +8,9 @@ across a DST boundary; missed-firing recovery is checked for every policy.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -28,9 +30,10 @@ from ayris.actions.timers.scheduler import (
     set_active_scheduler,
 )
 from ayris.core.database import Database, reset_database
+from ayris.core.errors import ActionTimeout
 from ayris.core.events import Event, EventBus, TimerFired
 from ayris.core.models import Timer, TimerKind
-from ayris.core.repositories import Repositories
+from ayris.core.repositories import Repositories, TimerRepository
 from ayris.nlu.timeparse import parse_duration, parse_moment
 
 pytestmark = pytest.mark.unit
@@ -292,6 +295,215 @@ def test_list_and_cancel_by_label_actions(active: TimerScheduler) -> None:
     cancelled = CancelTimer().run(CancelTimer.Params(label="чай"))
     assert cancelled.ok
     assert ListTimers().run(ListTimers.Params()).value == 0
+
+
+class TestAddressedTimerActions:
+    """Один ID, точный срок и проверяемые транзакции отмены запроса."""
+
+    now = datetime(2026, 6, 1, 12, 0, 0, 123456, tzinfo=UTC)
+
+    @pytest.fixture(autouse=True)
+    def fixed_clock(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("ayris.actions.timers.actions.utc_now", lambda: self.now)
+        monkeypatch.setattr("ayris.actions.timers.scheduler.utc_now", lambda: self.now)
+
+    @pytest.mark.parametrize("use_scheduler", [True, False])
+    def test_created_data_matches_persisted_timer(
+        self,
+        active: TimerScheduler,
+        database: Database,
+        monkeypatch: pytest.MonkeyPatch,
+        use_scheduler: bool,
+    ) -> None:
+        if not use_scheduler:
+            set_active_scheduler(None)
+        monkeypatch.setattr("ayris.actions.timers.actions.get_database", lambda: database)
+        result = SetTimer().run(SetTimer.Params(seconds=300, label="чай"))
+        assert result.ok and result.data["verified"] is True
+        assert result.value is not None
+        stored = Repositories(database).timers.get(result.value)
+        assert stored is not None and stored.enabled
+        assert stored.id == result.data["timer_id"]
+        assert stored.kind is TimerKind.TIMER and result.data["kind"] == "timer"
+        assert stored.fire_at == self.now + timedelta(seconds=300)
+        assert stored.fire_at.isoformat() == result.data["fire_at"]
+        assert result.data["label"] == stored.label == "чай"
+
+    def test_missing_readback_is_not_a_confirmed_creation(
+        self, active: TimerScheduler, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(active, "get", lambda _timer_id: None)
+        result = SetTimer().run(SetTimer.Params(seconds=300))
+        assert not result.ok
+        assert not result.data.get("verified")
+
+    @pytest.mark.parametrize("use_scheduler", [True, False])
+    def test_id_cancels_only_selected_timer_with_duplicate_labels(
+        self,
+        active: TimerScheduler,
+        database: Database,
+        monkeypatch: pytest.MonkeyPatch,
+        use_scheduler: bool,
+    ) -> None:
+        repo = Repositories(database).timers
+        first = repo.create(Timer(label="чай", fire_at=self.now + timedelta(minutes=5)))
+        second = repo.create(Timer(label="чай", fire_at=self.now + timedelta(minutes=8)))
+        assert first.id is not None and second.id is not None
+        if not use_scheduler:
+            set_active_scheduler(None)
+        monkeypatch.setattr("ayris.actions.timers.actions.get_database", lambda: database)
+        result = CancelTimer().run(
+            CancelTimer.Params(
+                timer_id=second.id,
+                expected_kind=TimerKind.TIMER,
+                expected_fire_at=second.fire_at,
+            )
+        )
+        assert result.ok and result.value == 1
+        assert result.data == {"timer_id": second.id, "verified": True, "cancelled": True}
+        assert repo.get(second.id) is None
+        assert repo.get(first.id) == first
+
+    @pytest.mark.parametrize(
+        "change", ["removed", "disabled", "expired", "rescheduled", "kind", "cron"]
+    )
+    def test_stale_timer_is_not_cancelled(
+        self,
+        active: TimerScheduler,
+        database: Database,
+        monkeypatch: pytest.MonkeyPatch,
+        change: str,
+    ) -> None:
+        repo = Repositories(database).timers
+        original = repo.create(Timer(label="чай", fire_at=self.now + timedelta(minutes=5)))
+        assert original.id is not None and original.fire_at is not None
+        if change == "removed":
+            repo.delete(original.id)
+        elif change == "disabled":
+            repo.set_enabled(original.id, enabled=False)
+        elif change == "expired":
+            monkeypatch.setattr(
+                "ayris.actions.timers.scheduler.utc_now",
+                lambda: self.now + timedelta(minutes=6),
+            )
+        elif change == "rescheduled":
+            repo.reschedule(original.id, original.fire_at + timedelta(minutes=1))
+        elif change == "kind":
+            repo.update(replace(original, kind=TimerKind.ALARM))
+        else:
+            repo.update(replace(original, cron=cron_daily(7, 0)))
+        before = repo.get(original.id)
+        result = CancelTimer().run(
+            CancelTimer.Params(
+                timer_id=original.id,
+                expected_kind=TimerKind.TIMER,
+                expected_fire_at=original.fire_at,
+            )
+        )
+        assert not result.ok and not result.data.get("verified")
+        assert repo.get(original.id) == before
+
+    def test_delete_return_value_alone_does_not_prove_cancellation(
+        self,
+        active: TimerScheduler,
+        database: Database,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = Repositories(database).timers
+        created = repo.create(Timer(label="чай", fire_at=self.now + timedelta(minutes=5)))
+        assert created.id is not None
+        monkeypatch.setattr(TimerRepository, "delete", lambda *_args: True)
+        result = CancelTimer().run(CancelTimer.Params(timer_id=created.id))
+        assert not result.ok
+        assert repo.get(created.id) == created
+
+    @pytest.mark.parametrize("use_scheduler", [True, False])
+    def test_cancellation_during_insert_rolls_back_new_timer(
+        self,
+        active: TimerScheduler,
+        database: Database,
+        monkeypatch: pytest.MonkeyPatch,
+        use_scheduler: bool,
+    ) -> None:
+        if not use_scheduler:
+            set_active_scheduler(None)
+        monkeypatch.setattr("ayris.actions.timers.actions.get_database", lambda: database)
+        state = SimpleNamespace(cancelled=False)
+        original_create = TimerRepository.create
+
+        def create(repo: TimerRepository, timer: Timer) -> Timer:
+            created = original_create(repo, timer)
+            assert created.id is not None and repo.get(created.id) is not None
+            state.cancelled = True
+            return created
+
+        def check() -> None:
+            if state.cancelled:
+                raise ActionTimeout("cancelled during timer insert")
+
+        monkeypatch.setattr(TimerRepository, "create", create)
+        monkeypatch.setattr("ayris.actions.timers.actions.check_action_active", check)
+        monkeypatch.setattr("ayris.actions.timers.scheduler.check_action_active", check)
+        with pytest.raises(ActionTimeout):
+            SetTimer().run(SetTimer.Params(seconds=300))
+        assert Repositories(database).timers.list_all() == []
+
+    @pytest.mark.parametrize("use_scheduler", [True, False])
+    def test_cancellation_during_delete_restores_original_timer(
+        self,
+        active: TimerScheduler,
+        database: Database,
+        monkeypatch: pytest.MonkeyPatch,
+        use_scheduler: bool,
+    ) -> None:
+        repo = Repositories(database).timers
+        timer = repo.create(Timer(label="чай", fire_at=self.now + timedelta(minutes=5)))
+        assert timer.id is not None
+        if not use_scheduler:
+            set_active_scheduler(None)
+        monkeypatch.setattr("ayris.actions.timers.actions.get_database", lambda: database)
+        state = SimpleNamespace(cancelled=False)
+        original_delete = TimerRepository.delete
+
+        def delete(repo: TimerRepository, timer_id: int) -> bool:
+            removed = original_delete(repo, timer_id)
+            assert repo.get(timer_id) is None
+            state.cancelled = True
+            return removed
+
+        def check() -> None:
+            if state.cancelled:
+                raise ActionTimeout("cancelled during timer delete")
+
+        monkeypatch.setattr(TimerRepository, "delete", delete)
+        monkeypatch.setattr("ayris.actions.timers.actions.check_action_active", check)
+        monkeypatch.setattr("ayris.actions.timers.scheduler.check_action_active", check)
+        with pytest.raises(ActionTimeout):
+            CancelTimer().run(CancelTimer.Params(timer_id=timer.id))
+        assert repo.get(timer.id) == timer
+
+    @pytest.mark.parametrize("action", ["create", "cancel"])
+    def test_cancellation_before_effect_preserves_database(
+        self,
+        active: TimerScheduler,
+        database: Database,
+        monkeypatch: pytest.MonkeyPatch,
+        action: str,
+    ) -> None:
+        repo = Repositories(database).timers
+        timer = repo.create(Timer(label="чай", fire_at=self.now + timedelta(minutes=5)))
+        assert timer.id is not None
+
+        def check() -> None:
+            raise ActionTimeout("cancelled before timer action")
+
+        monkeypatch.setattr("ayris.actions.timers.actions.check_action_active", check)
+        with pytest.raises(ActionTimeout):
+            if action == "create":
+                SetTimer().run(SetTimer.Params(seconds=300))
+            else:
+                CancelTimer().run(CancelTimer.Params(timer_id=timer.id))
+        assert repo.list_all() == [timer]
 
 
 # --------------------------------------------------------------------------- #

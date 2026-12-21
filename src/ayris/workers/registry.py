@@ -368,12 +368,26 @@ def _stt_spec(settings: Settings) -> WorkerSpec:
         kind=WorkerKind.STT,
         entrypoint=_ENTRYPOINTS[WorkerKind.STT],
         params={
-            "mode": stt.mode,
+            "mode": stt.active_mode,
+            "cloud_enabled": stt.cloud_enabled,
             "offline_engine": stt.offline_engine,
             "offline_model": stt.offline_model,
             "online_provider": stt.online_provider,
             "credential_ref": stt.credential_ref,
             "online_timeout_sec": stt.online_timeout_sec,
+            "online_options": {
+                "credential_ref": (
+                    stt.online_provider if stt.credential_ref == "yandex" else stt.credential_ref
+                ),
+                "endpoint": stt.online_endpoint if stt.online_provider == "openai" else "",
+                "region": stt.online_region,
+                "folder_id": stt.online_folder_id,
+                "auth_scheme": stt.online_auth_scheme,
+                "model": stt.online_model if stt.online_provider in ("yandex", "openai") else "",
+                "read_timeout_sec": stt.online_timeout_sec,
+                "deadline_sec": stt.online_timeout_sec,
+                "max_retries": stt.online_retries if stt.active_mode == "online" else 0,
+            },
             "punctuation": stt.punctuation,
             "partial_results": stt.partial_results,
             "min_confidence": stt.min_confidence,
@@ -443,6 +457,7 @@ def _llm_spec(settings: Settings) -> WorkerSpec:
             "model": ai.model,
             "host": ai.host,
             "credential_ref": ai.credential_ref,
+            "credential_revision": ai.credential_revision,
             "temperature": ai.temperature,
             "max_tokens": ai.max_tokens,
             "request_timeout_sec": ai.request_timeout_sec,
@@ -568,7 +583,7 @@ def _stt_preferred(settings: Settings) -> bool:
     In ``auto`` the local model is the fallback, but it is the one that has to be
     warm when the network drops, so it counts as preferred.
     """
-    return settings.voice.stt.mode != "online"
+    return settings.voice.stt.active_mode != "online"
 
 
 def _tts_preferred(settings: Settings) -> bool:

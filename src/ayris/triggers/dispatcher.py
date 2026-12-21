@@ -164,7 +164,9 @@ class TriggerDispatcher:
         trace = find_trace(event.request_id)
         lifetime = trace.lifetime if trace is not None else RequestLifetime(event.scope)
 
-        def complete(result: str, detail: str = "", error: str = "") -> None:
+        def complete(
+            result: str, detail: str = "", error: str = "", *, actions: tuple[str, ...] = ()
+        ) -> None:
             self._bus.publish(
                 CommandCompleted(
                     request_id=event.request_id,
@@ -172,7 +174,15 @@ class TriggerDispatcher:
                     result=ExecutionResult(result),
                     detail=detail,
                     error=error,
+                    executed_actions=actions,
                 )
+            )
+
+        def complete_report(report: ExecutionReport) -> None:
+            complete(
+                report.execution.value,
+                report.message_ru,
+                actions=tuple(step.block for step in report.steps if step.ok),
             )
 
         if lifetime.cancelled or (event.scope.active and trace is None):
@@ -203,11 +213,11 @@ class TriggerDispatcher:
                 except Exception as exc:
                     complete("error", "Не удалось выполнить команду.", str(exc))
                 else:
-                    complete(report.execution.value, report.message_ru)
+                    complete_report(report)
 
             run.future.add_done_callback(finished)
         elif run.report is not None:
-            complete(run.report.execution.value, run.report.message_ru)
+            complete_report(run.report)
 
     def _on_hotkey(self, event: HotkeyTriggered) -> None:
         if self._has(event.command_id, TriggerType.HOTKEY):
@@ -328,6 +338,7 @@ def install_triggers(app: AyrisApp) -> TriggerDispatcher:
     registry.set_confirmation(
         ConfirmationManager(
             lambda: app.settings.privacy,
+            files=lambda: app.settings.actions.files,
             action=lambda name: registry.get(name) if registry.has(name) else None,
             pin=PinManager(),
             dialog=windows_dialog_prompt,

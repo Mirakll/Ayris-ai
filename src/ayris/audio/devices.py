@@ -20,19 +20,26 @@ no sound card at all.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import re
+import struct
 import sys
 import threading
+import uuid
+import weakref
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, ExitStack, suppress
+from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Any, Final, Protocol
+from typing import Any, ClassVar, Final, Protocol
 
 from ayris.audio.clock import CaptureClock, LegacyWasapiCaptureClock
 from ayris.core.errors import AudioError
 
 __all__ = [
+    "UNSCANNED_DEVICE_INDEX",
     "AudioBackend",
     "AudioDevice",
     "AudioStream",
@@ -53,7 +60,13 @@ __all__ = [
     "diff_devices",
     "find_device",
     "list_devices",
+    "list_live_devices",
+    "merge_live_wasapi_devices",
+    "register_portaudio_owner",
+    "rescan_portaudio",
     "resolve_device",
+    "resolve_live_device",
+    "resolve_playback_device",
 ]
 
 _log = logging.getLogger(__name__)
@@ -127,6 +140,8 @@ class RawDevice:
     default_sample_rate: float = 44100.0
     default_input: bool = False
     default_output: bool = False
+    host_default_input: bool = False
+    host_default_output: bool = False
 
     def channels(self, direction: DeviceDirection) -> int:
         """Channel count for ``direction``."""
@@ -139,6 +154,12 @@ class RawDevice:
         if direction is DeviceDirection.INPUT:
             return self.default_input
         return self.default_output
+
+    def is_host_default(self, direction: DeviceDirection) -> bool:
+        """Whether this is the default endpoint for its host API."""
+        if direction is DeviceDirection.INPUT:
+            return self.host_default_input
+        return self.host_default_output
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,9 +314,9 @@ class DeviceEnumerator(Protocol):
         """Re-scan the hardware.
 
         PortAudio caches the device list at initialisation, so newly plugged
-        devices stay invisible until this is called.  It tears the library down
-        and back up, which kills open streams - only legal while this backend
-        has no stream open.
+        devices can stay invisible until this is called. Reinitialisation
+        invalidates all open PortAudio streams in the process, including streams
+        from other backend instances.
         """
 
 
@@ -403,9 +424,180 @@ def _normalise(text: str) -> str:
 # ---------------------------------------------------------------- enumeration
 
 
+#: Sentinel PortAudio index for a live Windows endpoint discovered via Core Audio
+#: that is not yet in PortAudio's cached device table. Opening it triggers a
+#: coordinated PortAudio rescan to obtain a real index.
+UNSCANNED_DEVICE_INDEX: Final = -1
+
+_WINDOWS_WASAPI_HOST_API: Final = "Windows WASAPI"
+
+_RESCAN_LOCK: Final = threading.Lock()
+_OWNERS_LOCK: Final = threading.Lock()
+_PORTAUDIO_OWNERS: dict[
+    int, tuple[weakref.ref[Any], Callable[[], AbstractContextManager[bool]]]
+] = {}
+_NEXT_OWNER_ID = 0
+
+
+def _build_device_list(
+    raw_entries: Sequence[RawDevice],
+    direction: DeviceDirection,
+    *,
+    raw: bool = False,
+) -> tuple[AudioDevice, ...]:
+    devices: list[AudioDevice] = []
+    seen: dict[str, int] = {}
+    for entry in raw_entries:
+        channels = entry.channels(direction)
+        if channels <= 0 or (raw and "wasapi" not in entry.host_api.casefold()):
+            continue
+        base = device_id(entry.name, entry.host_api, direction)
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        is_default = entry.is_host_default(direction) if raw else entry.is_default(direction)
+        devices.append(
+            AudioDevice(
+                id=base if count == 1 else f"{base}#{count}",
+                name=clean_device_name(entry.name),
+                direction=direction,
+                index=entry.index,
+                host_api=entry.host_api,
+                channels=channels,
+                default_sample_rate=entry.default_sample_rate,
+                is_default=is_default,
+            )
+        )
+    return tuple(devices)
+
+
+def _is_wasapi_host(host_api: str) -> bool:
+    return "wasapi" in host_api.casefold()
+
+
+def merge_live_wasapi_devices(
+    portaudio_devices: Sequence[RawDevice],
+    live_endpoints: Sequence[RawDevice],
+) -> tuple[RawDevice, ...]:
+    """Reconcile PortAudio's cached device list with live active Windows WASAPI endpoints.
+
+    Newly connected Bluetooth / USB devices appear immediately (with
+    :data:`UNSCANNED_DEVICE_INDEX`), disconnected WASAPI entries disappear, and
+    already-known WASAPI devices retain their real PortAudio index while
+    picking up fresh default-endpoint flags. Non-WASAPI host APIs are left
+    intact so existing callers outside WASAPI RAW mode keep working.
+    """
+    existing_in: dict[str, deque[RawDevice]] = defaultdict(deque)
+    existing_out: dict[str, deque[RawDevice]] = defaultdict(deque)
+    non_wasapi: list[RawDevice] = []
+
+    for entry in portaudio_devices:
+        if not _is_wasapi_host(entry.host_api):
+            non_wasapi.append(entry)
+            continue
+        if entry.max_input_channels > 0:
+            key = device_id(entry.name, entry.host_api, DeviceDirection.INPUT)
+            existing_in[key].append(entry)
+        if entry.max_output_channels > 0:
+            key = device_id(entry.name, entry.host_api, DeviceDirection.OUTPUT)
+            existing_out[key].append(entry)
+
+    live_default_in = next(
+        (
+            device_id(ep.name, ep.host_api, DeviceDirection.INPUT)
+            for ep in live_endpoints
+            if ep.max_input_channels > 0 and (ep.host_default_input or ep.default_input)
+        ),
+        None,
+    )
+    live_default_out = next(
+        (
+            device_id(ep.name, ep.host_api, DeviceDirection.OUTPUT)
+            for ep in live_endpoints
+            if ep.max_output_channels > 0 and (ep.host_default_output or ep.default_output)
+        ),
+        None,
+    )
+    has_non_wasapi_default_in = any(
+        entry.default_input and entry.max_input_channels > 0 for entry in non_wasapi
+    )
+    has_non_wasapi_default_out = any(
+        entry.default_output and entry.max_output_channels > 0 for entry in non_wasapi
+    )
+    live_default_in_in_pa = live_default_in in existing_in if live_default_in else True
+    live_default_out_in_pa = live_default_out in existing_out if live_default_out else True
+
+    merged: list[RawDevice] = []
+    for entry in non_wasapi:
+        clear_in = entry.default_input and not live_default_in_in_pa
+        clear_out = entry.default_output and not live_default_out_in_pa
+        if clear_in or clear_out:
+            merged.append(
+                replace(
+                    entry,
+                    default_input=False if clear_in else entry.default_input,
+                    default_output=False if clear_out else entry.default_output,
+                )
+            )
+        else:
+            merged.append(entry)
+
+    for endpoint in live_endpoints:
+        if endpoint.max_output_channels > 0:
+            key = device_id(endpoint.name, endpoint.host_api, DeviceDirection.OUTPUT)
+            is_def = bool(endpoint.host_default_output or endpoint.default_output)
+            mark_global_def = is_def and (
+                not has_non_wasapi_default_out or not live_default_out_in_pa
+            )
+            if existing_out[key]:
+                cached = existing_out[key].popleft()
+                merged.append(
+                    replace(
+                        cached,
+                        default_output=mark_global_def or cached.default_output,
+                        host_default_output=is_def,
+                    )
+                )
+            else:
+                merged.append(
+                    replace(
+                        endpoint,
+                        index=UNSCANNED_DEVICE_INDEX,
+                        default_output=mark_global_def,
+                        host_default_output=is_def,
+                    )
+                )
+        if endpoint.max_input_channels > 0:
+            key = device_id(endpoint.name, endpoint.host_api, DeviceDirection.INPUT)
+            is_def = bool(endpoint.host_default_input or endpoint.default_input)
+            mark_global_def = is_def and (
+                not has_non_wasapi_default_in or not live_default_in_in_pa
+            )
+            if existing_in[key]:
+                cached = existing_in[key].popleft()
+                merged.append(
+                    replace(
+                        cached,
+                        default_input=mark_global_def or cached.default_input,
+                        host_default_input=is_def,
+                    )
+                )
+            else:
+                merged.append(
+                    replace(
+                        endpoint,
+                        index=UNSCANNED_DEVICE_INDEX,
+                        default_input=mark_global_def,
+                        host_default_input=is_def,
+                    )
+                )
+    return tuple(merged)
+
+
 def list_devices(
     backend: DeviceEnumerator,
     direction: DeviceDirection = DeviceDirection.INPUT,
+    *,
+    raw: bool = False,
 ) -> tuple[AudioDevice, ...]:
     """Enumerate usable devices in one direction.
 
@@ -422,28 +614,258 @@ def list_devices(
         AudioError: If the backend cannot enumerate at all.  A machine with no
             devices is not an error - it returns an empty tuple.
     """
-    devices: list[AudioDevice] = []
-    seen: dict[str, int] = {}
-    for raw in backend.raw_devices():
-        channels = raw.channels(direction)
-        if channels <= 0:
-            continue
-        base = device_id(raw.name, raw.host_api, direction)
-        count = seen.get(base, 0) + 1
-        seen[base] = count
-        devices.append(
-            AudioDevice(
-                id=base if count == 1 else f"{base}#{count}",
-                name=clean_device_name(raw.name),
-                direction=direction,
-                index=raw.index,
-                host_api=raw.host_api,
-                channels=channels,
-                default_sample_rate=raw.default_sample_rate,
-                is_default=raw.is_default(direction),
+    return _build_device_list(backend.raw_devices(), direction, raw=raw)
+
+
+def list_live_devices(
+    backend: DeviceEnumerator,
+    direction: DeviceDirection = DeviceDirection.INPUT,
+    *,
+    raw: bool = False,
+) -> tuple[AudioDevice, ...]:
+    """Enumerate live active devices without reinitialising PortAudio.
+
+    On Windows with :class:`SoundDeviceBackend`, queries Core Audio
+    (``IMMDeviceEnumerator``) so Bluetooth and USB devices plugged in after
+    startup appear immediately while open playback streams stay untouched.
+    """
+    live_fn = getattr(backend, "live_raw_devices", None)
+    entries = live_fn() if callable(live_fn) else backend.raw_devices()
+    return _build_device_list(entries, direction, raw=raw)
+
+
+def resolve_live_device(
+    backend: DeviceEnumerator,
+    spec: str = "",
+    *,
+    direction: DeviceDirection = DeviceDirection.INPUT,
+    fallback: bool = False,
+    raw: bool = False,
+) -> AudioDevice:
+    """Resolve ``spec`` against :func:`list_live_devices` without touching PortAudio streams."""
+    devices = list_live_devices(backend, direction, raw=raw)
+    if not devices:
+        if raw:
+            raise AudioError(
+                f"no WASAPI {direction.value} devices available",
+                user_message=f"Для эхокомпенсации нужно устройство {direction.role} WASAPI.",
             )
+        raise AudioError(
+            f"no {direction.value} devices available",
+            user_message=(
+                f"Не найдено ни одного устройства {direction.role}. {direction.missing_hint}"
+            ),
         )
-    return tuple(devices)
+    if not spec:
+        return next((device for device in devices if device.is_default), devices[0])
+    found = find_device(devices, spec)
+    if found is None and raw:
+        legacy = find_device(list_live_devices(backend, direction, raw=False), spec)
+        if legacy is not None:
+            found = find_device(devices, legacy.name)
+    if found is not None:
+        return found
+    if not fallback:
+        hint = (
+            "Выберите устройство WASAPI в настройках." if raw else "Выберите другое в настройках."
+        )
+        raise AudioError(
+            f"{direction.value} device {spec!r} not found",
+            user_message=f"Устройство {direction.role} «{spec}» не найдено. {hint}",
+        )
+    return next((device for device in devices if device.is_default), devices[0])
+
+
+def register_portaudio_owner(
+    owner: Any,
+    suspend: Callable[[], AbstractContextManager[bool]],
+) -> Callable[[], None]:
+    """Register a process-local PortAudio stream owner so rescans can pause it safely.
+
+    ``suspend`` must return a context manager that closes any open PortAudio
+    stream owned by ``owner`` and prevents new ones from opening until exit,
+    yielding ``True`` when the stream is released or ``False`` if it could not
+    be paused in time.
+    """
+    global _NEXT_OWNER_ID
+    ref = weakref.ref(owner)
+    with _OWNERS_LOCK:
+        _NEXT_OWNER_ID += 1
+        token = _NEXT_OWNER_ID
+        _PORTAUDIO_OWNERS[token] = (ref, suspend)
+
+    def unregister() -> None:
+        with _OWNERS_LOCK:
+            _PORTAUDIO_OWNERS.pop(token, None)
+
+    return unregister
+
+
+def rescan_portaudio(backend: DeviceEnumerator, *, exclude: Any = None) -> bool:
+    """Re-initialise PortAudio only after every other live stream owner in the process pauses.
+
+    Returns ``True`` if ``backend.refresh()`` ran, or ``False`` if an owner
+    could not release its stream in time (preserving active playback) or the
+    backend does not support rescanning.
+    """
+    refresh = getattr(backend, "refresh", None)
+    if not callable(refresh):
+        return False
+    with _RESCAN_LOCK:
+        with _OWNERS_LOCK:
+            dead: list[int] = []
+            suspends: list[Callable[[], AbstractContextManager[bool]]] = []
+            for token, (ref, suspend) in _PORTAUDIO_OWNERS.items():
+                target = ref()
+                if target is None:
+                    dead.append(token)
+                elif target is not exclude:
+                    suspends.append(suspend)
+            for token in dead:
+                _PORTAUDIO_OWNERS.pop(token, None)
+
+        with ExitStack() as stack:
+            for suspend in suspends:
+                try:
+                    paused = stack.enter_context(suspend())
+                except Exception as exc:
+                    _log.debug("portaudio rescan: не удалось приостановить поток: %s", str(exc))
+                    return False
+                if not paused:
+                    _log.debug("portaudio rescan: отложен, поток вывода занят")
+                    return False
+            refresh()
+            return True
+
+
+def _spec_device_name(spec: str) -> str:
+    """Extract the normalised device name part from an id or raw device spec."""
+    text = spec.strip()
+    if ":" in text:
+        parts = text.split(":", 2)
+        if len(parts) == 3 and parts[0].casefold() in ("input", "output"):
+            name = parts[2]
+            if "#" in name:
+                head, _, tail = name.rpartition("#")
+                if tail.isdigit():
+                    name = head
+            return _normalise(clean_device_name(name))
+    return _normalise(clean_device_name(text))
+
+
+def _find_cross_api_output(backend: DeviceEnumerator, spec: str) -> AudioDevice | None:
+    """Find a non-WASAPI PortAudio output matching ``spec`` (e.g. Bluetooth skipped by WASAPI)."""
+    target = _spec_device_name(spec)
+    if not target:
+        return None
+    candidates = [
+        device
+        for device in list_devices(backend, DeviceDirection.OUTPUT, raw=False)
+        if device.index >= 0
+    ]
+    # Exact normalised name match first, preferring DirectSound over MME.
+    exact = [device for device in candidates if _normalise(device.name) == target]
+    if exact:
+        exact.sort(key=lambda dev: (0 if "directsound" in dev.host_api.casefold() else 1))
+        return exact[0]
+    # MME truncates long device names (common on Bluetooth headsets) at 31 characters.
+    prefix = [
+        device
+        for device in candidates
+        if len(device.name) >= 28 and target.startswith(_normalise(device.name))
+    ]
+    if prefix:
+        return prefix[0]
+    return None
+
+
+def _default_output_stale(backend: DeviceEnumerator, *, raw: bool) -> bool:
+    """Whether the live Windows default output differs from PortAudio's cached default."""
+    live_fn = getattr(backend, "live_raw_devices", None)
+    if not callable(live_fn):
+        return False
+    try:
+        live_outputs = _build_device_list(live_fn(), DeviceDirection.OUTPUT, raw=raw)
+        cached_outputs = list_devices(backend, DeviceDirection.OUTPUT, raw=raw)
+    except AudioError:
+        return False
+    live_default = next((device for device in live_outputs if device.is_default), None)
+    if live_default is None:
+        return False
+    if live_default.index < 0:
+        return True
+    cached_default = next((device for device in cached_outputs if device.is_default), None)
+    return cached_default is not None and cached_default.id != live_default.id
+
+
+def resolve_playback_device(
+    backend: DeviceEnumerator,
+    spec: str = "",
+    *,
+    fallback: bool = False,
+    raw: bool = False,
+    owner: Any = None,
+) -> tuple[AudioDevice, bool]:
+    """Resolve an output device for playback, safely rescanning PortAudio on hot-plug.
+
+    Returns ``(device, effective_raw)``. If a newly connected Bluetooth / USB
+    device is missing from PortAudio's startup cache — or if the system default
+    moved to a newly plugged device — PortAudio is rescanned once after pausing
+    other stream owners. If ``raw=True`` cannot locate an explicitly selected
+    device in PortAudio's WASAPI list even after rescan, falls back to a
+    matching DirectSound/MME device with ``effective_raw=False`` so audio still
+    plays while AEC stays honestly unverified.
+    """
+    if not spec and _default_output_stale(backend, raw=raw):
+        rescan_portaudio(backend, exclude=owner)
+    try:
+        return (
+            resolve_device(
+                backend,
+                spec,
+                direction=DeviceDirection.OUTPUT,
+                fallback=False,
+                raw=raw,
+            ),
+            raw,
+        )
+    except AudioError:
+        pass
+
+    rescan_portaudio(backend, exclude=owner)
+    try:
+        return (
+            resolve_device(
+                backend,
+                spec,
+                direction=DeviceDirection.OUTPUT,
+                fallback=False,
+                raw=raw,
+            ),
+            raw,
+        )
+    except AudioError:
+        if spec and raw:
+            cross_api = _find_cross_api_output(backend, spec)
+            if cross_api is not None:
+                _log.info(
+                    "устройство вывода %r не найдено в WASAPI, использую %s без RAW",
+                    spec,
+                    cross_api.label,
+                )
+                return cross_api, False
+        if not fallback:
+            raise
+    return (
+        resolve_device(
+            backend,
+            spec,
+            direction=DeviceDirection.OUTPUT,
+            fallback=True,
+            raw=raw,
+        ),
+        raw,
+    )
 
 
 def default_device(
@@ -471,6 +893,7 @@ def resolve_device(
     *,
     direction: DeviceDirection = DeviceDirection.INPUT,
     fallback: bool = False,
+    raw: bool = False,
 ) -> AudioDevice:
     """Pick the device to open.
 
@@ -484,13 +907,19 @@ def resolve_device(
             in the settings cannot leave the user without a microphone; hot-plug
             handling leaves it off, because there the point is to notice that
             the device is gone.
+        raw: Resolve to a WASAPI endpoint when the stream needs RAW mode.
 
     Raises:
         AudioError: If there are no devices at all, or ``spec`` does not match
             any of them and ``fallback`` is off.
     """
-    devices = list_devices(backend, direction)
+    devices = list_devices(backend, direction, raw=raw)
     if not devices:
+        if raw:
+            raise AudioError(
+                f"no WASAPI {direction.value} devices available",
+                user_message=f"Для эхокомпенсации нужно устройство {direction.role} WASAPI.",
+            )
         raise AudioError(
             f"no {direction.value} devices available",
             user_message=(
@@ -500,13 +929,19 @@ def resolve_device(
     if not spec:
         return next((device for device in devices if device.is_default), devices[0])
     found = find_device(devices, spec)
+    if found is None and raw:
+        legacy = find_device(list_devices(backend, direction), spec)
+        if legacy is not None:
+            found = find_device(devices, legacy.name)
     if found is not None:
         return found
     if not fallback:
+        hint = (
+            "Выберите устройство WASAPI в настройках." if raw else "Выберите другое в настройках."
+        )
         raise AudioError(
             f"{direction.value} device {spec!r} not found",
-            user_message=f"Устройство {direction.role} «{spec}» не найдено. "
-            "Выберите другое в настройках.",
+            user_message=f"Устройство {direction.role} «{spec}» не найдено. {hint}",
         )
     chosen = next((device for device in devices if device.is_default), devices[0])
     _log.warning(
@@ -809,6 +1244,7 @@ class SoundDeviceBackend:
             api_name = ""
             if 0 <= api_index < len(host_apis):
                 api_name = str(host_apis[api_index].get("name", ""))
+            host = host_apis[api_index] if api_name else {}
             if _is_unusable_host_api(api_name):
                 # WDM-KS variants cannot be opened the way Ayris captures; skip
                 # them so a stale one cannot be picked and wedge capture.
@@ -823,9 +1259,31 @@ class SoundDeviceBackend:
                     default_sample_rate=float(entry.get("default_samplerate", 44100.0)),
                     default_input=index == default_in,
                     default_output=index == default_out,
+                    host_default_input=index == host.get("default_input_device"),
+                    host_default_output=index == host.get("default_output_device"),
                 )
             )
         return tuple(devices)
+
+    def live_raw_devices(self) -> Sequence[RawDevice]:
+        """Enumerate devices merged with live Windows Core Audio endpoints.
+
+        Never calls :meth:`refresh`, so active PortAudio streams stay intact.
+        Falls back to :meth:`raw_devices` on non-Windows platforms, when
+        ``raw_devices`` or ``sounddevice`` is mocked in tests, or if Core Audio
+        cannot be reached.
+        """
+        cached = self.raw_devices()
+        if sys.platform != "win32":
+            return cached
+        if type(self).raw_devices is not SoundDeviceBackend.raw_devices:
+            return cached
+        if self._module is None or not hasattr(self._module, "__file__"):
+            return cached
+        live = _query_windows_wasapi_endpoints()
+        if live is None:
+            return cached
+        return merge_live_wasapi_devices(cached, live)
 
     def refresh(self) -> None:
         """Re-initialise PortAudio so hot-plugged devices become visible."""
@@ -981,3 +1439,276 @@ class SoundDeviceBackend:
         except Exception as exc:  # raises when no device exists at all
             _log.debug("no default audio device: %s", exc)
             return -1, -1
+
+
+# ------------------------------------------------ live Windows WASAPI queries
+
+
+class _ComGuid(ctypes.Structure):
+    _fields_: ClassVar[list[tuple[str, Any]]] = [
+        ("data1", ctypes.c_uint32),
+        ("data2", ctypes.c_uint16),
+        ("data3", ctypes.c_uint16),
+        ("data4", ctypes.c_ubyte * 8),
+    ]
+
+    @classmethod
+    def parse(cls, value: str) -> _ComGuid:
+        return cls.from_buffer_copy(uuid.UUID(value).bytes_le)
+
+
+class _PropertyKey(ctypes.Structure):
+    _fields_: ClassVar[list[tuple[str, Any]]] = [
+        ("fmtid", _ComGuid),
+        ("pid", ctypes.c_uint32),
+    ]
+
+
+class _PropBlob(ctypes.Structure):
+    _fields_: ClassVar[list[tuple[str, Any]]] = [
+        ("cbSize", ctypes.c_uint32),
+        ("pBlobData", ctypes.c_void_p),
+    ]
+
+
+class _PropVariantUnion(ctypes.Union):
+    _fields_: ClassVar[list[tuple[str, Any]]] = [
+        ("pwszVal", ctypes.c_void_p),
+        ("blob", _PropBlob),
+        ("pad", ctypes.c_ubyte * 16),
+    ]
+
+
+class _PropVariant(ctypes.Structure):
+    _fields_: ClassVar[list[tuple[str, Any]]] = [
+        ("vt", ctypes.c_uint16),
+        ("r1", ctypes.c_uint16),
+        ("r2", ctypes.c_uint16),
+        ("r3", ctypes.c_uint16),
+        ("val", _PropVariantUnion),
+    ]
+
+
+_CLSID_MM_DEVICE_ENUMERATOR: Final = _ComGuid.parse("bcde0395-e52f-467c-8e3d-c4579291692e")
+_IID_IMM_DEVICE_ENUMERATOR: Final = _ComGuid.parse("a95664d2-9614-4f35-a746-de8db63617e6")
+_PKEY_DEVICE_FRIENDLY_NAME: Final = _PropertyKey(
+    _ComGuid.parse("a45c254e-df1c-4efd-8020-67d146a850e0"), 14
+)
+_PKEY_AUDIO_ENGINE_DEVICE_FORMAT: Final = _PropertyKey(
+    _ComGuid.parse("f19f064d-082c-4e27-bc73-6882a1bb8e4c"), 0
+)
+_DEVICE_STATE_ACTIVE: Final = 1
+_CLSCTX_ALL: Final = 23
+_RPC_E_CHANGED_MODE: Final = 0x80010106
+_VT_LPWSTR: Final = 31
+_VT_BLOB: Final = 65
+
+
+def _com_call(pointer: ctypes.c_void_p, slot: int, *argtypes: Any) -> Any:
+    if not pointer.value:
+        raise RuntimeError("COM interface missing")
+    table = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    prototype = ctypes.WINFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, *argtypes)
+    return prototype(table[slot])
+
+
+def _com_release(pointer: ctypes.c_void_p) -> None:
+    if pointer.value:
+        _com_call(pointer, 2)(pointer)
+        pointer.value = None
+
+
+def _ole32() -> Any:
+    library = ctypes.WinDLL("ole32")
+    library.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    library.CoInitializeEx.restype = ctypes.c_int32
+    library.CoUninitialize.argtypes = []
+    library.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    library.CoTaskMemFree.restype = None
+    library.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_ComGuid),
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(_ComGuid),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.CoCreateInstance.restype = ctypes.c_int32
+    library.PropVariantClear.argtypes = [ctypes.POINTER(_PropVariant)]
+    library.PropVariantClear.restype = ctypes.c_int32
+    return library
+
+
+def _com_endpoint_id(device: ctypes.c_void_p, ole: Any) -> str:
+    raw_id = ctypes.c_void_p()
+    hr = _com_call(device, 5, ctypes.POINTER(ctypes.c_void_p))(device, ctypes.byref(raw_id))
+    if hr < 0 or not raw_id.value:
+        return ""
+    try:
+        return ctypes.wstring_at(raw_id.value)
+    finally:
+        ole.CoTaskMemFree(raw_id)
+
+
+def _com_default_endpoint_id(enumerator: ctypes.c_void_p, ole: Any, flow: int) -> str:
+    # PortAudio WASAPI uses eConsole (0); fall back to eMultimedia (1).
+    for role in (0, 1):
+        endpoint = ctypes.c_void_p()
+        hr = _com_call(
+            enumerator,
+            4,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(enumerator, flow, role, ctypes.byref(endpoint))
+        if hr >= 0 and endpoint.value:
+            try:
+                endpoint_id = _com_endpoint_id(endpoint, ole)
+                if endpoint_id:
+                    return endpoint_id
+            finally:
+                _com_release(endpoint)
+    return ""
+
+
+def _com_read_endpoint_props(
+    device: ctypes.c_void_p, ole: Any, *, is_output: bool
+) -> tuple[str, int, float]:
+    name = ""
+    channels = 2 if is_output else 1
+    sample_rate = 48000.0
+    store = ctypes.c_void_p()
+    hr = _com_call(device, 4, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))(
+        device, 0, ctypes.byref(store)
+    )
+    if hr < 0 or not store.value:
+        return name, channels, sample_rate
+    try:
+        name_pv = _PropVariant()
+        hr_name = _com_call(store, 5, ctypes.POINTER(_PropertyKey), ctypes.POINTER(_PropVariant))(
+            store, ctypes.byref(_PKEY_DEVICE_FRIENDLY_NAME), ctypes.byref(name_pv)
+        )
+        if hr_name >= 0:
+            try:
+                if name_pv.vt == _VT_LPWSTR and name_pv.val.pwszVal:
+                    name = ctypes.wstring_at(name_pv.val.pwszVal)
+            finally:
+                ole.PropVariantClear(ctypes.byref(name_pv))
+
+        fmt_pv = _PropVariant()
+        hr_fmt = _com_call(store, 5, ctypes.POINTER(_PropertyKey), ctypes.POINTER(_PropVariant))(
+            store, ctypes.byref(_PKEY_AUDIO_ENGINE_DEVICE_FORMAT), ctypes.byref(fmt_pv)
+        )
+        if hr_fmt >= 0:
+            try:
+                if (
+                    fmt_pv.vt == _VT_BLOB
+                    and fmt_pv.val.blob.cbSize >= 8
+                    and fmt_pv.val.blob.pBlobData
+                ):
+                    raw_fmt = ctypes.string_at(fmt_pv.val.blob.pBlobData, 8)
+                    _tag, n_channels, n_rate = struct.unpack("<HHI", raw_fmt)
+                    if n_channels > 0:
+                        channels = int(n_channels)
+                    if n_rate > 0:
+                        sample_rate = float(n_rate)
+            finally:
+                ole.PropVariantClear(ctypes.byref(fmt_pv))
+    finally:
+        _com_release(store)
+    return name, channels, sample_rate
+
+
+def _query_windows_wasapi_endpoints() -> tuple[RawDevice, ...] | None:
+    """Query active Windows Core Audio endpoints directly without touching PortAudio.
+
+    Every COM pointer and ``PROPVARIANT`` is released on the calling thread
+    before ``CoUninitialize``. Returns ``None`` outside Windows or if COM fails.
+    """
+    if sys.platform != "win32":
+        return None
+    ole = None
+    initialized = False
+    enumerator = ctypes.c_void_p()
+    try:
+        ole = _ole32()
+        hr_init = int(ole.CoInitializeEx(None, 0))
+        if (hr_init & 0xFFFFFFFF) != _RPC_E_CHANGED_MODE:
+            if hr_init < 0:
+                return None
+            initialized = True
+        hr_create = int(
+            ole.CoCreateInstance(
+                ctypes.byref(_CLSID_MM_DEVICE_ENUMERATOR),
+                None,
+                _CLSCTX_ALL,
+                ctypes.byref(_IID_IMM_DEVICE_ENUMERATOR),
+                ctypes.byref(enumerator),
+            )
+        )
+        if hr_create < 0 or not enumerator.value:
+            return None
+
+        results: list[RawDevice] = []
+        for flow, is_output in ((0, True), (1, False)):
+            default_id = _com_default_endpoint_id(enumerator, ole, flow)
+            collection = ctypes.c_void_p()
+            hr_enum = _com_call(
+                enumerator,
+                3,
+                ctypes.c_int,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(enumerator, flow, _DEVICE_STATE_ACTIVE, ctypes.byref(collection))
+            if hr_enum < 0 or not collection.value:
+                continue
+            try:
+                count = ctypes.c_uint32()
+                hr_count = _com_call(collection, 3, ctypes.POINTER(ctypes.c_uint32))(
+                    collection, ctypes.byref(count)
+                )
+                if hr_count < 0:
+                    continue
+                for idx in range(count.value):
+                    endpoint = ctypes.c_void_p()
+                    hr_item = _com_call(
+                        collection, 4, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+                    )(collection, idx, ctypes.byref(endpoint))
+                    if hr_item < 0 or not endpoint.value:
+                        continue
+                    try:
+                        endpoint_id = _com_endpoint_id(endpoint, ole)
+                        name, channels, sample_rate = _com_read_endpoint_props(
+                            endpoint, ole, is_output=is_output
+                        )
+                        if not name:
+                            continue
+                        is_default = bool(endpoint_id and endpoint_id == default_id)
+                        results.append(
+                            RawDevice(
+                                index=UNSCANNED_DEVICE_INDEX,
+                                name=name,
+                                host_api=_WINDOWS_WASAPI_HOST_API,
+                                max_input_channels=0 if is_output else channels,
+                                max_output_channels=channels if is_output else 0,
+                                default_sample_rate=sample_rate,
+                                default_input=False if is_output else is_default,
+                                default_output=is_default if is_output else False,
+                                host_default_input=False if is_output else is_default,
+                                host_default_output=is_default if is_output else False,
+                            )
+                        )
+                    finally:
+                        _com_release(endpoint)
+            finally:
+                _com_release(collection)
+        return tuple(results)
+    except Exception as exc:
+        # Never pass exc object itself to logger: traceback locals may hold COM refs.
+        _log.debug("live WASAPI enumeration unavailable: %s", str(exc))
+        return None
+    finally:
+        with suppress(Exception):
+            _com_release(enumerator)
+        if initialized and ole is not None:
+            with suppress(Exception):
+                ole.CoUninitialize()

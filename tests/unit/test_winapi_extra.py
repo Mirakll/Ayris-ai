@@ -151,6 +151,132 @@ class TestDataclasses:
 # --------------------------------------------------------------------------- #
 
 
+class TestWindowEnumerationFallback:
+    @pytest.fixture(autouse=True)
+    def isolate_input_desktop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(winapi, "ensure_input_desktop", lambda: None)
+
+    def test_empty_success_is_not_an_error(self, api: FakeWinApi) -> None:
+        api.stub("user32.EnumWindows", result=True)
+        assert winapi.enum_windows() == []
+
+    def test_partial_result_is_preserved(self, api: FakeWinApi) -> None:
+        def sweep(callback: object, _param: object) -> bool:
+            callback(0x3210, None)  # type: ignore[operator]
+            return False
+
+        api.stub("user32.EnumWindows", side_effect=sweep)
+        fallback = api.stub("user32.EnumDesktopWindows")
+        assert winapi.enum_windows() == [0x3210]
+        assert fallback.calls == []
+
+    @pytest.mark.parametrize("primary_succeeded", [False, True])
+    @pytest.mark.parametrize("windows", [(), (0x3210, 0x6540)])
+    def test_successful_fallback(
+        self, api: FakeWinApi, primary_succeeded: bool, windows: tuple[int, ...]
+    ) -> None:
+        def sweep(_desktop: object, callback: object, _param: object) -> bool:
+            for hwnd in windows:
+                callback(hwnd, None)  # type: ignore[operator]
+            return True
+
+        api.stub("user32.EnumWindows", result=primary_succeeded)
+        api.stub("user32.OpenInputDesktop", result=0x42)
+        api.stub("user32.EnumDesktopWindows", side_effect=sweep)
+        close = api.stub("user32.CloseDesktop", result=True)
+
+        assert winapi.enum_windows() == list(windows)
+        assert close.calls == [(0x42,)]
+
+    @pytest.mark.parametrize("primary_succeeded", [False, True])
+    def test_fallback_error_is_saved_before_close(
+        self, api: FakeWinApi, monkeypatch: pytest.MonkeyPatch, primary_succeeded: bool
+    ) -> None:
+        error_code = 0
+        monkeypatch.setattr(winapi.ctypes, "GetLastError", lambda: error_code)
+
+        def fail(_desktop: object, _callback: object, _param: object) -> bool:
+            nonlocal error_code
+            error_code = 5
+            return False
+
+        def close_desktop(_desktop: object) -> bool:
+            nonlocal error_code
+            error_code = 6
+            return True
+
+        api.stub("user32.EnumWindows", result=primary_succeeded)
+        api.stub("user32.OpenInputDesktop", result=0x42)
+        api.stub("user32.EnumDesktopWindows", side_effect=fail)
+        close = api.stub("user32.CloseDesktop", side_effect=close_desktop)
+
+        with pytest.raises(winapi.WinApiError, match="EnumDesktopWindows") as exc:
+            winapi.enum_windows()
+        assert exc.value.code == 5
+        assert close.calls == [(0x42,)]
+
+    def test_desktop_is_closed_on_exception(self, api: FakeWinApi) -> None:
+        def fail(_desktop: object, _callback: object, _param: object) -> bool:
+            raise OSError("enumeration failed")
+
+        api.stub("user32.EnumWindows", result=True)
+        api.stub("user32.OpenInputDesktop", result=0x42)
+        api.stub("user32.EnumDesktopWindows", side_effect=fail)
+        close = api.stub("user32.CloseDesktop", result=True)
+
+        with pytest.raises(OSError, match="enumeration failed"):
+            winapi.enum_windows()
+        assert close.calls == [(0x42,)]
+
+    def test_default_desktop_is_tried_when_input_desktop_is_unavailable(
+        self, api: FakeWinApi
+    ) -> None:
+        api.stub("user32.EnumWindows", result=True)
+        api.stub("user32.OpenInputDesktop", result=0)
+        default_desktop = api.stub("user32.OpenDesktopW", result=0x42)
+        api.stub("user32.EnumDesktopWindows", result=True)
+        close = api.stub("user32.CloseDesktop", result=True)
+
+        assert winapi.enum_windows() == []
+        assert default_desktop.calls == [("default", 0, False, 0x01FF)]
+        assert close.calls == [(0x42,)]
+
+    @pytest.mark.parametrize("missing", ["EnumDesktopWindows", "CloseDesktop"])
+    def test_unavailable_fallback_does_not_open_a_desktop(
+        self, api: FakeWinApi, missing: str
+    ) -> None:
+        api.stub("user32.EnumWindows", result=False)
+        api.absent(f"user32.{missing}")
+        input_desktop = api.stub("user32.OpenInputDesktop", result=0x42)
+        default_desktop = api.stub("user32.OpenDesktopW", result=0x43)
+
+        with pytest.raises(winapi.WinApiError, match="EnumWindows"):
+            winapi.enum_windows()
+        assert input_desktop.calls == []
+        assert default_desktop.calls == []
+
+    def test_original_error_is_preserved_when_no_desktop_can_be_opened(
+        self, api: FakeWinApi, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        error_code = 5
+        monkeypatch.setattr(winapi.ctypes, "GetLastError", lambda: error_code)
+
+        def fail_to_open(_flags: object, _inherit: object, _access: object) -> int:
+            nonlocal error_code
+            error_code = 6
+            return 0
+
+        api.stub("user32.EnumWindows", result=False)
+        api.stub("user32.OpenInputDesktop", side_effect=fail_to_open)
+        api.stub("user32.OpenDesktopW", result=0)
+        close = api.stub("user32.CloseDesktop")
+
+        with pytest.raises(winapi.WinApiError, match="EnumWindows") as exc:
+            winapi.enum_windows()
+        assert exc.value.code == 5
+        assert close.calls == []
+
+
 class TestWindowProperties:
     def test_enum_windows_skips_null_and_collects(self, api: FakeWinApi) -> None:
         def sweep(callback: object, _param: object) -> bool:

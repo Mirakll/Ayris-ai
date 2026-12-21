@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator, Mapping
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from PySide6.QtWidgets import QApplication
@@ -811,11 +812,12 @@ def test_schedule_validation_without_model_is_noop(
 # ----------------------------------------------------------------------
 
 
-def test_test_button_disabled_without_runner(
+def test_validation_button_enabled_without_runner(
     app: QApplication, store: CommandTreeStore, theme: ThemeManager, catalog: BlockCatalog
 ) -> None:
     editor = _editor(store, theme, catalog)
-    assert editor._test_button.isEnabled() is False
+    assert editor._test_button.isEnabled()
+    assert editor._test_button.text() == "Проверить"
 
 
 def test_test_button_enabled_with_runner(
@@ -825,14 +827,15 @@ def test_test_button_enabled_with_runner(
     assert editor._test_button.isEnabled() is True
 
 
-def test_on_test_without_runner_is_noop(
+def test_on_test_without_runner_validates_without_saving(
     app: QApplication, store: CommandTreeStore, theme: ThemeManager, catalog: BlockCatalog
 ) -> None:
     editor = _editor(store, theme, catalog)  # раннера нет
     editor.load_command(_command_id(store, "Свет"))
     editor._status.setText("тихо")
-    editor._on_test()
-    assert editor._status.text() == "тихо"
+    with patch.object(CommandTreeStore, "save_command", side_effect=AssertionError("draft saved")):
+        editor._on_test()
+    assert editor._status.text() != "тихо"
 
 
 def test_on_test_without_model_is_noop(

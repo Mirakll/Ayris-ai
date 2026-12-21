@@ -25,11 +25,12 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 from ayris.core.app import AppOptions, AyrisApp
-from ayris.core.config import RestartScope
+from ayris.core.config import ConfigManager, RestartScope
 from ayris.core.events import EventBus
 from ayris.workers.manager import WorkerManager, _scope_handler
 from ayris.workers.registry import WorkerSpec
@@ -158,6 +159,29 @@ def test_unhandled_scope_stays_pending(rig: _Rig) -> None:
     # Чужая область не задела уже поднятые воркеры.
     assert rig.manager.is_ready("stt_echo")
     assert rig.manager.is_ready("tts_echo")
+
+
+def test_llm_restart_bootstraps_the_selected_connection(tmp_path: Path) -> None:
+    config = ConfigManager(tmp_path / "config.toml")
+    config.load()
+    config.apply(
+        {
+            "ai.provider": "custom",
+            "ai.model": "gpt://test-folder/aliceai-llm-flash/latest",
+            "ai.host": "https://llm.example/v1",
+            "ai.credential_ref": "sample",
+        }
+    )
+    manager = Mock(spec=WorkerManager)
+    observed = []
+    manager.restart_scope.side_effect = lambda _scope: observed.append(
+        manager.refresh_spec.call_args.args[1].params
+    )
+    _scope_handler(manager, RestartScope.LLM)(config.settings)
+    assert len(observed) == 1
+    params = observed[0]
+    assert params["provider"] == "custom" and params["credential_ref"] == "sample"
+    assert params["host"] == config.settings.ai.host and params["model"] == config.settings.ai.model
 
 
 def test_live_change_reaches_running_worker(

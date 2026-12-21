@@ -65,6 +65,7 @@ __all__ = [
     "TTS_REASON_CANCELLED",
     "TTS_REASON_COMPLETED",
     "TTS_REASON_ERROR",
+    "VOICE_STOP_REASON",
     "ActionFailed",
     "ActionFinished",
     "ActionStarted",
@@ -115,6 +116,7 @@ __all__ = [
     "OpenCommandRequested",
     "OverlayToggleRequested",
     "OverlayVisibilityRequested",
+    "PipelineRequestFinished",
     "PipelineStateChanged",
     "ProfileSwitchRequested",
     "PttPressed",
@@ -127,6 +129,7 @@ __all__ = [
     "TtsFinished",
     "TtsStarted",
     "Unsubscribe",
+    "VoiceStopDetected",
     "WakeToggleRequested",
     "WakeUp",
     "WakeWordDetected",
@@ -189,6 +192,7 @@ class WakeWordDetected(Event):
     engine: str = ""
     monotonic_ns: int = 0
     sample_position: int = 0
+    test: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +222,14 @@ class MusicCommandDetected(Event):
 
 
 @dataclass(frozen=True, slots=True)
+class VoiceStopDetected(Event):
+    """Проверенное отдельное «Стоп» в текущем контексте микрофона."""
+
+    generation: int
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
 class AudioInputReady(Event):
     """Capture has accepted a fresh frame after applying this input context."""
 
@@ -235,6 +247,8 @@ class AudioLevelChanged(Event):
     rms: float
     peak: float = 0.0
     is_speech: bool = False
+    gate_db: float | None = None
+    vad_db: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +323,20 @@ class CommandCompleted(Event):
     result: ExecutionResult = ExecutionResult.ERROR
     detail: str = ""
     error: str = ""
+    executed_actions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineRequestFinished(Event):
+    """Фактический результат одного запроса, включая результат его действия."""
+
+    text: str
+    result: ExecutionResult
+    action: str = ""
+    action_result: ExecutionResult | None = None
+    command_id: int | None = None
+    from_text: bool = False
+    executed_actions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -633,6 +661,9 @@ class AgentTurnFinished(Event):
     answer: str = ""
     stop_reason: str = ""
     request_id: str = ""
+
+
+VOICE_STOP_REASON: Final = "голосовой стоп"
 
 
 @dataclass(frozen=True, slots=True)

@@ -42,7 +42,7 @@ from ayris.core.repositories import (
     CleanupReport,
     Repositories,
 )
-from ayris.core.secrets import KNOWN_SLOTS, SecretsStore, get_secrets
+from ayris.core.secrets import KNOWN_SLOTS, SecretsStore, get_secrets, profile_credential_refs
 from ayris.gui.tabs.base import SettingsTab
 from ayris.gui.tabs.registry import register_tab
 from ayris.gui.theme import ThemeManager
@@ -476,18 +476,9 @@ class PrivacyTab(SettingsTab):
             self._status.show_message("Хранилище недоступно.", "error")
             return
         privacy = self._manager.settings.privacy
-        history_days = privacy.retention_history_days
-        history_limit = privacy.history_limit
-        clipboard_days = privacy.retention_clipboard_days
-        audit_days = privacy.retention_audit_days
 
         def work() -> object:
-            return repos.maintenance.apply_retention(
-                history_days=history_days,
-                history_limit=history_limit,
-                clipboard_days=clipboard_days,
-                audit_days=audit_days,
-            )
+            return repos.maintenance.apply_privacy_retention(privacy)
 
         def done(result: object) -> str:
             removed = int(result) if isinstance(result, int) else 0
@@ -746,7 +737,8 @@ class PrivacyTab(SettingsTab):
         if not store.is_available():
             layout.addWidget(QLabel("Хранилище ключей Windows недоступно."))
             return
-        stored = [status for status in store.statuses() if status.stored]
+        slots = profile_credential_refs(self._manager.settings)
+        stored = [status for status in store.statuses(slots) if status.stored]
         if not stored:
             empty = QLabel("Сохранённых ключей нет.")
             empty.setProperty("role", "secondary")
@@ -760,7 +752,7 @@ class PrivacyTab(SettingsTab):
         if not store.is_available():
             self._status.show_message("Хранилище ключей Windows недоступно.", "error")
             return
-        refs = store.stored_refs()
+        refs = store.stored_refs(profile_credential_refs(self._manager.settings))
         if not refs:
             self._status.show_message("Сохранённых ключей нет.", "info")
             return

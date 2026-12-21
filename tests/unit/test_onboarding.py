@@ -24,9 +24,10 @@ from ayris.actions.macros.serializer import load_document
 from ayris.actions.macros.validator import validate_command
 from ayris.actions.registry import ActionRegistry
 from ayris.core.config import ConfigManager
-from ayris.core.events import EventBus, IntentMatched
-from ayris.core.models import ModelRecord
+from ayris.core.events import EventBus, IntentMatched, PipelineRequestFinished, TranscriptReady
+from ayris.core.models import ExecutionResult, ModelRecord
 from ayris.core.paths import ModelKind
+from ayris.core.request_scope import RequestScope
 from ayris.gui.theme import ThemeManager
 from ayris.models.catalog import ModelCatalog
 from ayris.models.registry import DiskUsage, IntegrityReport, IntegrityStatus
@@ -40,6 +41,7 @@ from ayris.onboarding.steps.models import (
     reconcile_wake,
     resolve_wake_engine,
 )
+from ayris.onboarding.steps.permissions import PermissionsStep
 from ayris.onboarding.steps.profile import ProfileStep
 from ayris.onboarding.steps.theme import ThemeStep
 from ayris.onboarding.steps.tutorial import DEFAULT_TASKS, TutorialStep
@@ -57,7 +59,17 @@ _SHA = "0" * 64
 #: произвольных программ — ничего из этого учебные команды не делают.
 _FORBIDDEN_BLOCKS = {"PowerAction", "RunApp"}
 #: Полный набор ключей шагов в штатном порядке показа.
-_FULL_SEQUENCE = ["welcome", "theme", "mode", "audio", "models", "llm", "profile", "tutorial"]
+_FULL_SEQUENCE = [
+    "welcome",
+    "theme",
+    "mode",
+    "audio",
+    "models",
+    "llm",
+    "profile",
+    "tutorial",
+    "permissions",
+]
 
 _EXAMPLE_FILES = sorted(EXAMPLES_DIR.glob("*.ayris"))
 
@@ -150,6 +162,7 @@ class _FakeWorker:
         self._ready = ready
         self._sample_rate = sample_rate
         self._pcm = pcm
+        self._position = 0
         self.reads: list[float] = []
 
     def is_ready(self, name: str) -> bool:
@@ -159,10 +172,16 @@ class _FakeWorker:
         self, worker: str, method: str, params: dict[str, object] | None = None
     ) -> dict[str, object]:
         if method == "status":
-            return {"sample_rate": self._sample_rate}
+            return {
+                "sample_rate": self._sample_rate,
+                "running": self._ready,
+                "muted": False,
+                "position": self._position,
+            }
         if method == "read":
             self.reads.append(float((params or {}).get("ms", 0.0)))  # type: ignore[arg-type]
-            return {"pcm": self._pcm}
+            self._position += len(self._pcm) // 2
+            return {"pcm": self._pcm, "position": self._position}
         raise AssertionError(f"неожиданный вызов воркера: {method}")
 
 
@@ -309,8 +328,32 @@ def test_sequence_drops_models_without_backend(theme: ThemeManager, manager: Con
     steps = build_default_steps(_services(theme, manager, backend=None))
     keys = [step.key for step in steps]
     assert "models" not in keys
-    assert keys == ["welcome", "theme", "mode", "audio", "profile", "tutorial"]
+    assert keys == ["welcome", "theme", "mode", "audio", "profile", "tutorial", "permissions"]
     _teardown_steps(steps)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_file_permission_is_only_saved_on_apply(
+    theme: ThemeManager, manager: ConfigManager, allowed: bool
+) -> None:
+    step = PermissionsStep(theme, manager)
+    assert not step._consent.isChecked()
+    step._consent.setChecked(allowed)
+    assert not manager.settings.actions.files.allow_safe_without_confirmation
+    step.apply()
+    manager.load()
+    assert manager.settings.actions.files.allow_safe_without_confirmation is allowed
+    _teardown_steps([step])
+
+
+def test_leaving_permission_step_does_not_grant_access(
+    theme: ThemeManager, manager: ConfigManager
+) -> None:
+    step = PermissionsStep(theme, manager)
+    step._consent.setChecked(True)
+    _teardown_steps([step])
+    manager.load()
+    assert not manager.settings.actions.files.allow_safe_without_confirmation
 
 
 # ----------------------------------------------------------------------
@@ -573,13 +616,42 @@ def test_models_step_skips_already_installed(theme: ThemeManager, manager: Confi
     step.close()
 
 
-def test_tutorial_marks_done_on_matched(app: QApplication, theme: ThemeManager) -> None:
+def test_tutorial_counts_only_successful_matching_request(
+    app: QApplication, theme: ThemeManager
+) -> None:
     bus = EventBus()
     step = TutorialStep(theme, bus, None)
     step.activate()
     assert step.is_complete() is False
-    for _ in DEFAULT_TASKS:
+    for index, task in enumerate(DEFAULT_TASKS):
+        scope = RequestScope(session_id=f"task-{index}")
         bus.publish(IntentMatched(intent="проба"))
+        bus.publish(TranscriptReady(text=task.phrase, scope=scope))
+        for other_scope, result, action in (
+            (RequestScope(session_id="other"), ExecutionResult.OK, task.action),
+            (scope, ExecutionResult.ERROR, task.action),
+            (scope, None, ""),
+            (scope, ExecutionResult.OK, "MuteToggle"),
+        ):
+            bus.publish(
+                PipelineRequestFinished(
+                    text=task.phrase,
+                    result=ExecutionResult.OK,
+                    action=action,
+                    action_result=result,
+                    scope=other_scope,
+                )
+            )
+            assert step._index == index
+        bus.publish(
+            PipelineRequestFinished(
+                text=task.phrase,
+                result=ExecutionResult.OK,
+                action=task.action,
+                action_result=ExecutionResult.OK,
+                scope=scope,
+            )
+        )
     app.processEvents()
     assert step.is_complete() is True
     step.teardown()
@@ -591,6 +663,33 @@ def test_tutorial_check_by_text_submits_current_phrase(theme: ThemeManager) -> N
     step = TutorialStep(theme, None, calls.append)
     step._check_by_text()
     assert calls == [DEFAULT_TASKS[0].phrase]
+    step.teardown()
+    step.close()
+
+
+def test_tutorial_text_retries_have_separate_request_ids(theme: ThemeManager) -> None:
+    bus = EventBus()
+    requests: list[tuple[str, str]] = []
+    step = TutorialStep(
+        theme, bus, None, submit_probe=lambda text, key: requests.append((text, key))
+    )
+    step.activate()
+    step._check_by_text()
+    step._check_by_text()
+    first, second = requests
+    assert first[1] != second[1]
+    for index, (text, key) in enumerate(requests):
+        bus.publish(
+            PipelineRequestFinished(
+                text=text,
+                result=ExecutionResult.OK,
+                action=DEFAULT_TASKS[0].action,
+                action_result=ExecutionResult.OK,
+                from_text=True,
+                scope=RequestScope(session_id=key),
+            )
+        )
+        assert step._index == index
     step.teardown()
     step.close()
 

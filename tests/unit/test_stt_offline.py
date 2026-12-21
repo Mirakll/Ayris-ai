@@ -1638,6 +1638,69 @@ class TestWorkerAudio:
         assert reply["engine"] == "stub"
         assert reply["duration_ms"] == pytest.approx(1020.0, abs=1.0)
 
+    @pytest.mark.parametrize(
+        ("mode", "enabled", "local_only", "cloud_outcome", "actual"),
+        [
+            ("auto", False, False, "success", "stub"),
+            ("offline", True, False, "success", "stub"),
+            ("auto", True, True, "success", "stub"),
+            ("online", True, False, "success", "yandex"),
+            ("auto", True, False, "success", "yandex"),
+            ("auto", True, False, "error", "stub"),
+            ("auto", True, False, "empty", "stub"),
+            ("online", True, False, "empty", "yandex"),
+        ],
+    )
+    def test_cloud_recognition_is_opt_in_with_local_reserve(
+        self, worker, monkeypatch, mode, enabled, local_only, cloud_outcome, actual
+    ):
+        worker.context.params.update(mode=mode, cloud_enabled=enabled, online_provider="yandex")
+        calls = []
+
+        def cloud(audio: AudioBuffer) -> TranscriptResult:
+            calls.append(audio.pcm)
+            if cloud_outcome == "error":
+                raise SttError("cloud unavailable")
+            text = "открой браузер" if cloud_outcome == "success" else ""
+            return TranscriptResult(engine="yandex", text=text)
+
+        monkeypatch.setattr(worker, "_transcribe_cloud", cloud)
+        reply = transcribe(worker, wav("stt_command.wav"), local_only=local_only)
+        assert reply["engine"] == actual
+        assert bool(calls) == (mode != "offline" and enabled and not local_only)
+
+    def test_cloud_cancellation_never_runs_the_local_reserve(self, worker, monkeypatch):
+        from ayris.workers.protocol import WorkerCancelledError
+
+        worker.context.params.update(mode="auto", cloud_enabled=True)
+        cancelled = False
+
+        def cloud(_audio: AudioBuffer) -> TranscriptResult:
+            nonlocal cancelled
+            cancelled = True
+            raise SttError("cloud unavailable")
+
+        def check_cancelled() -> None:
+            if cancelled:
+                raise WorkerCancelledError("cancelled")
+
+        monkeypatch.setattr(worker, "_transcribe_cloud", cloud)
+        monkeypatch.setattr(worker.context, "check_cancelled", check_cancelled)
+        with pytest.raises(WorkerCancelledError, match="cancelled"):
+            transcribe(worker, wav("stt_command.wav"))
+        assert worker._engine is None
+
+    def test_cloud_failure_in_online_mode_is_reported(self, worker, monkeypatch):
+        worker.context.params.update(mode="online", cloud_enabled=True)
+
+        def cloud(_audio: AudioBuffer) -> TranscriptResult:
+            raise SttError("cloud unavailable")
+
+        monkeypatch.setattr(worker, "_transcribe_cloud", cloud)
+        with pytest.raises(SttError, match="cloud unavailable"):
+            transcribe(worker, wav("stt_command.wav"))
+        assert worker._engine is None
+
     def test_the_engine_is_handed_the_recognition_rate(self, worker: SttWorker):
         transcribe(worker, wav("stt_command.wav"))
         seen = engine_of(worker).seen[-1]

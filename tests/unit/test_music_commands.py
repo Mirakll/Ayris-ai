@@ -94,6 +94,26 @@ def test_repeated_partial_runs_only_once(engine):
     assert len(engine._verifier.audio) == 1
 
 
+def test_music_level_shortcut_checks_the_entire_spoken_number(engine):
+    phrase = "громкость музыки двадцать пять"
+    words = [
+        word(token, start=0.2 + i * 0.2, end=0.38 + i * 0.2)
+        for i, token in enumerate(phrase.split())
+    ]
+    engine._verifier.answer = {"result": words}
+    found = feed(engine, 2.0, words=words)
+    assert [d.phrase for d in found] == [phrase]
+
+
+@pytest.mark.parametrize("words", [("стоп",), ("стоп", "кадр"), ("слово", "стоп"), ("топ",)])
+def test_stop_requires_an_isolated_verified_word(engine, words):
+    verified = [word(text, start=0.2 + i * 0.4, end=0.6 + i * 0.4) for i, text in enumerate(words)]
+    engine._verifier.answer = {"result": verified}
+    start = 0.6 if words == ("слово", "стоп") else 0.2
+    found = feed(engine, 2.0, words=[word("стоп", start=start, end=start + 0.4)])
+    assert [d.phrase for d in found] == (["стоп"] if words == ("стоп",) else [])
+
+
 def test_next_sentence_can_repeat_the_same_shortcut(engine):
     first = feed(engine, 1.6, words=[word()])
     engine._verifier.answer = {"result": [word(start=1.8, end=2.2)]}

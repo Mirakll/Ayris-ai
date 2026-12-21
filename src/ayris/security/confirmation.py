@@ -14,7 +14,7 @@ from typing import Protocol, TypeVar
 
 from ayris.actions.base import Action
 from ayris.actions.registry import ConfirmationRequest, ConfirmationVerdict
-from ayris.core.config import PrivacyConfig
+from ayris.core.config import FilesActionsConfig, PrivacyConfig
 from ayris.security.hello import WindowsHello
 from ayris.security.pin import PinManager
 from ayris.security.policy import ConfirmationMethod, ConfirmationPolicy
@@ -38,6 +38,7 @@ class ConfirmationManager:
         privacy: PrivacyConfig | Callable[[], PrivacyConfig],
         *,
         action: Callable[[str], Action | None] | None = None,
+        files: FilesActionsConfig | Callable[[], FilesActionsConfig] | None = None,
         voice: VoicePrompt | None = None,
         pause_pipeline: Callable[[], AbstractContextManager[None]] | None = None,
         pin: PinManager | None = None,
@@ -47,6 +48,7 @@ class ConfirmationManager:
     ) -> None:
         self._privacy = privacy
         self._action = action
+        self._files = files
         self._voice = voice
         self._pause = pause_pipeline
         self._pin = pin
@@ -60,6 +62,14 @@ class ConfirmationManager:
         settings = self._settings()
         if not settings.require_confirmation:
             return ConfirmationVerdict.yes()
+        if (
+            request.action == "CloseApp"
+            and request.params.get("force") is False
+            and request.action not in settings.confirmation_actions
+        ):
+            return ConfirmationVerdict.yes()
+        if self._has_file_consent(request, settings):
+            return ConfirmationVerdict.yes()
         subject = self._action(request.action) if self._action is not None else None
         method = ConfirmationPolicy(settings).method_for(subject)
         return self._confirm(method, request, settings)
@@ -72,6 +82,22 @@ class ConfirmationManager:
         if callable(self._privacy):
             return self._privacy()
         return self._privacy
+
+    def _has_file_consent(self, request: ConfirmationRequest, privacy: PrivacyConfig) -> bool:
+        """Reuse an explicit, revocable grant for recoverable file operations."""
+        if request.action in privacy.confirmation_actions:
+            return False
+        source = self._files
+        settings = source() if callable(source) else source
+        if settings is None or not settings.allow_safe_without_confirmation:
+            return False
+        # Params are validated by the registry. Missing or unexpected values
+        # fail closed; allowlist/symlink checks still run inside the action.
+        if request.action == "DeleteFile":
+            return settings.delete_to_trash and request.params.get("permanent") is False
+        if request.action == "MoveFile":
+            return request.params.get("overwrite") is False
+        return False
 
     def _confirm(
         self, method: ConfirmationMethod, request: ConfirmationRequest, settings: PrivacyConfig

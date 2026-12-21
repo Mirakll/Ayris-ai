@@ -90,6 +90,13 @@ def import_sound(
     return ImportResult(target, duration, _peak_dbfs(values), warning)
 
 
+def load_sound(path: Path) -> AudioChunk:
+    """Read a sound file (WAV, MP3, OGG/Opus) and return signed 16-bit PCM AudioChunk."""
+    if path.suffix.lower() == ".wav":
+        return load_wav(path)
+    return _decode(path, None)
+
+
 def load_wav(path: Path) -> AudioChunk:
     """Read integer PCM WAV and convert its samples to signed 16-bit."""
     try:

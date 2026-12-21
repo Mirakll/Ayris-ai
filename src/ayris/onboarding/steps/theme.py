@@ -29,11 +29,20 @@ class ThemeStep(WizardStep):
             "Тёмная (фиолетовая)",
             "Оформление по умолчанию: глубокий фиолетовый фон, мягкий контраст.",
         ),
-        ("light", "Светлая", "Светлый фон — удобно в ярко освещённой комнате."),
+        (
+            "dark",
+            "Тёмная",
+            "Монохромное строгое оформление: угольно-серые тона, чистый белый контраст.",
+        ),
+        (
+            "light",
+            "Светлая",
+            "Светлое оформление для дневного времени.",
+        ),
         (
             "system",
             "Как в системе",
-            "Следовать светлой или тёмной теме Windows и переключаться автоматически.",
+            "Следовать системной теме Windows и переключаться автоматически.",
         ),
     )
 
@@ -85,12 +94,14 @@ class ThemeStep(WizardStep):
         return "dark_purple"
 
     def _set_live_mode(self, value: str) -> None:
-        if value == "light":
+        if value == "dark":
+            self._theme.set_mode("dark")
+        elif value == "light":
             self._theme.set_mode("light")
         elif value == "system":
             self._theme.set_mode("system")
         else:
-            self._theme.set_mode("dark")
+            self._theme.set_mode("dark_purple")
 
     def activate(self) -> None:
         # Каждый визит оценивается заново: применили на этом визите или нет.

@@ -65,6 +65,7 @@ def capability(
     voice_enabled: bool = True,
     muted: bool = False,
     diagnostic: bool = False,
+    allow_music: bool = False,
 ) -> dict[str, Any]:
     """Допуск проверяется и до candidate, и после независимой проверки имени."""
     reason = "ready"
@@ -73,7 +74,12 @@ def capability(
     if backend not in {"speexdsp-1.2.1", BACKEND}:
         reason, detail = "backend_unavailable", "backend AEC недоступен"
     elif backend == BACKEND and aec.get("route_problem") != "":
-        reason, detail = "route_unverified", "фактический RAW-тракт не подтверждён"
+        route_problem = aec.get("route_problem")
+        reason = "route_unverified"
+        detail = {
+            "capture_route_unverified": "не удалось подтвердить RAW-режим микрофона",
+            "render_route_unverified": "не удалось подтвердить RAW-режим воспроизведения",
+        }.get(str(route_problem), "фактический RAW-тракт не подтверждён")
     elif backend == "speexdsp-1.2.1" and aec.get("driver_aec") != "off":
         reason, detail = "driver_aec_not_off", "AEC драйвера не подтверждён как выключенный"
     elif backend != BACKEND and aec.get("physical_acceptance") is not True:
@@ -95,7 +101,7 @@ def capability(
             for name in ("tts", "ym")
         ):
             reason, detail = "reference_unavailable", "эталон воспроизведения неизвестен"
-        elif backend == BACKEND and sources["ym"].get("ended") is not True:
+        elif not allow_music and backend == BACKEND and sources["ym"].get("ended") is not True:
             reason, detail = "music_active", "музыка воспроизводится одновременно с ответом"
     available = reason == "ready"
     if available and diagnostic:

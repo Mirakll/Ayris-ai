@@ -39,7 +39,7 @@ Groups:
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -49,6 +49,7 @@ from ayris.core.config import CommandsConfig
 from ayris.core.database import Database, reset_database
 from ayris.core.events import CancelRequested, EventBus, TtsStarted
 from ayris.core.repositories import Repositories
+from ayris.core.request_scope import RequestScope
 from ayris.nlu.anaphora import (
     PLACE_KINDS,
     QUESTION_OBJECT,
@@ -66,6 +67,7 @@ from ayris.nlu.context import (
     DEFAULT_OBJECT_TTL,
     DEFAULT_PENDING_TTL,
     MAX_OBJECTS,
+    ContextObject,
     ContextSnapshot,
     ContextTtl,
     DialogContext,
@@ -449,9 +451,8 @@ class TestObjects:
         clock.advance(DEFAULT_OBJECT_TTL + 1)
         assert context.snapshot().objects == ()
 
-    def test_a_ttl_of_zero_keeps_mentions_forever(self, clock):
-        # ``0`` switches the deadline off rather than expiring everything at once,
-        # which is the reading a user setting the field to zero expects.
+    def test_a_ttl_of_zero_disables_mentions(self, clock):
+        # Нулевой TTL отключает хранение контекста объектов.
         context = DialogContext(
             ttl=ContextTtl(objects=0.0),
             clock=clock,
@@ -460,7 +461,7 @@ class TestObjects:
         )
         context.remember_object(ObjectKind.APP, "браузер")
         clock.advance(10_000)
-        assert len(context.snapshot().objects) == 1
+        assert context.snapshot().objects == ()
 
 
 class TestCommand:
@@ -597,12 +598,182 @@ class TestPending:
     def test_clearing_nothing_is_not_an_error(self, context):
         assert context.clear_pending() is None
 
+    @pytest.mark.parametrize(
+        ("owner", "request_id", "cleared"),
+        [
+            ("", "question", True),
+            ("answer", "answer", True),
+            ("answer", "question", False),
+            ("answer", "other", False),
+            ("answer", "", False),
+        ],
+    )
+    def test_scoped_clear_uses_current_owner_and_keeps_other_context(
+        self, context, clock, owner, request_id, cleared
+    ):
+        command = context.remember_command(intent="таймер", phrase="поставь таймер")
+        context.remember_object(ObjectKind.APP, "браузер")
+        answer = context.remember_answer("сейчас двенадцать часов")
+        pending = context.set_pending(
+            replace(self.request(), request_id="question", owner_request_id=owner)
+        )
+        before = context.snapshot()
+        clock.advance(2)
+        dropped = context.clear_pending(request_id=request_id)
+        assert dropped == (pending if cleared else None)
+        assert context.pending() == (None if cleared else pending)
+        after = context.snapshot()
+        assert after.command == command and after.objects == before.objects
+        assert after.answer == answer
+
     def test_asking_a_question_keeps_the_dialogue_alive(self, context):
         # Ayris asking counts as the dialogue continuing: the user's answer must
         # not arrive to find the follow-up window already shut.
         assert not context.snapshot().follow_up_active
         context.set_pending(self.request())
         assert context.snapshot().follow_up_active
+
+
+class TestVerifiedTargets:
+    @staticmethod
+    def target(**kwargs: object) -> ContextObject:
+        return ContextObject(
+            kind=ObjectKind.WINDOW,
+            name="Заметки",
+            value="101:42",
+            source="window-provider",
+            verified=True,
+            params={"hwnd": 101, "pid": 42},
+            at=BASE_TIME,
+            **kwargs,
+        )
+
+    def test_remember_target_does_not_rejuvenate_the_observation(self, clock, context):
+        target = self.target()
+        clock.advance(DEFAULT_OBJECT_TTL - 1)
+        context.remember_target(target)
+        assert context.snapshot().objects[0] is target
+        clock.advance(2)
+        assert context.snapshot().objects == ()
+
+    @pytest.mark.parametrize(
+        "updates",
+        [
+            {"verified": False},
+            {"source": "mention"},
+            {"value": ""},
+            {"profile_id": 99},
+            {"at": BASE_TIME + timedelta(seconds=1)},
+            {"at": BASE_TIME - timedelta(days=1)},
+            {"window_identity": (101, 42)},
+        ],
+    )
+    def test_untrusted_stale_or_foreign_target_cannot_be_remembered(self, context, updates):
+        context.remember_target(replace(self.target(), **updates))
+        assert context.snapshot().objects == ()
+
+    @pytest.mark.parametrize("field", ["objects", "pending", "followup"])
+    def test_zero_ttl_disables_the_corresponding_context(self, clock, field):
+        context = DialogContext(
+            clock=clock,
+            window_probe=lambda: None,
+            autosave=False,
+            ttl=replace(ContextTtl(), **{field: 0}),
+        )
+        context.remember_target(self.target())
+        context.remember_command(action="CloseWindow", target=self.target())
+        context.set_pending(TestPending.request())
+        state = context.snapshot()
+        if field == "objects":
+            assert state.objects == ()
+            assert not state.target_is_current(self.target())
+        elif field == "pending":
+            assert state.pending is None
+        else:
+            assert state.command is None
+            assert not state.follow_up_active
+
+    @pytest.mark.parametrize("new_identity", [(102, 42), (101, 43), None])
+    def test_switching_window_invalidates_bound_targets_commands_and_questions(
+        self, clock, new_identity
+    ):
+        window = [WindowInfo(title="Заметки", process="notes.exe", hwnd=101, pid=42)]
+        context = DialogContext(clock=clock, window_probe=lambda: window[0], autosave=False)
+        target = self.target(window_identity=(101, 42))
+        context.remember_target(target)
+        context.remember_command(action="CloseWindow", target=target)
+        context.set_pending(
+            PendingRequest(
+                kind=PendingKind.CHOICE,
+                question="Какое окно?",
+                choices=(target,),
+                window_identity=(101, 42),
+            )
+        )
+        assert context.snapshot().pending is not None
+        window[0] = (
+            WindowInfo(
+                title="Заметки", process="notes.exe", hwnd=new_identity[0], pid=new_identity[1]
+            )
+            if new_identity is not None
+            else None
+        )
+        state = context.snapshot()
+        assert state.objects == ()
+        assert state.command is None
+        assert state.pending is None
+
+    def test_window_title_change_without_identity_change_keeps_the_target(self, clock):
+        window = [WindowInfo(title="Заметки", process="notes.exe", hwnd=101, pid=42)]
+        context = DialogContext(clock=clock, window_probe=lambda: window[0], autosave=False)
+        target = self.target(window_identity=(101, 42))
+        context.remember_target(target)
+        window[0] = replace(window[0], title="Новый документ — Заметки")
+        assert context.snapshot().target_is_current(target)
+        assert context.snapshot().objects == (target,)
+
+    def test_profile_change_clears_verified_context_and_pending(self, clock):
+        context = DialogContext(
+            clock=clock, profile_id=1, window_probe=lambda: None, autosave=False
+        )
+        target = self.target(profile_id=1)
+        context.remember_target(target)
+        context.remember_command(action="CloseWindow", target=target)
+        context.set_pending(TestPending.request())
+        context.reset(profile_id=2)
+        state = context.snapshot()
+        assert state.profile_id == 2
+        assert state.objects == ()
+        assert state.command is None
+        assert state.pending is None
+        assert not state.target_is_current(target)
+
+    def test_clock_rollback_does_not_keep_future_commands_or_questions(self, clock, context):
+        target = self.target()
+        context.remember_target(target)
+        context.remember_command(action="CloseWindow", target=target)
+        context.set_pending(TestPending.request())
+        clock.advance(-1)
+        state = context.snapshot()
+        assert state.objects == ()
+        assert state.command is None
+        assert state.pending is None
+        assert not state.follow_up_active
+
+    def test_restoring_never_promotes_persisted_objects_to_verified_targets(self, clock):
+        store = MemoryContextStore()
+        before = DialogContext(store=store, clock=clock, window_probe=lambda: None)
+        target = self.target()
+        before.remember_target(target)
+        before.remember_command(action="CloseWindow", target=target)
+        after = DialogContext(store=store, clock=clock, window_probe=lambda: None)
+        assert after.restore()
+        state = after.snapshot()
+        assert state.objects
+        assert not state.objects[0].verified
+        assert state.objects[0].params == {}
+        assert not state.target_is_current(state.objects[0])
+        assert state.command is not None and state.command.target is None
 
 
 class TestCancel:
@@ -873,6 +1044,24 @@ class TestBus:
         finally:
             context.detach()
 
+    @pytest.mark.parametrize(
+        ("session_id", "completed_turn", "keeps_pending"),
+        [("question", True, True), ("question", False, False), ("other", False, True)],
+    )
+    def test_scoped_cancel_distinguishes_retired_question_from_abort(
+        self, context, session_id, completed_turn, keeps_pending
+    ):
+        bus = self.make_bus()
+        context.attach(bus, track_answers=False)
+        context.set_pending(replace(TestPending.request(), request_id="question"))
+        try:
+            bus.publish(
+                CancelRequested(scope=RequestScope(session_id, 1), completed_turn=completed_turn)
+            )
+            assert (context.pending() is not None) is keeps_pending
+        finally:
+            context.detach()
+
     def test_speaking_is_recorded_as_the_last_answer(self, context):
         bus = self.make_bus()
         context.attach(bus)
@@ -881,6 +1070,57 @@ class TestBus:
             snapshot = context.snapshot()
             assert snapshot.answer is not None
             assert snapshot.answer.text == "сейчас двенадцать часов"
+        finally:
+            context.detach()
+
+    def test_next_turn_owns_cancel_without_resetting_question_deadline(self, context, clock):
+        bus = self.make_bus()
+        context.attach(bus, track_answers=False)
+        first = context.set_pending(replace(TestPending.request(), request_id="question"))
+        try:
+            clock.advance(2)
+            context.claim_pending("answer")
+            pending = context.pending()
+            assert pending is not None
+            assert pending.request_id == first.request_id and pending.at == first.at
+            bus.publish(CancelRequested(scope=RequestScope("question", 1)))
+            assert context.pending() is not None
+            bus.publish(CancelRequested(scope=RequestScope("answer", 2)))
+            assert context.pending() is None
+        finally:
+            context.detach()
+
+    def test_queued_old_cancel_keeps_a_new_question_after_synchronous_clear(self, context):
+        bus = self.make_bus()
+        context.attach(bus, track_answers=False)
+        context.set_pending(replace(TestPending.request(), request_id="question"))
+        context.claim_pending("answer")
+        dropped = []
+        replacement = []
+        delivered = []
+        nested_delivery = []
+
+        def handoff(_event: TtsStarted) -> None:
+            dropped.append(context.clear_pending(request_id="answer"))
+            bus.publish(CancelRequested(scope=RequestScope("answer", 2)))
+            nested_delivery.append(len(delivered))
+            replacement.append(
+                context.set_pending(
+                    replace(TestPending.request("Какой файл?"), request_id="new-question")
+                )
+            )
+            context.claim_pending("next-answer")
+
+        bus.subscribe(TtsStarted, handoff, weak=False)
+        bus.subscribe(CancelRequested, delivered.append, weak=False)
+        try:
+            bus.publish(TtsStarted(text="перебивание"))
+            assert len(dropped) == 1 and dropped[0] is not None
+            assert dropped[0].request_id == "question"
+            assert dropped[0].owner_request_id == "answer"
+            assert nested_delivery == [0] and len(delivered) == 1
+            assert len(replacement) == 1
+            assert context.pending() == replace(replacement[0], owner_request_id="next-answer")
         finally:
             context.detach()
 

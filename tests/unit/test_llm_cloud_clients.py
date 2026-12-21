@@ -54,6 +54,8 @@ from ayris.nlu.llm.openai_client import OpenAiLlmClient
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
+    from ayris.core.paths import AppPaths
+
 pytestmark = pytest.mark.unit
 
 #: Ключ, который store-независимые тесты ищут по значению в заголовке авторизации.
@@ -87,11 +89,6 @@ def _isolate_secrets() -> Iterator[None]:
     reset_secrets(SecretsStore("Ayris-test-empty", backend=FakeKeyring()))
     yield
     reset_secrets()
-
-
-@pytest.fixture(autouse=True)
-def _isolate_gemini_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(GeminiLlmClient, "_active_gateway", None)
 
 
 def gemini_json(text: str = "ok", *, finish: str = "stop") -> bytes:
@@ -345,15 +342,11 @@ def make_client() -> Iterator[Callable[..., LlmClient]]:
         api_key: str = KEY,
         max_retries: int = 0,
         extra: Mapping[str, Any] | None = None,
-        base_url: str | None = None,
     ) -> LlmClient:
-        if base_url is None:
-            base_url = GeminiLlmClient.DEFAULT_GATEWAYS[0] if provider == "gemini" else ""
         client = create_llm_client(
             provider,
             model=model,
             api_key=api_key,
-            base_url=base_url,
             transport=httpx.MockTransport(handler),
             max_retries=max_retries,
             extra=dict(extra or {}),
@@ -417,16 +410,6 @@ class TestOpenAiCompatible:
         request = recorder.last
         assert request.url.host == "api.deepseek.com"
         assert recorder.body_of(request)["model"] == "deepseek-chat"
-
-    @pytest.mark.parametrize("base_url", ["", "https://other-server.example/v1"])
-    def test_gemini_uses_google_without_an_explicit_ayris_gateway(
-        self, make_client: Callable[..., LlmClient], base_url: str
-    ) -> None:
-        recorder = Recorder(stream=openai_sse(("ok",)))
-        client = make_client(recorder, provider="gemini", base_url=base_url)
-        assert client.complete([LlmMessage.user("hi")]).text == "ok"
-        assert recorder.last.url.host == "generativelanguage.googleapis.com"
-        assert recorder.body_of(recorder.last)["model"] == "gemini-flash-latest"
 
     def test_gemini_uses_the_configured_gateway_pool_and_default_model(
         self, make_client: Callable[..., LlmClient]
@@ -737,6 +720,88 @@ class TestErrorMapping:
 class TestGeminiGateways:
     """Обрывы, отмена и ошибки JSON-пути, который использует профиль Ayris."""
 
+    def test_first_generation_after_restart_uses_the_last_working_route(
+        self, make_client: Callable[..., LlmClient], profile_paths: AppPaths
+    ) -> None:
+        primary, backup = (httpx.URL(url).host for url in GeminiLlmClient.DEFAULT_GATEWAYS)
+        hosts: list[str] = []
+
+        def stall_on_primary(request: httpx.Request) -> httpx.Response:
+            hosts.append(request.url.host)
+            if request.url.host == primary:
+                assert request.extensions["timeout"]["read"] == 7.0
+                raise httpx.ReadTimeout("stalled")
+            assert json.loads(request.content)["model"] == "gemini-3.5-flash-lite"
+            return httpx.Response(200, content=gemini_json())
+
+        messages = [LlmMessage.user("Открой вкладку")]
+        tools = [LlmTool("UiInspect")]
+        client = make_client(stall_on_primary, provider="gemini", max_retries=1)
+        assert client.complete(messages, tools).text == "ok"
+        client.close()
+        restarted = make_client(stall_on_primary, provider="gemini", max_retries=1)
+        assert hosts == [primary, backup]
+        assert restarted.complete(messages, tools).text == "ok"
+        assert hosts == [primary, backup, backup]
+        assert KEY not in (profile_paths.cache_dir / "gemini-route.json").read_text(
+            encoding="utf-8"
+        )
+
+        def stall_on_backup(request: httpx.Request) -> httpx.Response:
+            hosts.append(request.url.host)
+            if request.url.host == backup:
+                raise httpx.ConnectError("unreachable")
+            return httpx.Response(200, content=gemini_json())
+
+        replacement = make_client(stall_on_backup, provider="gemini", max_retries=1)
+        assert replacement.complete(messages, tools).text == "ok"
+        final_client = make_client(stall_on_backup, provider="gemini", max_retries=1)
+        assert final_client.complete(messages, tools).text == "ok"
+        assert hosts == [primary, backup, backup, backup, primary, primary]
+
+    def test_changed_model_uses_its_configured_route(
+        self, make_client: Callable[..., LlmClient]
+    ) -> None:
+        primary, backup = (httpx.URL(url).host for url in GeminiLlmClient.DEFAULT_GATEWAYS)
+        hosts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hosts.append(request.url.host)
+            if len(hosts) == 1:
+                raise httpx.ConnectError("unreachable")
+            return httpx.Response(200, content=gemini_json())
+
+        messages = [LlmMessage.user("Привет")]
+        client = make_client(handler, provider="gemini", max_retries=1)
+        assert client.complete(messages).text == "ok"
+        reconfigured = make_client(handler, provider="gemini", model="gemini-3.8-flash")
+        assert reconfigured.complete(messages).text == "ok"
+        assert hosts == [primary, backup, primary]
+
+    def test_key_check_does_not_overwrite_a_route_confirmed_by_generation(
+        self, make_client: Callable[..., LlmClient]
+    ) -> None:
+        primary, backup = (httpx.URL(url).host for url in GeminiLlmClient.DEFAULT_GATEWAYS)
+        hosts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hosts.append(request.url.host)
+            if request.method == "GET":
+                if request.url.host == backup:
+                    return httpx.Response(503)
+                return httpx.Response(200, json={"data": [{"id": "gemini-3.1-flash-lite"}]})
+            if hosts == [primary]:
+                raise httpx.ConnectError("unreachable")
+            return httpx.Response(200, content=gemini_json())
+
+        messages = [LlmMessage.user("Привет")]
+        client = make_client(handler, provider="gemini", max_retries=1)
+        assert client.complete(messages).text == "ok"
+        checker = make_client(handler, provider="gemini", max_retries=1)
+        assert checker.check_credentials().ok
+        assert checker.complete(messages).text == "ok"
+        assert hosts == [primary, backup, backup, primary, backup]
+
     @pytest.mark.parametrize("stream", [False, True])
     def test_large_context_and_all_tool_schemas_survive_compression(
         self, make_client: Callable[..., LlmClient], stream: bool
@@ -769,7 +834,7 @@ class TestGeminiGateways:
         decoded = gzip.decompress(request.content)
         assert len(request.content) < len(decoded)
         assert json.loads(decoded) == {
-            "model": "gemini-3.1-flash-lite",
+            "model": GeminiLlmClient.default_model,
             "messages": [message.as_payload() for message in messages],
             "tools": [tool.as_payload() for tool in tools],
             "stream": False,
@@ -805,7 +870,8 @@ class TestGeminiGateways:
             "gzip" if large else None
         }
         assert requests[0].content == requests[1].content
-        assert GeminiLlmClient._active_gateway == GeminiLlmClient.DEFAULT_GATEWAYS[1]
+        assert isinstance(client, GeminiLlmClient)
+        assert client._active_gateway == client.DEFAULT_GATEWAYS[1]
 
     def test_all_connections_broken_do_not_restart_the_gateway_cycle(
         self, make_client: Callable[..., LlmClient]
@@ -817,7 +883,8 @@ class TestGeminiGateways:
         assert len(recorder.requests) == 2
         assert "Соединение с Gemini прервалось" in error.value.user_message
         assert "private-value" not in error.value.technical
-        assert GeminiLlmClient._active_gateway is None
+        assert isinstance(client, GeminiLlmClient)
+        assert client._active_gateway is None
         timeout = recorder.requests[-1].extensions["timeout"]
         assert timeout["connect"] == 5.0
         assert timeout["read"] == 25.0
@@ -850,7 +917,7 @@ class TestGeminiGateways:
         assert [
             json.loads(gzip.decompress(request.content) if large else request.content)["model"]
             for request in requests
-        ] == ["gemini-3.8-flash", "gemini-3.1-flash-lite"]
+        ] == ["gemini-3.8-flash", GeminiLlmClient.default_model]
         assert {request.headers.get("Content-Encoding") for request in requests} == {
             "gzip" if large else None
         }
@@ -920,7 +987,8 @@ class TestGeminiGateways:
 
         now = 1000.0
         monkeypatch.setattr(
-            "ayris.nlu.llm.gemini_client.time", SimpleNamespace(monotonic=lambda: now)
+            "ayris.nlu.llm.gemini_client.time",
+            SimpleNamespace(monotonic=lambda: now, time=lambda: now + 1_000_000),
         )
         models: list[str] = []
 
@@ -1106,7 +1174,6 @@ class TestGeminiGateways:
         client = GeminiLlmClient(
             CloudOptions(
                 api_key=KEY,
-                base_url=GeminiLlmClient.DEFAULT_GATEWAYS[0],
                 temperature=0.3,
                 max_tokens=42,
                 read_timeout_sec=3,

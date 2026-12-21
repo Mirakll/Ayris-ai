@@ -56,6 +56,7 @@ Groups:
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -106,6 +107,7 @@ from ayris.actions.input.mouse import (
     normalize_point,
     set_screen_backend,
 )
+from ayris.actions.registry import ActionRegistry
 from ayris.actions.system import clipboard as clipboard_module
 from ayris.actions.system.clipboard import (
     ClipboardKind,
@@ -977,11 +979,57 @@ class TestHeldKeys:
 class TestTypeText:
     """Three routes to the same characters, and how the mode is chosen."""
 
+    def test_cancel_between_characters_stops_the_remaining_text(
+        self, recorder: RecordingBackend, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stopped = [False]
+
+        def stop_during_pause(milliseconds: int) -> None:
+            stopped[0] = True
+
+        monkeypatch.setattr(keys_module, "_pause", stop_during_pause)
+        registry = ActionRegistry(audit_enabled=lambda: False)
+        registry.add(TypeText)
+        try:
+            with pytest.raises(ActionError):
+                registry.execute(
+                    "TypeText",
+                    {"text": "abc", "mode": "unicode", "char_delay_ms": 5},
+                    cancel=lambda: stopped[0],
+                )
+            assert recorder.typed == "a"
+        finally:
+            registry.shutdown()
+
     def test_cyrillic_goes_through_as_characters(self, recorder: RecordingBackend) -> None:
         """The default mode exists so «привет» arrives with a US layout in front."""
         result = TypeText().run(TypeText.Params(text="привет", mode=TypeMode.UNICODE))
         assert recorder.typed == "привет"
         assert result.value == 6
+
+    def test_targeted_text_stops_if_the_window_loses_focus(
+        self, recorder: RecordingBackend, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ayris.actions.system.windows import WindowNotFound
+
+        def check(_backend: object, hwnd: int, pid: int, *, require_foreground: bool) -> None:
+            assert (hwnd, pid, require_foreground) == (101, 201, True)
+            if recorder.typed:
+                raise WindowNotFound("foreground changed")
+
+        monkeypatch.setattr("ayris.actions.system.windows.get_window_backend", lambda: object())
+        monkeypatch.setattr("ayris.actions.system.windows._checked_window", check)
+        monkeypatch.setattr(keys_module, "_pause", lambda _ms: None)
+        params = TypeText.Params(
+            text="привет",
+            mode=TypeMode.UNICODE,
+            char_delay_ms=1,
+            expected_hwnd=101,
+            expected_pid=201,
+        )
+        with pytest.raises(WindowNotFound):
+            TypeText().run(params)
+        assert recorder.typed == "п"
 
     def test_an_emoji_survives(self, recorder: RecordingBackend) -> None:
         """A surrogate pair is one character here and two code units at the API."""
@@ -1078,8 +1126,8 @@ class TestTypeText:
         """A thousand characters typed one at a time is half a minute of visible work."""
         pasted: list[str] = []
 
-        def record(_self: TypeText, text: str, *, backend: object) -> None:
-            pasted.append(text)
+        def record(_self: TypeText, params: TypeText.Params, *, backend: object) -> None:
+            pasted.append(params.text)
 
         monkeypatch.setattr(TypeText, "_paste", record)
         monkeypatch.setenv("AYRIS_ACTIONS__INPUT__CLIPBOARD_THRESHOLD", "10")
@@ -1435,6 +1483,28 @@ class TestMouseActions:
         assert recorder.events[1].pressed is True
         assert recorder.events[-1].pressed is False
 
+    def test_cancel_during_settle_never_presses_a_button(
+        self, recorder: RecordingBackend, screen: FakeScreen, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stopped = [False]
+
+        def stop_during_pause(milliseconds: int) -> None:
+            stopped[0] = True
+
+        monkeypatch.setattr(mouse_module, "_pause", stop_during_pause)
+        registry = ActionRegistry(audit_enabled=lambda: False)
+        registry.add(MouseDrag)
+        try:
+            with pytest.raises(ActionError):
+                registry.execute(
+                    "MouseDrag",
+                    {"start": {"x": 0, "y": 0}, "end": {"x": 100, "y": 0}},
+                    cancel=lambda: stopped[0],
+                )
+            assert [event.kind for event in recorder.events] == ["mouse_move"]
+        finally:
+            registry.shutdown()
+
     def test_a_drag_travels_through_intermediate_points(
         self, recorder: RecordingBackend, screen: FakeScreen
     ) -> None:
@@ -1534,6 +1604,10 @@ class TestMouseActions:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="настоящий SendInput есть только в Windows")
+@pytest.mark.skipif(
+    os.environ.get("AYRIS_TEST_DESKTOP") != "1",
+    reason="Нужен AYRIS_TEST_DESKTOP=1: тест меняет реальный рабочий стол",
+)
 class TestRealSendInput:
     """The three tests that actually inject, because no fake can check a struct layout.
 
@@ -1594,6 +1668,10 @@ class TestRealSendInput:
 
 @pytest.mark.xdist_group("clipboard")
 @pytest.mark.skipif(sys.platform != "win32", reason="нужен настоящий буфер обмена Windows")
+@pytest.mark.skipif(
+    os.environ.get("AYRIS_TEST_DESKTOP") != "1",
+    reason="Нужен AYRIS_TEST_DESKTOP=1: тест меняет реальный рабочий стол",
+)
 class TestRealClipboardPaste:
     """Paste mode against the real clipboard, since that path used to be a fake.
 

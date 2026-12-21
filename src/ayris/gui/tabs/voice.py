@@ -93,7 +93,7 @@ def combo_options(
 #: Callable that voices a short test phrase with the current settings.
 SpeakSample = Callable[[], None]
 #: Callable that records one phrase and returns the recognised text and timing.
-TranscribeOnce = Callable[[], "tuple[str, int]"]
+TranscribeOnce = Callable[[], "tuple[str, int] | tuple[str, int, str]"]
 
 
 @dataclass(slots=True)

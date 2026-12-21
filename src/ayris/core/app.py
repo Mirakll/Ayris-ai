@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import faulthandler
 import os
+import shutil
 import sys
 import threading
 from collections.abc import Callable
@@ -53,7 +54,7 @@ from ayris.core.events import (
     ProfileSwitchRequested,
 )
 from ayris.core.migrations import apply_migrations
-from ayris.core.paths import AppPaths, init_paths, reset_paths
+from ayris.core.paths import AppPaths, ModelKind, executable_dir, init_paths, reset_paths
 from ayris.core.profile import ProfileManager
 from ayris.core.repositories import Repositories
 from ayris.core.state import StateMachine
@@ -1001,7 +1002,102 @@ class AyrisApp:
         dropped = repositories.variables.clear_transient()
         if dropped:
             _log.debug("удалено временных переменных: %d", dropped)
+        self._guarded("предустановленные модели", self._seed_bundled_models)
         self._guarded("автоочистка данных", self._apply_startup_retention)
+
+    def _seed_bundled_models(self) -> None:
+        """Copy bundled offline models next to the executable into the user's profile once."""
+        if self._repositories is None:
+            return
+        bundled = executable_dir() / "models"
+        target_root = self.paths.models_dir
+        try:
+            if not bundled.is_dir() or bundled.resolve() == target_root.resolve():
+                return
+        except OSError:
+            return
+
+        marker = target_root / ".seeded_bundled_models"
+        if marker.is_file():
+            return
+
+        copied = 0
+        for src in bundled.rglob("*"):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(bundled)
+            dst = target_root / rel
+            if dst.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied += 1
+
+        try:
+            from ayris.core.models import ModelRecord
+            from ayris.models.catalog import load_catalog
+
+            catalog = load_catalog()
+            repo = self._repositories.models
+            for entry in catalog.entries:
+                model_path = self.paths.model_dir(entry.kind) / entry.install_name
+                if not model_path.exists():
+                    continue
+                if repo.by_catalog_id(entry.id) or repo.find(
+                    entry.kind, entry.install_name, entry.version
+                ):
+                    continue
+                size_bytes = (
+                    sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
+                    if model_path.is_dir()
+                    else model_path.stat().st_size
+                )
+                repo.add(
+                    ModelRecord(
+                        kind=entry.kind,
+                        name=entry.install_name,
+                        engine=entry.engine,
+                        version=entry.version,
+                        path=str(model_path),
+                        sha256=entry.sha256,
+                        size_bytes=size_bytes,
+                        catalog_id=entry.id,
+                        is_active=False,
+                    )
+                )
+
+            silero_path = self.paths.tts_models_dir / "v5_ru.pt"
+            if silero_path.is_file() and repo.find("tts", "v5_ru.pt", "") is None:
+                repo.add(
+                    ModelRecord(
+                        kind="tts",
+                        name="v5_ru.pt",
+                        engine="silero",
+                        version="",
+                        path=str(silero_path),
+                        size_bytes=silero_path.stat().st_size,
+                        is_active=False,
+                    )
+                )
+
+            default_active: tuple[tuple[ModelKind, str], ...] = (
+                ("stt", "gigaam-v3-ctc"),
+                ("tts", "piper-ru-irina"),
+                ("wake", "oww-airis-ru"),
+            )
+            for kind, catalog_id in default_active:
+                if repo.active(kind) is not None:
+                    continue
+                rec = repo.by_catalog_id(catalog_id)
+                if rec is not None and rec.id is not None:
+                    repo.set_active(rec.id)
+        except Exception:
+            _log.exception("не удалось зарегистрировать предустановленные модели")
+
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1\n", encoding="utf-8")
+        if copied:
+            _log.info("перенесено предустановленных файлов моделей: %d", copied)
 
     def _stop_profile(self) -> None:
         """Keep the persistent variables, drop the rest.
@@ -1046,12 +1142,27 @@ class AyrisApp:
                 previous = None
             if previous is not None and now - previous < timedelta(hours=20):
                 return
-        removed = self._repositories.maintenance.apply_retention(
-            history_days=privacy.retention_history_days,
-            history_limit=privacy.history_limit,
-            clipboard_days=privacy.retention_clipboard_days,
-            audit_days=privacy.retention_audit_days,
-        )
+        removed = self._repositories.maintenance.apply_privacy_retention(privacy)
+        if privacy.dialog_retention_days > 0:
+            try:
+                dialogs_file = self.paths.root / "dialogs.json"
+                if dialogs_file.exists():
+                    import json
+
+                    from ayris.gui.obsidian.server import _prune_dialogs
+
+                    d_data = json.loads(dialogs_file.read_text(encoding="utf-8"))
+                    if isinstance(d_data, dict):
+                        pruned_data = _prune_dialogs(d_data, privacy.dialog_retention_days)
+                        if len(pruned_data.get("conversations", [])) != len(
+                            d_data.get("conversations", [])
+                        ):
+                            dialogs_file.write_text(
+                                json.dumps(pruned_data, ensure_ascii=False, indent=2),
+                                encoding="utf-8",
+                            )
+            except Exception:
+                pass
         self._config.apply(
             {
                 "privacy.last_cleanup_at": now.isoformat(),

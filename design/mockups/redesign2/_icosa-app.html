@@ -89,14 +89,25 @@
   const WHITE = new THREE.Color(0xffffff);
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Палитра по режимам (violet). colorA — низ градиента, colorB — верх, edge — рёбра.
-  const MODES = {
+  // Палитра по режимам (violet vs dark monochrome).
+  const MODES_VIOLET = {
     calm:      { a: 0x5236a6, b: 0x8f6bff, e: 0xcbb8ff, bloom: 0.50 },
     listening: { a: 0x5236a6, b: 0x9a72ff, e: 0xd0bcff, bloom: 0.62 },
     thinking:  { a: 0x7a2bd0, b: 0x8f6bff, e: 0xd7c4ff, bloom: 0.60 },
     speaking:  { a: 0x5a3ad0, b: 0x7c5cff, e: 0xe6ddff, bloom: 0.58 },
     error:     { a: 0xc01f4a, b: 0xff7a3c, e: 0xffd0a0, bloom: 0.80 },
   };
+
+  const MODES_DARK = {
+    calm:      { a: 0x1e1e24, b: 0x42424c, e: 0xf0f0f4, bloom: 0.40 },
+    listening: { a: 0x24242e, b: 0x525260, e: 0xffffff, bloom: 0.52 },
+    thinking:  { a: 0x2c2c38, b: 0x626274, e: 0xf4f4f8, bloom: 0.48 },
+    speaking:  { a: 0x20202a, b: 0x4d4d5c, e: 0xffffff, bloom: 0.46 },
+    error:     { a: 0x802020, b: 0xc03030, e: 0xffa0a0, bloom: 0.70 },
+  };
+
+  let activeTheme = 'dark_purple';
+  let MODES = MODES_VIOLET;
 
   // ─────────────────────────────────────────────────────────────────────────
   // Сцена / камера / рендерер
@@ -562,6 +573,12 @@
     if (mode === 'calm') chooseCalmPole();      // встать на ближний полюс
     if (mode === 'speaking') pickSpeakFace();   // один раз выбрать грань лицом к нам
     // при выходе из ошибки провода/ядро/звезда гаснут через errEnv в tick()
+  };
+
+  window.setTheme = function (themeName) {
+    activeTheme = (themeName === 'dark' ? 'dark' : 'dark_purple');
+    MODES = (activeTheme === 'dark' ? MODES_DARK : MODES_VIOLET);
+    applyMode(mode);
   };
 
   // ─────────────────────────────────────────────────────────────────────────

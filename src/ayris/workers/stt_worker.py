@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import gc
 import threading
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, ClassVar, Final
@@ -63,6 +64,7 @@ from ayris.audio.stt.base import (
     engine_names,
     estimate_model_bytes,
 )
+from ayris.audio.stt.cloud_base import create_cloud_engine
 from ayris.core.errors import AyrisError, SttError
 from ayris.core.models import JsonObject
 from ayris.core.paths import get_paths
@@ -252,7 +254,26 @@ class SttWorker(Worker):
         request_id = str(params.get("request_id", ""))
         buffer = self._read_audio(chunk)
 
+        self.context.check_cancelled()
         started = perf_counter()
+        mode = self.params.get("mode") if self.params.get("cloud_enabled") is True else "offline"
+        if mode in ("online", "auto") and not (
+            params.get("local_only") or params.get("engine") or params.get("model")
+        ):
+            try:
+                with timing_span("stt_inference"):
+                    result = self._transcribe_cloud(buffer)
+            except SttError as exc:
+                self.context.check_cancelled()
+                if mode == "online":
+                    raise
+                self.log.warning("stt: локальный резерв: %s", exc.user_message)
+            else:
+                self.context.check_cancelled()
+                if mode == "online" or not result.is_empty:
+                    self._record(result, (perf_counter() - started) * 1000.0, request_id)
+                    return result.to_params()
+
         with timing_span("model_load"):
             engine = self._ensure_loaded(
                 str(params.get("engine", "")) or self._configured_engine(),
@@ -262,11 +283,26 @@ class SttWorker(Worker):
             self.context.check_cancelled()
             with timing_span("stt_inference"):
                 result = engine.transcribe(buffer)
+            self.context.check_cancelled()
             self._last_used = monotonic()
         elapsed_ms = (perf_counter() - started) * 1000.0
 
         self._record(result, elapsed_ms, request_id)
         return result.to_params()
+
+    def _transcribe_cloud(self, audio: AudioBuffer) -> TranscriptResult:
+        provider = str(self.params.get("online_provider") or "yandex")
+        engine = create_cloud_engine(provider)
+        raw_options = self.params.get("online_options")
+        extra = dict(raw_options) if isinstance(raw_options, dict) else {}
+        extra["check_cancelled"] = self.context.check_cancelled
+        options = replace(self._options(), extra=extra)
+        try:
+            engine.load(Path(), options)
+            self.context.check_cancelled()
+            return engine.transcribe(audio)
+        finally:
+            engine.unload()
 
     @method()
     def unload(self, _params: JsonObject) -> JsonObject:

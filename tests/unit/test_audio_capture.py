@@ -677,6 +677,20 @@ class TestEnumeration:
     def test_a_missing_device_falls_back_when_asked(self, backend: FakeBackend):
         assert resolve_device(backend, "Гарнитура", fallback=True).is_default
 
+    def test_raw_capture_resolves_legacy_name_and_system_default_through_wasapi(self):
+        mme = usb_mic()
+        wasapi = RawDevice(
+            index=3,
+            name=mme.name,
+            host_api="Windows WASAPI",
+            max_input_channels=1,
+            host_default_input=True,
+        )
+        backend = FakeBackend([mme, wasapi])
+        assert resolve_device(backend, mme.name).index == mme.index
+        for spec in (mme.name, resolve_device(backend, mme.name).id, ""):
+            assert resolve_device(backend, spec, raw=True).index == wasapi.index
+
     def test_find_returns_none_rather_than_raising(self, backend: FakeBackend):
         devices = list_devices(backend)
         assert find_device(devices, "нет такого") is None
@@ -1682,10 +1696,15 @@ class TestWorker:
         assert wait_for(lambda: any(kind == "level" for kind, _ in worker.context.events))
         payload = next(payload for kind, payload in worker.context.events if kind == "level")
         assert payload["rms"] > 0.1
-        # is_speech and gate_db joined in task 08: the overlay animates on the
-        # first, and the level meter draws the second as the line a phrase has
-        # to cross.
-        assert set(payload) == {"rms", "peak", "clipped", "is_speech", "gate_db"}
+        assert set(payload) == {"rms", "peak", "clipped", "is_speech", "gate_db", "vad_db"}
+
+        worker.mute({"muted": True})
+        worker._on_level(AudioLevel(rms=0.5, peak=1.0, clipped=True))
+        _, muted = worker.context.events[-1]
+        assert muted["rms"] == muted["peak"] == 0
+        assert muted["clipped"] is False
+        assert muted["is_speech"] is False
+        assert muted["vad_db"] is None
 
     def test_a_dump_lands_in_the_profile_cache_by_default(
         self, worker: AudioWorker, backend: FakeBackend, profile_paths: Any
@@ -1945,6 +1964,41 @@ def timed_worker(monkeypatch, backend):
 
 
 class TestHeldCaptureFrames:
+    def test_wake_test_reports_detection_without_opening_command_window(
+        self, timed_worker, monkeypatch
+    ):
+        from ayris.audio.wake_word.base import WakePhrase
+        from ayris.audio.wake_word.verification import VerifiedWake
+
+        case, worker = timed_worker, timed_worker.worker
+        worker._wake.add_phrase(WakePhrase("айрис"))
+        worker._wake_verifier = SimpleNamespace(
+            sample_rate=16000,
+            phrases=lambda _: ("айрис",),
+            verify=lambda *_: VerifiedWake("айрис", 0.95, 0.2, 0.4),
+        )
+        worker._on_timed_frames(case.frame(_phrase()[:32000]))
+        detection = WakeDetection("айрис", 0.92, generation=worker._wake.generation)
+
+        monkeypatch.setattr(
+            worker,
+            "wake",
+            lambda _: {
+                "enabled": True,
+                "verification_required": True,
+                "running": True,
+                "loaded": True,
+            },
+        )
+        assert worker.wake_test({"enabled": True})["active"]
+        worker._on_wake(detection)
+
+        wake_event = next(payload for kind, payload in worker.context.events if kind == "wake_word")
+        assert wake_event["test"] is True
+        assert wake_event["phrase"] == "айрис"
+        assert worker._listen_until == 0
+        assert worker.wake_test({"enabled": False}) == {"active": False}
+
     def test_quick_mute_drops_partial_speech_and_already_issued_frame(self, timed_worker):
         case, worker = timed_worker, timed_worker.worker
         worker._on_timed_frames(case.frame(_phrase()[:32000]))
@@ -2072,10 +2126,11 @@ class TestBusTranslation:
     """What the worker's events become in the main process."""
 
     def test_a_level_becomes_the_overlay_event(self):
-        event = translate_audio_event("level", {"rms": 0.4, "peak": 0.9, "clipped": False})
+        event = translate_audio_event("level", {"rms": 0.4, "peak": 0.9, "gate_db": -47.5})
         assert isinstance(event, AudioLevelChanged)
         assert event.rms == pytest.approx(0.4)
         assert event.peak == pytest.approx(0.9)
+        assert event.gate_db == -47.5
 
     def test_losing_the_device_warns_the_user_in_russian(self):
         event = translate_audio_event(

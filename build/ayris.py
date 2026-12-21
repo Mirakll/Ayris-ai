@@ -12,9 +12,11 @@ so that ``ayris.exe --version`` stays as cheap as ``python -m ayris --version``.
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 
 from ayris.__main__ import main
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     sys.exit(main())

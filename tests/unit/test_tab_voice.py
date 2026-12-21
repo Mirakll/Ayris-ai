@@ -118,12 +118,13 @@ def _microphone() -> RawDevice:
 
 
 @pytest.fixture
-def app(qapp: QApplication) -> Iterator[QApplication]:
-    # Keep the application alive across async polling tests and deferred Qt cleanup.
-    yield qapp
-    for widget in qapp.topLevelWidgets():
+def app() -> Iterator[QApplication]:
+    existing = QApplication.instance()
+    application = existing if isinstance(existing, QApplication) else QApplication([])
+    yield application
+    for widget in application.topLevelWidgets():
         widget.close()
-    qapp.processEvents()
+    application.processEvents()
 
 
 @pytest.fixture
@@ -430,9 +431,9 @@ def test_barge_status_polling_lifecycle(
         assert audio._barge_status.text() == original
     elif end_state == "error":
         assert "не удалось получить состояние" in audio._barge_status.text()
-        assert "PTT" in audio._barge_status.text()
+        assert "PTT" not in audio._barge_status.text()
     else:
-        assert audio._barge_status.text() == expected["message"]
+        assert audio._barge_status.text() == expected["message"].removesuffix(" Используйте PTT.")
     if end_state in {"hidden", "disposed", "closed"}:
         audio._poll_barge()
         assert len(calls) == 1 and not audio._barge_busy
@@ -600,9 +601,13 @@ def test_calibrate_enabled_by_the_live_worker(
             self, worker: str, method: str, params: dict[str, float] | None = None
         ) -> object:
             if method == "status":
-                return {"sample_rate": 16000}
+                return {"sample_rate": 16000, "running": True, "position": len(self.reads)}
             self.reads.append((params or {})["ms"])
-            return {"pcm": b"\x00\x00" * 1600, "sample_rate": 16000}
+            return {
+                "pcm": b"\x00\x00" * 1600,
+                "sample_rate": 16000,
+                "position": len(self.reads),
+            }
 
     control = _AudioControl()
     set_active_worker_control(control)
@@ -795,6 +800,44 @@ def test_present_device_is_selected(app: QApplication, manager: ConfigManager) -
     tab.close()
 
 
+def test_output_device_is_saved_without_restarting_audio(
+    app: QApplication, manager: ConfigManager, tmp_path: Path
+) -> None:
+    speaker = RawDevice(index=1, name="Динамики", host_api="WASAPI", max_output_channels=2)
+    devices = _FakeEnumerator((_microphone(), speaker))
+    option = list_devices(devices, DeviceDirection.OUTPUT)[0]
+    tab = _make_tab(manager, ThemeManager(app), devices=devices)
+    audio = tab._sections[3]
+    assert audio._output_combo.currentData() == ""
+    assert audio._output_combo.count() == 2
+
+    audio._output_combo.setCurrentIndex(audio._output_combo.findData(option.id))
+    tab.flush_pending()
+    assert manager.settings.voice.tts.output_device == option.id
+    assert manager.settings.voice.audio_input.device == ""
+    assert not manager.pending_restarts
+
+    restored_manager = ConfigManager(tmp_path / "config.toml")
+    restored_manager.load()
+    restored = _make_tab(restored_manager, ThemeManager(app), devices=devices)
+    restored_audio = restored._sections[3]
+    assert restored_audio._output_combo.currentData() == option.id
+    devices.devices = (_microphone(),)
+    restored_audio._rescan_devices()
+    assert restored_audio._output_combo.currentData() == option.id
+    assert restored_audio._output_notice.text()
+    assert devices.refreshed == 0
+
+    restored_audio._output_combo.setCurrentIndex(0)
+    restored.flush_pending()
+    assert ConfigManager(tmp_path / "config.toml").load().voice.tts.output_device == ""
+    assert not restored.manager.pending_restarts
+    restored.dispose()
+    restored.close()
+    tab.dispose()
+    tab.close()
+
+
 def test_restart_plaque_appears_then_clears(app: QApplication, manager: ConfigManager) -> None:
     control = _FakeControl()
     set_active_worker_control(control)
@@ -856,14 +899,17 @@ def test_stt_cloud_endpoint_and_model_shown_and_saved_for_openai(
     tab = _make_tab(manager, ThemeManager(app))
     stt = tab._sections[0]
 
-    # Default provider is Yandex: the paste-your-own-service fields stay hidden.
+    # SpeechKit has a model and a folder, with its own fixed endpoint.
     assert stt._endpoint_card.isHidden()
-    assert stt._model_card.isHidden()
+    assert not stt._model_card.isHidden()
+    assert not stt._folder_card.isHidden()
 
     # Choosing the OpenAI-compatible provider reveals them...
     stt._provider_combo.setCurrentIndex(stt._provider_combo.findData("openai"))
     assert not stt._endpoint_card.isHidden()
     assert not stt._model_card.isHidden()
+
+    assert stt._folder_card.isHidden()
 
     # ...and a custom endpoint and model typed there reach the config.
     stt._endpoint_edit.setText("https://groq.example/openai/v1/audio/transcriptions")

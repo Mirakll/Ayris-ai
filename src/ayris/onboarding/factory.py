@@ -28,6 +28,7 @@ from ayris.onboarding.steps.audio import AudioStep
 from ayris.onboarding.steps.llm import LlmStep
 from ayris.onboarding.steps.mode import ModeStep
 from ayris.onboarding.steps.models import ModelsStep, reconcile_wake
+from ayris.onboarding.steps.permissions import PermissionsStep
 from ayris.onboarding.steps.profile import ProfileStep
 from ayris.onboarding.steps.theme import ThemeStep
 from ayris.onboarding.steps.tutorial import TutorialStep
@@ -223,6 +224,8 @@ def build_services(
     bus: EventBus | None,
     *,
     submit_text: Callable[[str], None] | None = None,
+    submit_probe: Callable[[str, str], None] | None = None,
+    command_name: Callable[[int], str] | None = None,
     worker: WorkerManager | None = None,
 ) -> WizardServices:
     """Собрать зависимости мастера из живых сервисов приложения.
@@ -239,6 +242,8 @@ def build_services(
         importer=_build_importer(),
         audio_probe=_AppAudioProbe(worker),
         submit_text=submit_text,
+        submit_probe=submit_probe,
+        command_name=command_name,
     )
 
 
@@ -246,7 +251,7 @@ def build_default_steps(services: WizardServices) -> list[WizardStep]:
     """Штатная последовательность шагов первого запуска, в порядке показа.
 
     Приветствие → Тема → Режим → Микрофон → Модели → Языковая модель → Профиль →
-    Проба. Шаги моделей и языковой модели появляются только при наличии бэкенда
+    Проба → Доступ. Шаги моделей и языковой модели появляются только при наличии бэкенда
     каталога — без него скачивать нечего.
     """
     theme = services.theme
@@ -261,7 +266,17 @@ def build_default_steps(services: WizardServices) -> list[WizardStep]:
         steps.append(ModelsStep(theme, config, services.backend, services.bus))
         steps.append(LlmStep(theme, config, services.backend, services.bus))
     steps.append(ProfileStep(theme, services.importer))
-    steps.append(TutorialStep(theme, services.bus, services.submit_text))
+    steps.append(
+        TutorialStep(
+            theme,
+            services.bus,
+            services.submit_text,
+            submit_probe=services.submit_probe,
+            command_name=services.command_name,
+        )
+    )
+    # Append so stored numeric resume positions keep pointing to the old steps.
+    steps.append(PermissionsStep(theme, config))
     return steps
 
 

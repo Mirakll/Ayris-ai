@@ -57,6 +57,7 @@ import time
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
@@ -99,7 +100,12 @@ from ayris.actions.system.providers.currency import (
     roubles_ru,
     split_pair,
 )
-from ayris.actions.system.providers.geocode import Place, geocode, parse_place
+from ayris.actions.system.providers.geocode import (
+    Place,
+    _nominative_candidates,
+    geocode,
+    parse_place,
+)
 from ayris.actions.system.providers.lookup import LookupProvider, parse_opensearch
 from ayris.actions.system.providers.page import (
     FactProvider,
@@ -116,6 +122,7 @@ from ayris.actions.system.providers.weather import (
     degrees_ru,
     forecast_ru,
     parse_forecast,
+    parse_weather_query,
 )
 from ayris.actions.system.providers.worldtime import (
     CityTime,
@@ -130,6 +137,26 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def forecast_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    moment = [datetime(2026, 11, 7, 12, tzinfo=ZoneInfo("UTC")).timestamp()]
+    monkeypatch.setattr(
+        "ayris.actions.system.providers.weather.time", SimpleNamespace(time=lambda: moment[0])
+    )
+    return moment
+
+
+def hourly_weather(day: str, *, hours: range = range(18, 24)) -> dict[str, Any]:
+    return {
+        "current": {"temperature_2m": 15},
+        "hourly": {
+            "time": [f"{day}T{hour:02}:00" for hour in hours],
+            "temperature_2m": [-3 + index for index, _ in enumerate(hours)],
+        },
+    }
+
 
 #: Where the recorded bodies live.
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "api"
@@ -374,6 +401,31 @@ class TestGeocode:
         assert asked.params["count"] == "1"
         assert asked.params["language"] == "ru"
 
+    def test_inflected_russian_city_resolves_via_nominative(self, server: Server) -> None:
+        server.geocode = {
+            "results": [
+                {
+                    "name": "Санкт-Петербург",
+                    "latitude": 59.93863,
+                    "longitude": 30.31413,
+                    "timezone": "Europe/Moscow",
+                    "country": "Россия",
+                }
+            ]
+        }
+        place = geocode(server.fetcher(), "санкт-петербурге")
+        assert place.name == "Санкт-Петербург"
+        assert len(server.calls) == 1
+        assert server.calls[0].url.params["name"] == "Санкт-Петербург"
+
+    def test_nominative_candidates_handles_prepositional_cases(self) -> None:
+        assert _nominative_candidates("питере")[0] == "Санкт-Петербург"
+        assert _nominative_candidates("санкт-петербурге")[0] == "Санкт-Петербург"
+        assert _nominative_candidates("москве")[0] == "москва"
+        assert _nominative_candidates("самаре")[0] == "самара"
+        assert _nominative_candidates("казани")[0] == "казань"
+        assert _nominative_candidates("токио") == ["токио"]
+
 
 class TestForecast:
     """Open-Meteo's body, and the one sentence built out of it."""
@@ -485,6 +537,143 @@ class TestForecast:
         with pytest.raises(InstantNotFound):
             WeatherProvider(server.fetcher()).fetch("хогвартс")
         assert len(server.calls) == 1
+
+
+class TestRequestedForecast:
+    @pytest.mark.parametrize(
+        "query,city,offset,period",
+        [
+            ("Питере сегодня вечером", "Питере", 0, "evening"),
+            ("Токио завтра утром", "Токио", 1, "morning"),
+            ("Казань послезавтра", "Казань", 2, "daily"),
+            ("Москва сейчас", "Москва", 0, ""),
+        ],
+    )
+    def test_day_and_period_do_not_become_part_of_the_city(
+        self,
+        query: str,
+        city: str,
+        offset: int,
+        period: str,
+    ) -> None:
+        parsed = parse_weather_query(query)
+        assert (parsed.city, parsed.day_offset, parsed.period) == (city, offset, period)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "Москва сегодня и завтра",
+            "Москва утром и вечером",
+            "Москва завтра и послезавтра",
+        ],
+    )
+    def test_ambiguous_periods_require_clarification(self, server: Server, query: str) -> None:
+        with pytest.raises(InstantProviderError):
+            WeatherProvider(server.fetcher()).fetch(query)
+        assert not server.calls
+
+    def test_period_uses_hourly_values_instead_of_current_weather(
+        self,
+        server: Server,
+        forecast_clock: list[float],
+    ) -> None:
+        server.forecast = hourly_weather("2026-11-07")
+        answer = WeatherProvider(server.fetcher()).fetch("Питере сегодня вечером")
+        assert answer.source == "open-meteo.com"
+        assert answer.data["low_c"] == -3
+        assert answer.data["high_c"] == 2
+        assert answer.data["forecast_date"] == "2026-11-07"
+        assert answer.data["period"] == "evening"
+        assert "сегодня вечером" in answer.message_ru
+        assert "15" not in answer.message_ru
+        assert server.calls[0].url.params["name"] == "Санкт-Петербург"
+        params = server.calls[-1].url.params
+        assert params["start_date"] == params["end_date"] == "2026-11-07"
+        assert "hourly" in params and "current" not in params
+
+    @pytest.mark.parametrize("missing", ["hourly", "last_hour", "temperature"])
+    def test_missing_period_never_falls_back_to_current_reading(
+        self,
+        server: Server,
+        forecast_clock: list[float],
+        missing: str,
+    ) -> None:
+        server.forecast = hourly_weather("2026-11-07")
+        if missing == "hourly":
+            server.forecast.pop("hourly")
+        elif missing == "last_hour":
+            server.forecast["hourly"]["time"].pop()
+        else:
+            server.forecast["hourly"]["temperature_2m"][2] = None
+        with pytest.raises(InstantProviderError, match="forecast lacks hours"):
+            WeatherProvider(server.fetcher()).fetch("Москва вечером")
+
+    def test_tomorrow_is_relative_to_the_city_timezone(
+        self,
+        server: Server,
+        forecast_clock: list[float],
+    ) -> None:
+        forecast_clock[0] = datetime(2026, 11, 7, 21, 30, tzinfo=ZoneInfo("UTC")).timestamp()
+        server.geocode = {
+            "results": [
+                {
+                    "name": "Токио",
+                    "latitude": 35.68,
+                    "longitude": 139.69,
+                    "timezone": "Asia/Tokyo",
+                }
+            ]
+        }
+        server.forecast = hourly_weather("2026-11-09", hours=range(6, 12))
+        answer = WeatherProvider(server.fetcher()).fetch("Токио завтра утром")
+        assert answer.data["forecast_date"] == "2026-11-09"
+        assert server.calls[-1].url.params["start_date"] == "2026-11-09"
+
+    @pytest.mark.parametrize("value", [True, float("nan"), float("inf"), float("-inf")])
+    def test_invalid_temperatures_are_not_announced(self, value: object) -> None:
+        with pytest.raises(InstantProviderError):
+            parse_forecast({"current": {"temperature_2m": value}}, MOSCOW)
+
+    def test_default_city_is_used_for_a_period_without_named_city(
+        self,
+        server: Server,
+        forecast_clock: list[float],
+        configure: Callable[..., None],
+    ) -> None:
+        configure(city="Казань")
+        server.forecast = hourly_weather("2026-11-07")
+        result = AnswerAction().run(AnswerAction.Params(query="какая погода сегодня вечером"))
+        assert result.ok
+        assert server.calls[0].url.params["name"] == "Казань"
+        assert result.data["source"] == "open-meteo.com"
+        assert "вечером" in result.message_ru
+
+    @pytest.mark.parametrize("offline", [False, True])
+    @pytest.mark.parametrize("elapsed", [120, 3600])
+    def test_period_cache_cannot_cross_local_midnight_even_offline(
+        self,
+        server: Server,
+        forecast_clock: list[float],
+        monkeypatch: pytest.MonkeyPatch,
+        offline: bool,
+        elapsed: int,
+    ) -> None:
+        before = datetime(2026, 11, 7, 23, 59, tzinfo=ZoneInfo("Europe/Moscow")).timestamp()
+        forecast_clock[0] = before
+        server.forecast = hourly_weather("2026-11-07")
+        provider = WeatherProvider(server.fetcher())
+        first = answer_now(provider, "Москва вечером", now=before)
+        assert first.answer.data["forecast_date"] == "2026-11-07"
+        forecast_clock[0] += elapsed
+        server.forecast = hourly_weather("2026-11-08")
+        if offline:
+            cut_the_link(monkeypatch)
+            with pytest.raises(InstantOffline):
+                answer_now(provider, "Москва вечером", now=forecast_clock[0])
+        else:
+            second = answer_now(provider, "Москва вечером", now=forecast_clock[0])
+            assert not second.cached
+            assert second.answer.data["forecast_date"] == "2026-11-08"
 
 
 class TestRates:

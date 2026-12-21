@@ -60,6 +60,7 @@ from ayris.audio.stt.base import AudioBuffer, TranscriptResult
 from ayris.core.config import Settings
 from ayris.core.errors import ActionError, SttError, TtsError
 from ayris.core.events import (
+    VOICE_STOP_REASON,
     ActionFailed,
     ActionFinished,
     ActionStarted,
@@ -81,6 +82,7 @@ from ayris.core.events import (
     TranscriptReady,
     TtsFinished,
     TtsStarted,
+    VoiceStopDetected,
     WakeWordDetected,
 )
 from ayris.core.models import ExecutionResult, HistoryEntry, JsonObject
@@ -436,7 +438,7 @@ def hybrid() -> Settings:
 
 
 def ai_only() -> Settings:
-    """«Только ИИ»: библиотеку не спрашиваем вообще."""
+    """Свободный диалог с приоритетом явно назначенных пользовательских команд."""
     return settings_with(ai={"free_chat": True})
 
 
@@ -497,6 +499,12 @@ class Rig:
         """Аудиопроцесс применил последний контекст и получил чистый кадр."""
         context = next(c for c in reversed(self.audio_contexts) if "generation" in c)
         self.bus.publish(AudioInputReady(generation=int(str(context["generation"]))))
+
+    def voice_stop(self) -> None:
+        context = next(c for c in reversed(self.audio_contexts) if "generation" in c)
+        self.bus.publish(
+            VoiceStopDetected(generation=int(str(context["generation"])), confidence=0.95)
+        )
 
     def voice_command(self, phrase: str = WAKE_PHRASE) -> None:
         """Отдельная команда после паузы: активация, чистый онсет, конец речи."""
@@ -1310,16 +1318,16 @@ class TestModes:
         assert rig.actions.calls == 0
         assert rig.trace().duration_of(Stage.LLM) == TICK_MS
 
-    def test_ai_only_ignores_the_library(self) -> None:
+    def test_ai_only_respects_explicit_library_assignments(self) -> None:
         llm = FakeLlm()
         rig = build(settings=ai_only(), llm=llm)
 
         result = rig.pipeline.run_text(PHRASE)
 
         assert rig.pipeline.mode is NluMode.AI
-        assert result.command_id is None
-        assert llm.asked == PHRASE
-        assert rig.actions.calls == 0
+        assert result.command_id == 7
+        assert llm.prompts == []
+        assert rig.actions.calls == 1
 
     @pytest.mark.parametrize("settings", [hybrid(), ai_only()], ids=["hybrid", "ai"])
     def test_a_model_that_is_not_configured_says_so(self, settings: Settings) -> None:
@@ -1910,18 +1918,82 @@ class TestVoiceMusicRegressions:
         rig.spoke()
         assert rig.actions.calls == 1
 
-    def test_music_request_never_opens_a_followup(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from ayris.actions.media.ym_player import MusicCommandResult
+    @staticmethod
+    def music_gateway(
+        rig: Rig, monkeypatch: pytest.MonkeyPatch
+    ) -> list[tuple[str, dict[str, object]]]:
+        from collections.abc import Mapping
 
+        from ayris.nlu.context import ContextObject, ContextSnapshot, ObjectKind
+        from ayris.nlu.fast_commands import FastCommands
+        from ayris.nlu.llm.tools import ActionReply
+        from ayris.nlu.slot_types import SlotContext
+
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class Gateway:
+            def run_action(
+                self,
+                name: str,
+                params: Mapping[str, object],
+                *,
+                request_id: str,
+                cancel: Callable[[], bool],
+            ) -> ActionReply:
+                assert request_id and not cancel()
+                assert name in {"MusicCommand", "YMNext", "YMPause"}
+                calls.append((name, dict(params)))
+                spoken = "Включаю музыку." if name == "MusicCommand" else "Следующий трек."
+                return ActionReply(
+                    ok=True, spoken=spoken, data={"speak_aloud": name == "MusicCommand"}
+                )
+
+        class Provider:
+            def targets(
+                self, kind: str, query: str, snapshot: ContextSnapshot
+            ) -> tuple[ContextObject, ...]:
+                if kind != "player":
+                    return ()
+                assert query in {"next", "pause"}
+                return (
+                    ContextObject(
+                        kind=ObjectKind.PLAYER,
+                        name="Яндекс Музыка",
+                        value="builtin:ym:1",
+                        at=snapshot.at,
+                        source="builtin:ym",
+                        verified=True,
+                        params={"player_id": "builtin:ym:1"},
+                        profile_id=snapshot.profile_id,
+                    ),
+                )
+
+            def slot_context(self, snapshot: ContextSnapshot) -> SlotContext:
+                return SlotContext(now=snapshot.at)
+
+        monkeypatch.setattr(rig.pipeline, "_gateway", Gateway())
+        monkeypatch.setattr(rig.pipeline, "_fast_commands", FastCommands(Provider()))
         monkeypatch.setattr(
-            "ayris.actions.media.ym_player.execute_music_command",
-            lambda _text, **_kw: MusicCommandResult(
-                True, "Включаю музыку.", True, "", ExecutionResult.OK
-            ),
+            "ayris.actions.media.ym_player.get_ym_player",
+            lambda: pytest.fail("Пайплайн обратился к плееру в обход шлюза"),
         )
-        rig = self.dialogue()
+        return calls
+
+    def test_music_request_never_opens_a_followup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        llm = FakeLlm()
+        rig = build(
+            settings=settings_with(
+                ai={"fallback_to_llm": True},
+                voice={"wake": {"continue_listening": True}},
+            ),
+            llm=llm,
+        )
+        rig.pipeline.attach()
+        calls = self.music_gateway(rig, monkeypatch)
         rig.stt.text = "включи музыку"
         rig.voice_command()
+        assert calls == [("MusicCommand", {"phrase": "включи музыку", "allow_search": True})]
+        assert llm.prompts == []
         assert rig.tts.said == ["Включаю музыку."]
         assert rig.pipeline.state is PipelineState.IDLE
         assert rig.scheduler.pending == ()
@@ -1931,13 +2003,9 @@ class TestVoiceMusicRegressions:
     def test_false_wake_during_music_silently_restores_shortcuts(
         self, monkeypatch: pytest.MonkeyPatch, rejected: bool
     ) -> None:
-        calls = []
-        monkeypatch.setattr(
-            "ayris.actions.media.ym_player.handle_music_command",
-            lambda text, **kw: calls.append((text, kw)) or (True, "Следующий трек.", False, ""),
-        )
         llm = FakeLlm()
         rig = build(settings=settings_with(voice={"wake": {"continue_listening": True}}), llm=llm)
+        calls = self.music_gateway(rig, monkeypatch)
         rig.pipeline.attach()
         rig.stt.text = ""
         rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
@@ -1957,29 +2025,74 @@ class TestVoiceMusicRegressions:
         assert calls == []
 
         rig.bus.publish(self.music_event(rig))
-        assert calls == [("дальше", {"allow_search": False})]
+        assert calls == [("YMNext", {"player_id": "builtin:ym:1"})]
         assert rig.tts.said == []
         assert rig.pipeline.state is PipelineState.IDLE
 
     def test_shortcut_is_one_silent_action_without_a_session(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        calls = []
-        monkeypatch.setattr(
-            "ayris.actions.media.ym_player.handle_music_command",
-            lambda text, **kw: calls.append((text, kw)) or (True, "Следующий трек.", False, ""),
-        )
         rig = self.dialogue()
+        calls = self.music_gateway(rig, monkeypatch)
         rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
         rig.bus.publish(self.music_event(rig))
         rig.bus.publish(SpeechStarted())
         rig.spoke()
-        assert calls == [("дальше", {"allow_search": False})]
+        assert calls == [("YMNext", {"player_id": "builtin:ym:1"})]
         assert rig.stt.heard == []
         assert rig.tts.said == []
         assert rig.pipeline.state is PipelineState.IDLE
         assert rig.pipeline.traces() == ()
         assert [reply.text for reply in rig.replies()] == ["Следующий трек."]
+
+    def test_voice_stop_pauses_music_when_idle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self.dialogue()
+        calls = self.music_gateway(rig, monkeypatch)
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
+        rig.voice_stop()
+        assert calls == [("YMPause", {"player_id": "builtin:ym:1"})]
+        assert not rig.tts.said and not rig.stt.heard
+        assert rig.pipeline.state is PipelineState.IDLE
+
+    def test_shortcut_expiring_inside_gateway_preserves_cancelled_outcome(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from collections.abc import Mapping
+        from datetime import UTC, datetime, timedelta
+
+        from ayris.nlu.llm.tools import ActionReply
+
+        now = [datetime(2026, 11, 9, tzinfo=UTC)]
+        context = DialogContext(clock=lambda: now[0], window_probe=lambda: None)
+        rig = build(context=context)
+        rig.pipeline.attach()
+        self.music_gateway(rig, monkeypatch)
+        checked: list[bool] = []
+
+        class Gateway:
+            def run_action(
+                self,
+                name: str,
+                params: Mapping[str, object],
+                *,
+                request_id: str,
+                cancel: Callable[[], bool],
+            ) -> ActionReply:
+                assert name == "YMNext" and params == {"player_id": "builtin:ym:1"}
+                assert request_id and not cancel()
+                now[0] += timedelta(minutes=2)
+                checked.append(cancel())
+                assert checked == [True], "Истёкшая цель дошла бы до побочного эффекта"
+                return ActionReply(ok=False, outcome=ExecutionResult.CANCELLED)
+
+        monkeypatch.setattr(rig.pipeline, "_gateway", Gateway())
+        rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
+        rig.bus.publish(self.music_event(rig))
+        assert checked == [True]
+        assert rig.pipeline.measurements()[-1]["outcome"] == ExecutionResult.CANCELLED.value
+        assert rig.tts.said == []
+        assert rig.replies() == []
+        assert rig.pipeline.state is PipelineState.IDLE
 
     @pytest.mark.parametrize(
         "case", ["old_track", "stopped", "tts", "tail", "dialogue", "low", "nan"]
@@ -1987,12 +2100,8 @@ class TestVoiceMusicRegressions:
     def test_stale_or_unsafe_shortcuts_do_nothing(
         self, monkeypatch: pytest.MonkeyPatch, case: str
     ) -> None:
-        calls = []
-        monkeypatch.setattr(
-            "ayris.actions.media.ym_player.handle_music_command",
-            lambda *args, **_kw: calls.append(args) or (True, "", False, ""),
-        )
         rig = self.dialogue()
+        calls = self.music_gateway(rig, monkeypatch)
         rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
         event = self.music_event(rig)
         if case == "old_track":
@@ -2016,12 +2125,9 @@ class TestVoiceMusicRegressions:
     def test_only_one_shortcut_can_wait_for_execution(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        calls, queued = [], []
-        monkeypatch.setattr(
-            "ayris.actions.media.ym_player.handle_music_command",
-            lambda *args, **_kw: calls.append(args) or (True, "", False, ""),
-        )
+        queued: list[Callable[[], None]] = []
         rig = self.dialogue()
+        calls = self.music_gateway(rig, monkeypatch)
         rig.pipeline._runner = queued.append
         rig.pipeline.music_state_changed({"playing": True, "track_id": "1"})
         event = self.music_event(rig)
@@ -2034,11 +2140,103 @@ class TestVoiceMusicRegressions:
         rig.pipeline.cancel()
         rig.bus.publish(self.music_event(rig))
         queued.pop()()
-        assert calls == [("дальше",)]
+        assert calls == [("YMNext", {"player_id": "builtin:ym:1"})]
 
 
 class TestCancel:
     """«Отмена» на любой стадии: назад в ожидание, без остатков сессии."""
+
+    @pytest.mark.parametrize(
+        "stage",
+        [
+            PipelineState.LISTENING,
+            PipelineState.RECORDING,
+            PipelineState.TRANSCRIBING,
+            PipelineState.EXECUTING,
+            PipelineState.RESPONDING,
+        ],
+    )
+    def test_voice_stop_aborts_the_active_turn(self, stage: PipelineState) -> None:
+        work: list[Callable[[], None]] = []
+        rig = build(runner=work.append)
+        rig.pipeline.attach()
+
+        def stop() -> None:
+            assert rig.pipeline.state is stage
+            rig.voice_stop()
+
+        rig.wake()
+        if stage is PipelineState.LISTENING:
+            stop()
+        else:
+            rig.bus.publish(SpeechStarted())
+            if stage is PipelineState.RECORDING:
+                stop()
+            else:
+                if stage is PipelineState.TRANSCRIBING:
+                    rig.stt.before = stop
+                elif stage is PipelineState.EXECUTING:
+                    rig.actions.before = stop
+                else:
+                    rig.tts.on_wait = stop
+                rig.spoke()
+                work.pop()()
+
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.trace().outcome is ExecutionResult.CANCELLED
+        assert [event.reason for event in rig.cancels] == [VOICE_STOP_REASON]
+        assert not rig.cancels[0].scope.active
+        if stage is PipelineState.RESPONDING:
+            assert rig.tts.handles[0].cancelled
+            rig.input_ready()
+        else:
+            assert not rig.tts.said
+        rig.wake()
+        assert rig.pipeline.state is PipelineState.LISTENING
+
+    def test_voice_stop_cancels_the_model_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        llm = FakeLlm()
+        rig = build(settings=ai_only(), llm=llm)
+        rig.pipeline.attach()
+        cancelled: list[bool] = []
+
+        def complete(*_args: object, cancel: Callable[[], bool], **_kwargs: object) -> LlmResponse:
+            assert not cancel()
+            rig.voice_stop()
+            cancelled.append(cancel())
+            return LlmResponse(text="Старый ответ", engine=llm.name)
+
+        monkeypatch.setattr(llm, "complete", complete)
+        result = rig.pipeline.run_text(UNKNOWN_PHRASE)
+
+        assert cancelled == [True]
+        assert result.outcome is ExecutionResult.CANCELLED
+        assert [event.reason for event in rig.cancels] == [VOICE_STOP_REASON]
+        assert rig.pipeline.state is PipelineState.IDLE
+        assert rig.tts.said == []
+
+    def test_voice_stop_ignores_old_context_and_closes_followup(self) -> None:
+        rig = build(settings=settings_with(voice={"wake": {"continue_listening": True}}))
+        rig.pipeline.attach()
+        generation = rig.pipeline._music_generation
+        rig.voice_command()
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.LISTENING
+        rig.bus.publish(VoiceStopDetected(generation=generation, confidence=0.95))
+        assert rig.pipeline.state is PipelineState.LISTENING
+        rig.voice_stop()
+        assert rig.pipeline.state is PipelineState.IDLE
+        rig.input_ready()
+        assert rig.pipeline.state is PipelineState.IDLE
+
+    def test_stt_fallback_treats_standalone_voice_stop_as_cancel(self) -> None:
+        rig = build(stt=FakeStt(text="Стоп."), llm=FakeLlm())
+        rig.pipeline.attach()
+        rig.voice_command()
+        assert rig.trace().outcome is ExecutionResult.CANCELLED
+        assert [event.reason for event in rig.cancels] == [VOICE_STOP_REASON]
+        assert not rig.cancels[0].scope.active
+        assert not rig.tts.said and not rig.actions.calls
 
     def test_cancel_while_listening(self) -> None:
         rig = build()
@@ -2446,22 +2644,39 @@ class TestVerifiedVoiceBargeIn:
     def test_music_result_survives_interrupted_confirmation(
         self, monkeypatch: pytest.MonkeyPatch, succeeded: bool
     ) -> None:
-        from ayris.actions.media import ym_player
+        from collections.abc import Mapping
 
-        player = ym_player.YMPlayer()
-        monkeypatch.setattr(ym_player, "get_ym_player", lambda: player)
-        calls = []
+        from ayris.nlu.llm.tools import ActionReply
 
-        def wave(_station: str) -> ym_player.YMTrack | None:
-            calls.append("wave")
-            return ym_player.YMTrack("test", "Пример", "Исполнитель") if succeeded else None
+        calls: list[tuple[str, dict[str, object]]] = []
 
-        monkeypatch.setattr(player, "play_wave", wave)
+        class Gateway:
+            def run_action(
+                self,
+                name: str,
+                params: Mapping[str, object],
+                *,
+                request_id: str,
+                cancel: Callable[[], bool],
+            ) -> ActionReply:
+                assert request_id and not cancel()
+                calls.append((name, dict(params)))
+                return ActionReply(
+                    ok=succeeded,
+                    spoken="Включаю мою волну." if succeeded else "Не удалось включить волну.",
+                    data={"speak_aloud": True},
+                )
+
         rig = build(settings=ai_only(), llm=FakeLlm())
+        monkeypatch.setattr(rig.pipeline, "_gateway", Gateway())
+        monkeypatch.setattr(
+            "ayris.actions.media.ym_player.get_ym_player",
+            lambda: pytest.fail("Пайплайн обратился к плееру в обход шлюза"),
+        )
         rig.tts.on_wait = lambda: rig.pipeline.cancel(reason=CANCEL_REASON_BARGE_IN)
         try:
             result = rig.pipeline.run_text("включи мою волну")
-            assert calls == ["wave"]
+            assert calls == [("MusicCommand", {"phrase": "включи мою волну", "allow_search": True})]
             assert result.outcome is ExecutionResult.CANCELLED
             expected = ExecutionResult.OK if succeeded else ExecutionResult.ERROR
             assert rig.history.last.result is expected
@@ -2470,10 +2685,9 @@ class TestVerifiedVoiceBargeIn:
             assert rig.history.last.params["spoken_fragments"] == []
         finally:
             rig.pipeline.close()
-            player.stop()
 
     @staticmethod
-    def interrupt(rig: Rig, *, action_executed: bool = True) -> tuple[RequestScope, RequestScope]:
+    def interrupt(rig: Rig) -> tuple[RequestScope, RequestScope]:
         rig.pipeline.attach()
         scopes: list[RequestScope] = []
 
@@ -2506,13 +2720,9 @@ class TestVerifiedVoiceBargeIn:
         rig.tts.on_wait = None
         assert result.outcome is ExecutionResult.CANCELLED
         assert rig.tts.handles[0].cancelled
+        assert result.trace.payload["action_outcome"] == "ok"
         assert result.trace.payload["response_interrupted"] is True
-        if action_executed:
-            assert result.trace.payload["action_outcome"] == "ok"
-            assert rig.history.last.result is ExecutionResult.OK
-        else:
-            assert "action_outcome" not in result.trace.payload
-            assert rig.history.last.result is ExecutionResult.CANCELLED
+        assert rig.history.last.result is ExecutionResult.OK
         assert scopes[0] != scopes[1]
         return scopes[0], scopes[1]
 
@@ -2541,6 +2751,45 @@ class TestVerifiedVoiceBargeIn:
         rig.pipeline.audio_handoff_completed(new, accepted=True)
         rig.bus.publish(SpeechEnded(scope=new, segment_id=17, duration_ms=800))
         assert rig.stt.heard == [pcm]
+
+    def test_barge_in_sends_saved_pcm_to_the_configured_stt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import Mock
+
+        from ayris.core.worker_speech import WorkerCaller, WorkerSttSource
+
+        settings = settings_with(voice={"stt": {"mode": "online", "cloud_enabled": True}})
+        rig = build(settings=settings)
+        caller = Mock(spec=WorkerCaller)
+        caller.call_sync.return_value = TranscriptResult(
+            text=f"{WAKE_PHRASE}, {PHRASE}", engine="yandex", confidence=0.9
+        ).to_params()
+        monkeypatch.setattr(rig.pipeline, "_stt", WorkerSttSource(caller))
+        try:
+            _, new = self.interrupt(rig)
+            pcm = speech(800)
+            rig.phrases.buffer = pcm
+            rig.bus.publish(SpeechStarted(scope=new))
+            rig.bus.publish(SpeechEnded(scope=new, segment_id=17, duration_ms=800))
+            caller.call_sync.assert_not_called()
+
+            rig.pipeline.audio_handoff_completed(new, accepted=True)
+
+            caller.call_sync.assert_called_once_with(
+                "stt",
+                "transcribe",
+                None,
+                audio=pcm.pcm,
+                sample_rate=pcm.sample_rate,
+                channels=pcm.channels,
+                sample_format="int16",
+            )
+            assert rig.actions.calls == 2
+            assert rig.trace().source == SOURCE_BARGE_IN
+            assert rig.trace().payload["stt_engine"] == "yandex"
+        finally:
+            rig.pipeline.close()
 
     @pytest.mark.parametrize(
         ("samples", "expected"),
@@ -2585,7 +2834,7 @@ class TestVerifiedVoiceBargeIn:
     ) -> None:
         llm = FakeLlm()
         rig = build(settings=ai_only(), stt=FakeStt(text=raw), llm=llm)
-        _, new = self.interrupt(rig, action_executed=False)
+        _, new = self.interrupt(rig)
         rig.pipeline.audio_handoff_completed(new, accepted=True)
 
         rig.bus.publish(SpeechEnded(scope=new))
@@ -2641,7 +2890,7 @@ class TestVerifiedVoiceBargeIn:
     ) -> None:
         llm = FakeLlm()
         rig = build(settings=ai_only(), stt=FakeStt(text=raw), llm=llm)
-        _, new = self.interrupt(rig, action_executed=False)
+        _, new = self.interrupt(rig)
         rig.pipeline.audio_handoff_completed(new, accepted=True)
         if joined:
             rig.bus.publish(
@@ -3608,7 +3857,10 @@ def test_activation_warms_the_recogniser_so_the_cold_load_overlaps_speaking() ->
 def test_online_stt_is_not_warmed_on_activation() -> None:
     # Online recognition uses no local model, so activation must not spin one up.
     stt = FakeStt()
-    rig = build(settings=settings_with(voice={"stt": {"mode": "online"}}), stt=stt)
+    rig = build(
+        settings=settings_with(voice={"stt": {"mode": "online", "cloud_enabled": True}}),
+        stt=stt,
+    )
 
     rig.pipeline.activate(source="айрис")
 

@@ -109,12 +109,15 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
             :meth:`~ayris.core.pipeline.Pipeline.run_text` drives it — which is
             what the unit tests use.
     """
+    from ayris.actions.fast_targets import SystemTargetProvider
     from ayris.audio.tts.app_router import active_tts_router
     from ayris.core.app import Component, LifecycleStage
     from ayris.core.models import TriggerType
     from ayris.core.pipeline import NluMode
     from ayris.core.worker_llm import WorkerLlmClient
     from ayris.core.worker_speech import WorkerPhraseSource, WorkerSttSource
+    from ayris.nlu.context import ContextTtl, DialogContext
+    from ayris.nlu.fast_commands import FastCommands
     from ayris.nlu.index import TriggerIndex
     from ayris.nlu.llm.memory import DialogMemory, InMemoryStore, SqliteMemoryStore
     from ayris.nlu.llm.prompts import clear_template_cache
@@ -305,11 +308,17 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
 
         future.add_done_callback(completed)
 
+    context = DialogContext(
+        ttl=ContextTtl.from_config(app.settings.commands), profile_id=app.profile.id
+    )
+    context.attach(app.bus, track_answers=False)
     pipeline = Pipeline(
         app.bus,
         wait_for_commands=True,
         state=app.state,
         matcher=matcher,
+        context=context,
+        fast_commands=FastCommands(SystemTargetProvider()),
         settings=app.settings,
         history=repos.history,
         tts=active_tts_router(),
@@ -394,6 +403,7 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
         profile_box["id"] = event.profile.id
         index.replace_all(load(None))
         memory.profile(event.profile.id)
+        context.reset(profile_id=event.profile.id)
         # A profile can carry its own chat.txt/nlu.txt override, so drop any
         # template the previous profile cached and let the next turn reread.
         clear_template_cache()
@@ -446,6 +456,7 @@ def install_pipeline(app: AyrisApp, manager: WorkerManager | None = None) -> Pip
             player.set_render_sink(None)
             reference.close()
         pipeline.close()
+        context.detach()
 
     app.add_component(Component(name="пайплайн", stage=LifecycleStage.NLU, stop=stop))
     _log.info(

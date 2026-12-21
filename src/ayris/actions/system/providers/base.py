@@ -522,6 +522,12 @@ class InstantProvider(ABC):
         """Where an answer to ``query`` is stored. Overridable, rarely needed."""
         return f"{self.kind}:{' '.join(query.split()).casefold()}"
 
+    def cache_matches(
+        self, answer: InstantAnswer, query: str, *, now: float  # noqa: ARG002
+    ) -> bool:
+        """Подходит ли запись запросу: относительная дата может измениться до TTL."""
+        return True
+
     def refresh(self, answer: InstantAnswer) -> InstantAnswer | None:  # noqa: ARG002
         """Rebuild a cached answer locally, or ``None`` when it cannot be.
 

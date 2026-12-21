@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -867,6 +868,10 @@ class TestSecretsStayOut:
 
 @pytest.mark.xdist_group("clipboard")
 @pytest.mark.skipif(sys.platform != "win32", reason="нужен настоящий буфер обмена Windows")
+@pytest.mark.skipif(
+    os.environ.get("AYRIS_TEST_DESKTOP") != "1",
+    reason="Нужен AYRIS_TEST_DESKTOP=1: тест меняет реальный рабочий стол",
+)
 class TestRealClipboard:
     """The parts a fake cannot check: that the win32 calls are spelled right.
 

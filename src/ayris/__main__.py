@@ -23,6 +23,7 @@ and argument errors do not pay for loading Qt.
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import signal
 import sys
 import threading
@@ -44,7 +45,7 @@ from ayris.core.app import (
     unregister_main_window,
 )
 from ayris.core.errors import AyrisError
-from ayris.core.paths import AppPaths, init_paths
+from ayris.core.paths import AppPaths, executable_dir, init_paths
 from ayris.utils.dpi import enable_per_monitor_dpi_awareness
 from ayris.utils.logger import LOG_LEVELS, get_logger, setup_logging, shutdown_logging
 
@@ -72,6 +73,7 @@ class CliOptions:
     log_level_from_cli: bool
     aec_self_test: bool = False
     aec_self_test_report: Path | None = None
+    obsidian_self_test: Path | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -96,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="JSON",
         help="сохранить результат --aec-self-test (также для windowed exe)",
+    )
+    parser.add_argument(
+        "--obsidian-self-test",
+        type=Path,
+        metavar="JSON",
+        help="проверить загрузку Obsidian в QtWebEngine и записать результат",
     )
     parser.add_argument(
         "--minimized",
@@ -159,6 +167,7 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
         log_level_from_cli=log_level_from_cli,
         aec_self_test=bool(namespace.aec_self_test),
         aec_self_test_report=namespace.aec_self_test_report,
+        obsidian_self_test=namespace.obsidian_self_test,
     )
 
 
@@ -257,7 +266,7 @@ def _run_application(options: CliOptions) -> int:
 
     # Imported here so that --version and argument errors do not load Qt.
     from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtGui import QGuiApplication, QIcon
     from PySide6.QtWidgets import QApplication
 
     from ayris.actions.timers import MissedPolicy, TimerScheduler, set_active_scheduler
@@ -290,6 +299,9 @@ def _run_application(options: CliOptions) -> int:
     app.setApplicationDisplayName(__app_name__)
     app.setApplicationVersion(__version__)
     app.setOrganizationName(__app_name__)
+    icon_path = executable_dir() / "resources" / "icons" / "ayris.ico"
+    if icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
     # Closing settings only hides them; the tray or an explicit action owns exit.
     app.setQuitOnLastWindowClosed(False)
     theme = ThemeManager(app)
@@ -371,7 +383,7 @@ def _run_application(options: CliOptions) -> int:
         # worker, returning the text and timing «Записать фразу» shows. The other
         # voice services stay None, so their buttons remain disabled as before.
         set_active_voice_services(
-            VoiceServices(transcribe_once=make_transcribe_once(worker_manager))
+            VoiceServices(transcribe_once=make_transcribe_once(worker_manager, report_engine=True))
         )
         ayris.add_component(
             Component(
@@ -389,13 +401,14 @@ def _run_application(options: CliOptions) -> int:
         # pipeline; it degrades softly while the workers are still starting.
         pipeline = install_pipeline(ayris, worker_manager)
 
-        def submit_text(text: str) -> None:
+        def submit_text(text: str, request_id: str = "") -> None:
             # run_text is synchronous by design (it returns a result); keep it off
             # the UI thread so a slow match or a spoken answer never freezes the
             # window. The dashboard already logged the line; events carry the rest.
             threading.Thread(
                 target=pipeline.run_text,
                 args=(text,),
+                kwargs={"request_id": request_id},
                 name="ayris-text-command",
                 daemon=True,
             ).start()
@@ -478,6 +491,7 @@ def _run_application(options: CliOptions) -> int:
             bus=ayris.bus,
             timer_provider=_OverlayTimers(),
             submit_text=submit_text,
+            submit_chat_text=submit_text,
             profiles=ayris.profile_manager.list_all,
             switch_profile=ayris.profile_manager.switch,
             profile_manager=ayris.profile_manager,
@@ -529,6 +543,14 @@ def _run_application(options: CliOptions) -> int:
             splash.finish()
             splash = None
         if should_run_onboarding(ayris.config):
+
+            def tutorial_command_name(command_id: int) -> str:
+                command = ayris.repositories.commands.get(command_id)
+                active = ayris.profile_manager.active
+                return (
+                    command.name if command is not None and command.profile_id == active.id else ""
+                )
+
             try:
                 run_onboarding(
                     build_services(
@@ -536,6 +558,8 @@ def _run_application(options: CliOptions) -> int:
                         ayris.config,
                         ayris.bus,
                         submit_text=submit_text,
+                        submit_probe=submit_text,
+                        command_name=tutorial_command_name,
                         worker=worker_manager,
                     ),
                     parent=window,
@@ -572,7 +596,13 @@ def _run_application(options: CliOptions) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Process entry point. Returns the process exit code."""
+    multiprocessing.freeze_support()
     options = parse_args(argv)
+
+    if options.obsidian_self_test is not None:
+        from ayris.gui.obsidian.view import run_obsidian_self_test
+
+        return EXIT_OK if run_obsidian_self_test(options.obsidian_self_test) else EXIT_FAILURE
 
     if options.aec_self_test:
         from ayris.audio.aec_self_test import run_self_test, write_report

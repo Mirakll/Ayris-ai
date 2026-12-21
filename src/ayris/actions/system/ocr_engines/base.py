@@ -90,6 +90,7 @@ class OcrText:
     blocks: tuple[OcrBlock, ...] = ()
     engine: str = ""
     language: str = ""
+    words: tuple[OcrBlock, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -120,6 +121,7 @@ class OcrText:
             blocks=kept,
             engine=self.engine,
             language=self.language,
+            words=self.words,
         )
 
     def on_screen(self, *, scale: float, origin: winapi.Rect) -> OcrText:
@@ -131,8 +133,9 @@ class OcrText:
         """
         if scale <= 0:
             raise ValueError(f"scale must be positive, got {scale}")
-        moved = tuple(
-            OcrBlock(
+
+        def move(block: OcrBlock) -> OcrBlock:
+            return OcrBlock(
                 text=block.text,
                 rect=winapi.Rect(
                     left=origin.left + round(block.rect.left / scale),
@@ -142,9 +145,14 @@ class OcrText:
                 ),
                 confidence=block.confidence,
             )
-            for block in self.blocks
+
+        return OcrText(
+            text=self.text,
+            blocks=tuple(map(move, self.blocks)),
+            engine=self.engine,
+            language=self.language,
+            words=tuple(map(move, self.words)),
         )
-        return OcrText(text=self.text, blocks=moved, engine=self.engine, language=self.language)
 
     def as_dict(self) -> dict[str, Any]:
         return {

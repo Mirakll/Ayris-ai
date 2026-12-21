@@ -19,8 +19,12 @@ hear when they asked whether to take a jacket.
 
 from __future__ import annotations
 
+import math
+import re
+import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from ayris.actions.system.providers.base import (
@@ -29,6 +33,7 @@ from ayris.actions.system.providers.base import (
     InstantProviderError,
 )
 from ayris.actions.system.providers.geocode import Place, geocode
+from ayris.actions.system.providers.worldtime import resolve_zone
 from ayris.nlu.numbers import plural_form
 
 if TYPE_CHECKING:
@@ -55,6 +60,64 @@ _CURRENT_FIELDS: Final = (
 
 #: The fields asked for in ``daily``: today's range, and nothing else.
 _DAILY_FIELDS: Final = "temperature_2m_max,temperature_2m_min"
+
+_PERIODS: Final = {
+    "morning": (range(6, 12), "утром"),
+    "day": (range(12, 18), "днём"),
+    "evening": (range(18, 24), "вечером"),
+    "night": (range(0, 6), "ночью"),
+    "daily": (range(0, 24), ""),
+}
+_TIME_WORDS: Final = re.compile(
+    r"\b(?:сегодня|завтра|послезавтра|сейчас|утром|утро|вечером|вечер|"
+    r"днем|днём|ночью|ночь|день)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WeatherQuery:
+    """Город отдельно от дня и времени прогноза; пустой period означает сейчас."""
+
+    city: str
+    day_offset: int = 0
+    period: str = ""
+
+    @property
+    def label(self) -> str:
+        day = ("сегодня", "завтра", "послезавтра")[self.day_offset]
+        return f"{day} {_PERIODS[self.period][1]}".strip() if self.period else ""
+
+
+def parse_weather_query(query: str) -> WeatherQuery:
+    """Разобрать временные слова, не отдавая их геокодеру как часть города."""
+    words = {match.group().casefold().replace("ё", "е") for match in _TIME_WORDS.finditer(query)}
+    days = words & {"сегодня", "завтра", "послезавтра"}
+    periods = {
+        key
+        for key, aliases in (
+            ("morning", {"утро", "утром"}),
+            ("day", {"днем"}),
+            ("evening", {"вечер", "вечером"}),
+            ("night", {"ночь", "ночью"}),
+        )
+        if words & aliases
+    }
+    if len(days) > 1 or len(periods) > 1:
+        raise InstantProviderError(
+            "ambiguous forecast time", user_message="Уточни один день и время прогноза."
+        )
+    offset = 2 if "послезавтра" in words else 1 if "завтра" in words else 0
+    period = next(iter(periods), "daily" if offset or "день" in words else "")
+    city = " ".join(_TIME_WORDS.sub(" ", query).split()).strip(" ,.!?")
+    return WeatherQuery(city=city, day_offset=offset, period=period)
+
+
+def _local_day(place: Place, *, now: float | None = None) -> date:
+    return datetime.fromtimestamp(
+        time.time() if now is None else now, resolve_zone(place.timezone)
+    ).date()
+
 
 #: WMO weather codes in Russian, as a forecast would read them out.
 #:
@@ -121,6 +184,9 @@ class Forecast:
     high_c: float | None = None
     low_c: float | None = None
     observed_at: str = ""
+    period: str = ""
+    period_label: str = ""
+    forecast_date: str = ""
 
     @property
     def condition_ru(self) -> str:
@@ -140,6 +206,8 @@ class Forecast:
             "high_c": None if self.high_c is None else round(self.high_c, 1),
             "low_c": None if self.low_c is None else round(self.low_c, 1),
             "observed_at": self.observed_at,
+            "period": self.period,
+            "forecast_date": self.forecast_date,
         }
 
 
@@ -153,6 +221,17 @@ def forecast_ru(forecast: Forecast) -> str:
     «Ощущается как» is included only when it differs from the reading by more
     than two degrees — otherwise it is noise in a sentence that has to be short.
     """
+    if forecast.period:
+        low = degrees_ru(
+            round(forecast.low_c if forecast.low_c is not None else forecast.temperature_c)
+        )
+        high = degrees_ru(
+            round(forecast.high_c if forecast.high_c is not None else forecast.temperature_c)
+        )
+        return (
+            f"В {_prepositional(forecast.place.spoken)} {forecast.period_label} "
+            f"по прогнозу от {low} до {high}."
+        )
     temperature = round(forecast.temperature_c)
     parts = [f"В {_prepositional(forecast.place.spoken)} {degrees_ru(temperature)}"]
     if forecast.condition_ru:
@@ -195,6 +274,7 @@ _CASE_ENDINGS: Final[tuple[tuple[str, str], ...]] = (
     ("ква", "кве"),
     ("бург", "бурге"),
     ("град", "граде"),
+    ("тер", "тере"),
     ("ия", "ии"),
     ("ая", "ой"),
     ("ка", "ке"),
@@ -240,7 +320,9 @@ def parse_forecast(payload: Any, place: Place) -> Forecast:
 
 def _number(value: Any) -> float | None:
     """A float from a JSON value, or ``None`` when it is not a number."""
-    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+    if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
 
 
 def _integer(value: Any) -> int | None:
@@ -289,23 +371,90 @@ class WeatherProvider(InstantProvider):
             InstantOffline: Neither service could be reached.
             InstantProviderError: A response that cannot be read.
         """
-        place = geocode(self.fetcher, query, language=self._language)
+        request = parse_weather_query(query)
+        place = geocode(self.fetcher, request.city, language=self._language)
+        day = _local_day(place) + timedelta(days=request.day_offset) if request.period else None
+        params: dict[str, str | int | float] = {
+            "latitude": place.latitude,
+            "longitude": place.longitude,
+            "wind_speed_unit": "ms",
+            "timezone": "auto",
+        }
+        if day is None:
+            params.update(current=_CURRENT_FIELDS, daily=_DAILY_FIELDS, forecast_days=1)
+        else:
+            params.update(
+                hourly=_CURRENT_FIELDS, start_date=day.isoformat(), end_date=day.isoformat()
+            )
         payload = self.fetcher.get_json(
             FORECAST_URL,
-            params={
-                "latitude": place.latitude,
-                "longitude": place.longitude,
-                "current": _CURRENT_FIELDS,
-                "daily": _DAILY_FIELDS,
-                "wind_speed_unit": "ms",
-                "timezone": "auto",
-                "forecast_days": 1,
-            },
+            params=params,
         )
-        forecast = parse_forecast(payload, place)
+        forecast = (
+            parse_forecast(payload, place)
+            if day is None
+            else _period_forecast(payload, place, request, day)
+        )
         return InstantAnswer(
             kind=self.kind,
             message_ru=forecast_ru(forecast),
             data=forecast.as_dict(),
             source="open-meteo.com",
         )
+
+    def cache_matches(self, answer: InstantAnswer, query: str, *, now: float) -> bool:
+        request = parse_weather_query(query)
+        if not request.period:
+            return True
+        place_data = answer.data.get("place")
+        if not isinstance(place_data, Mapping):
+            return False
+        zone = place_data.get("timezone")
+        if not isinstance(zone, str) or not zone:
+            return False
+        day = datetime.fromtimestamp(now, resolve_zone(zone)).date() + timedelta(
+            days=request.day_offset
+        )
+        return (
+            answer.data.get("forecast_date") == day.isoformat()
+            and answer.data.get("period") == request.period
+        )
+
+
+def _period_forecast(payload: Any, place: Place, query: WeatherQuery, day: date) -> Forecast:
+    """Читать только часы запрошенного периода; текущая погода их не заменяет."""
+    hourly = payload.get("hourly") if isinstance(payload, Mapping) else None
+    hours = _PERIODS[query.period][0]
+    readings: dict[int, dict[str, Any]] = {}
+    if isinstance(hourly, Mapping) and isinstance(hourly.get("time"), list):
+        for index, raw_time in enumerate(hourly["time"]):
+            try:
+                moment = datetime.fromisoformat(raw_time)
+            except (TypeError, ValueError):
+                continue
+            if moment.tzinfo is not None:
+                moment = moment.astimezone(resolve_zone(place.timezone))
+            if moment.date() != day or moment.hour not in hours:
+                continue
+            reading = {
+                field: values[index]
+                for field, values in hourly.items()
+                if isinstance(values, list) and index < len(values)
+            }
+            if _number(reading.get("temperature_2m")) is not None:
+                readings[moment.hour] = reading
+    if any(hour not in readings for hour in hours):
+        raise InstantProviderError(
+            f"forecast lacks hours for {day} {query.period}",
+            user_message="Сервис не прислал прогноз на запрошенное время.",
+        )
+    temperatures = [float(readings[hour]["temperature_2m"]) for hour in hours]
+    representative = readings[hours[len(hours) // 2]]
+    return replace(
+        parse_forecast({"current": representative}, place),
+        high_c=max(temperatures),
+        low_c=min(temperatures),
+        period=query.period,
+        period_label=query.label,
+        forecast_date=day.isoformat(),
+    )

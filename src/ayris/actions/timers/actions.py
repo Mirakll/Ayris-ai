@@ -15,10 +15,10 @@ from typing import ClassVar
 from pydantic import Field
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.actions.timers.schedule import cron_daily, cron_weekly, next_fire, remaining
-from ayris.actions.timers.scheduler import active_scheduler
+from ayris.actions.timers.scheduler import active_scheduler, cancel_timer_checked
 from ayris.core.database import get_database
 from ayris.core.models import Timer, TimerKind, utc_now
 from ayris.core.repositories import Repositories
@@ -29,10 +29,16 @@ _WEEKDAY_RU: tuple[str, ...] = ("вс", "пн", "вт", "ср", "чт", "пт", 
 
 
 def _create(timer: Timer) -> Timer:
+    check_action_active()
     scheduler = active_scheduler()
     if scheduler is not None:
         return scheduler.add(timer)
-    return Repositories(get_database()).timers.create(timer)
+    repos = Repositories(get_database())
+    with repos.database.transaction():
+        check_action_active()
+        created = repos.timers.create(timer)
+        check_action_active()
+    return created
 
 
 def _human_duration(seconds: int) -> str:
@@ -64,13 +70,36 @@ class SetTimer(Action):
         label: str = Field(default="", max_length=200, title="Название")
 
     def run(self, params: Params) -> ActionResult[int]:
+        check_action_active()
         fire_at = utc_now() + timedelta(seconds=params.seconds)
         label = params.label or f"Таймер на {_human_duration(params.seconds)}"
         created = _create(Timer(label=label, kind=TimerKind.TIMER, fire_at=fire_at))
+        check_action_active()
+        scheduler = active_scheduler()
+        observed = (
+            scheduler.get(created.id)
+            if scheduler is not None and created.id is not None
+            else Repositories(get_database()).timers.get(created.id or 0)
+        )
+        if (
+            observed is None
+            or not observed.enabled
+            or observed.kind is not TimerKind.TIMER
+            or observed.cron
+            or observed.fire_at != fire_at
+        ):
+            return ActionResult.failed("Не смогла подтвердить создание таймера")
+        check_action_active()
         return ActionResult.done(
             f"Таймер поставлен на {_human_duration(params.seconds)}",
             value=created.id,
-            data={"timer_id": created.id, "fire_at": fire_at.isoformat()},
+            data={
+                "timer_id": created.id,
+                "fire_at": fire_at.isoformat(),
+                "kind": str(created.kind),
+                "label": label,
+                "verified": True,
+            },
         )
 
 
@@ -159,16 +188,37 @@ class CancelTimer(Action):
     )
 
     class Params(ActionParams):
-        timer_id: int | None = Field(default=None, title="Идентификатор")
+        timer_id: int | None = Field(default=None, gt=0, title="Идентификатор")
         label: str = Field(default="", max_length=200, title="Название или его часть")
+        expected_fire_at: datetime | None = Field(default=None, title="Ожидаемое срабатывание")
+        expected_kind: TimerKind | None = Field(default=None, title="Ожидаемый вид записи")
 
     def run(self, params: Params) -> ActionResult[int]:
+        check_action_active()
         scheduler = active_scheduler()
         if params.timer_id is not None:
-            ok = scheduler.cancel(params.timer_id) if scheduler else _repo_cancel(params.timer_id)
+            ok = (
+                scheduler.cancel_checked(
+                    params.timer_id,
+                    expected_kind=params.expected_kind,
+                    expected_fire_at=params.expected_fire_at,
+                )
+                if scheduler is not None
+                else cancel_timer_checked(
+                    Repositories(get_database()),
+                    params.timer_id,
+                    expected_kind=params.expected_kind,
+                    expected_fire_at=params.expected_fire_at,
+                )
+            )
             if not ok:
-                return ActionResult.failed("Такого таймера нет")
-            return ActionResult.done("Отменил", value=1)
+                return ActionResult.failed("Таймер уже сработал, удалён или изменился")
+            check_action_active()
+            return ActionResult.done(
+                "Отменил",
+                value=1,
+                data={"timer_id": params.timer_id, "verified": True, "cancelled": True},
+            )
         if not params.label.strip():
             return ActionResult.failed("Нужен идентификатор или название таймера")
         cancelled = (
@@ -176,6 +226,7 @@ class CancelTimer(Action):
             if scheduler
             else _repo_cancel_by_label(params.label)
         )
+        check_action_active()
         if not cancelled:
             return ActionResult.failed(f"Не нашёл таймер «{params.label}»")
         word = "таймер" if len(cancelled) == 1 else "таймеров"
@@ -215,10 +266,6 @@ def _left(delta: timedelta) -> str:
 
 
 # -- repository fallbacks used when no scheduler is running --------------------
-
-
-def _repo_cancel(timer_id: int) -> bool:
-    return Repositories(get_database()).timers.delete(timer_id)
 
 
 def _repo_cancel_by_label(text: str) -> list[int]:

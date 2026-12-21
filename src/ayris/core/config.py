@@ -77,6 +77,8 @@ __all__ = [
     "AutofillActionsConfig",
     "BrowserActionsConfig",
     "ClipboardActionsConfig",
+    "CloudLlmConnection",
+    "CloudLlmProvider",
     "CommandsConfig",
     "ConfigChange",
     "ConfigChanged",
@@ -287,7 +289,7 @@ class GeneralConfig(ConfigSection):
         description="Номер шага, на котором прервали мастер, чтобы продолжить с того же места",
     )
     show_splash: bool = Field(
-        default=True,
+        default=False,
         description="Показывать заставку с лого и сферой при каждом запуске",
     )
     single_instance: bool = Field(
@@ -375,6 +377,16 @@ class SttConfig(ConfigSection):
         default="auto",
         description="offline — только локально, online — только облако, auto — облако с откатом",
     )
+    cloud_enabled: bool = Field(
+        default=False,
+        description="Разрешить отправку записанной фразы облачному распознавателю",
+    )
+
+    @property
+    def active_mode(self) -> Literal["offline", "online", "auto"]:
+        """У старых профилей распознавание остаётся локальным до явного включения."""
+        return self.mode if self.cloud_enabled else "offline"
+
     offline_engine: Literal["gigaam", "vosk", "whisper"] = Field(
         default="gigaam",
         description="Локальный движок распознавания",
@@ -503,7 +515,6 @@ class TtsConfig(ConfigSection):
     output_device: str = Field(
         default="",
         description="Устройство вывода. Пусто — системное по умолчанию",
-        json_schema_extra=_restart(RestartScope.TTS),
     )
     cloud_fallback: bool = Field(
         default=False,
@@ -525,6 +536,22 @@ class TtsConfig(ConfigSection):
         default="",
         description="Модель синтеза для OpenAI-совместимого облачного сервиса",
         json_schema_extra=_restart(RestartScope.TTS),
+    )
+    yandex_voice: str = Field(
+        default="",
+        description="Идентификатор голоса SpeechKit, например alena",
+    )
+    yandex_folder_id: str = Field(
+        default="",
+        description="Каталог SpeechKit для синтеза. У API-ключа есть свой каталог",
+    )
+    local_fallback_engine: Literal["piper", "silero", "xtts"] = Field(
+        default="piper",
+        description="Локальный резерв при выборе облачного синтеза",
+    )
+    local_fallback_voice: str = Field(
+        default="",
+        description="Голос локального резерва. Пусто — голос по умолчанию движка",
     )
     duck_other_audio: bool = Field(
         default=True,
@@ -795,6 +822,29 @@ class VoiceConfig(ConfigSection):
     )
 
 
+CloudLlmProvider = Literal[
+    "openai", "anthropic", "openrouter", "deepseek", "gigachat", "yandex", "gemini", "custom"
+]
+
+
+class CloudLlmConnection(ConfigSection):
+    """A reusable cloud connection. Only the credential name is kept here."""
+
+    provider: CloudLlmProvider
+    model: str = Field(min_length=1)
+    host: str = ""
+    credential_ref: str
+
+    @field_validator("credential_ref")
+    @classmethod
+    def _valid_credential_ref(cls, value: str) -> str:
+        from ayris.core.secrets import is_valid_ref
+
+        if not is_valid_ref(value):
+            raise ValueError("Недопустимое имя записи ключа")
+        return value
+
+
 class AiConfig(ConfigSection):
     """Tab «ИИ / LLM» — the three toggles, providers, prompts and memory."""
 
@@ -823,19 +873,7 @@ class AiConfig(ConfigSection):
         le=50,
         description="Максимум шагов «рассуждение-и-действие» за один запрос агента",
     )
-    provider: Literal[
-        "ollama",
-        "lmstudio",
-        "llamacpp",
-        "openai",
-        "anthropic",
-        "openrouter",
-        "deepseek",
-        "gigachat",
-        "yandex",
-        "gemini",
-        "custom",
-    ] = Field(
+    provider: Literal["ollama", "lmstudio", "llamacpp", CloudLlmProvider] = Field(
         default="llamacpp",
         description="Поставщик языковой модели",
         json_schema_extra=_restart(RestartScope.LLM),
@@ -872,8 +910,7 @@ class AiConfig(ConfigSection):
         description=(
             "Адрес сервера моделей: локального (Ollama, LM Studio) или, для "
             "провайдера «custom», базовый URL любого OpenAI-совместимого API "
-            "(например https://openrouter.ai/api/v1). Для Gemini можно указать "
-            "известный шлюз Ayris, пустое поле оставляет прямой адрес Google"
+            "(например https://openrouter.ai/api/v1)"
         ),
         json_schema_extra=_restart(RestartScope.LLM),
     )
@@ -887,6 +924,12 @@ class AiConfig(ConfigSection):
             "Недавно выбранные модели по каждому поставщику — чтобы не вводить имя "
             "заново. Заполняется вкладкой «ИИ», перезапуска не требует"
         ),
+    )
+    saved_connections: tuple[CloudLlmConnection, ...] = Field(
+        default=(), description="Сохранённые подключения к облачным языковым моделям"
+    )
+    credential_revision: int = Field(
+        default=0, ge=0, description="Версия записи ключа для обновления клиента языковой модели"
     )
     temperature: float = Field(
         default=0.7,
@@ -1631,9 +1674,8 @@ class FilesActionsConfig(ConfigSection):
     """Sub-section ``[actions.files]`` — что файловым действиям можно трогать.
 
     ``allowed_dirs`` — белый список корней, и ничего вне их действие не читает,
-    не пишет и не удаляет. Пустой список по умолчанию означает «доступа нет»:
-    файловые операции безопасны ровно до тех пор, пока пользователь сам не
-    назовёт папку, с которой готов их разрешить.
+    не пишет и не удаляет. По умолчанию разрешены личные Desktop, Documents и
+    Downloads. Пустой список означает «доступа нет».
 
     ``delete_to_trash`` отправляет удаляемое в корзину вместо безвозвратного
     стирания — восстановимое поведение по умолчанию. ``max_read_bytes``
@@ -1644,13 +1686,20 @@ class FilesActionsConfig(ConfigSection):
     """
 
     allowed_dirs: list[str] = Field(
-        default_factory=list,
+        default_factory=lambda: ["~/Desktop", "~/Documents", "~/Downloads"],
         max_length=64,
         description="Папки, с которыми разрешены файловые действия; пусто — доступа нет",
     )
     delete_to_trash: bool = Field(
         default=True,
         description="Удалять в корзину, а не безвозвратно",
+    )
+    allow_safe_without_confirmation: bool = Field(
+        default=False,
+        description=(
+            "Запомнить разрешение на корзину и перемещение без перезаписи "
+            "в разрешённых папках; остальные подтверждения сохраняются"
+        ),
     )
     max_read_bytes: int = Field(
         default=1_048_576,
@@ -2070,6 +2119,14 @@ class PrivacyConfig(ConfigSection):
         ge=0,
         le=3650,
         description="Удалять журнал аудита старше стольких дней. 0 — не удалять по сроку",
+    )
+    dialog_retention_days: int = Field(
+        default=7,
+        ge=0,
+        le=3650,
+        description=(
+            "Срок хранения диалогов чата в днях (3, 7, 31). " "По умолчанию 7 дней. 0 — бессрочно."
+        ),
     )
     last_cleanup_at: str = Field(
         default="",
@@ -2937,12 +2994,16 @@ class ConfigManager:
             self._settings = target
             self._remember_state()
 
-    def apply(self, values: Mapping[str, Any]) -> ConfigChanged:
+    def apply(
+        self, values: Mapping[str, Any] | Callable[[Settings], Mapping[str, Any]]
+    ) -> ConfigChanged:
         """Change fields by dotted path, validate, save, and notify.
 
         This is what the settings window calls on «Применить»::
 
             manager.apply({"voice.tts.speed": 1.2, "overlay.rotation_speed": 0.8})
+
+        A callable computes updates from the current settings under the same lock.
 
         Raises:
             ConfigError: The result would not validate. Nothing is saved and the
@@ -2953,6 +3014,8 @@ class ConfigManager:
             already there.
         """
         with self._lock:
+            if callable(values):
+                values = values(self._settings)
             payload = dump_settings(self._settings)
             for dotted, value in values.items():
                 _assign(payload, dotted.split("."), value)

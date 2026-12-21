@@ -34,13 +34,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol
 from urllib.parse import quote, urlsplit
 
 from pydantic import Field
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.actions.system.app_index import AppNotFound, get_app_index
 from ayris.actions.system.apps import LaunchRequest
@@ -368,7 +368,7 @@ _PROVIDER_FORMS: Final[Mapping[str, str]] = {
 }
 
 
-def search_url(query: str, provider: str = "") -> tuple[str, str]:
+def search_url(query: str, provider: str = "", *, mode: str = "web") -> tuple[str, str]:
     """Build a search URL. Returns the provider actually used and the URL.
 
     Args:
@@ -394,6 +394,25 @@ def search_url(query: str, provider: str = "") -> tuple[str, str]:
             f"unknown search provider {name!r}",
             problems=[ParamProblem("provider", f"нет провайдера {name}")],
             user_message=f"Не знаю поисковик «{name}». Настроены: {listed}.",
+        )
+    if mode == "images":
+        image_templates = {
+            "google": "https://www.google.com/search?tbm=isch&q={query}",
+            "yandex": "https://yandex.ru/images/search?text={query}",
+            "duckduckgo": "https://duckduckgo.com/?q={query}&iax=images&ia=images",
+        }
+        image_template = image_templates.get(name)
+        if image_template is None:
+            raise ActionParamsInvalid(
+                f"no image search for {name!r}",
+                problems=[ParamProblem("provider", "нет поиска картинок")],
+                user_message=f"У поисковика «{name}» не настроен поиск картинок.",
+            )
+        template = image_template
+    elif mode != "web":
+        raise ActionParamsInvalid(
+            f"unknown search mode {mode!r}",
+            problems=[ParamProblem("mode", "нужен web или images")],
         )
     # ``quote`` and not ``quote_plus``: the templates put the placeholder in a
     # path as often as in a query string, and a literal ``+`` in a path means a
@@ -462,7 +481,7 @@ class WinApiOpener:
         target = request.browser or request.url
         arguments = request.shell_arguments if request.browser else ""
         try:
-            return winapi.shell_execute(target, arguments=arguments)
+            return winapi.shell_execute_independent(target, arguments=arguments)
         except winapi.WinApiError as exc:
             raise ActionError(
                 f"failed to open {request.command_ru!r}: {exc}",
@@ -693,6 +712,7 @@ class OpenURL(Action):
             profile=params.profile,
             allow_local=params.allow_local,
         )
+        check_action_active()
         pid = get_opener().open(request)
         _log.info("открываю %s: %s (pid %s)", request.url, request.command_ru, pid)
         where = f" в {request.browser_name}" if request.browser_name else ""
@@ -733,11 +753,14 @@ class SearchWeb(Action):
         name="SearchWeb",
         category=ActionCategory.WEB,
         title_ru="Найти в интернете",
-        description_ru="Открыть поиск по запросу в выбранном поисковике",
+        description_ru="Открыть поиск: mode=web для страниц, images для фотографий и картинок",
         timeout_ms=15_000,
     )
 
     class Params(ActionParams):
+        mode: Literal["web", "images"] = Field(
+            default="web", description="Тип выдачи: web — страницы, images — картинки"
+        )
         query: str = Field(
             min_length=1,
             max_length=1_000,
@@ -769,21 +792,24 @@ class SearchWeb(Action):
         query = params.query
         if not provider:
             provider, query = split_provider(query)
-        name, url = search_url(query, provider)
+        name, url = search_url(query, provider, mode=params.mode)
         request = build_open_request(
             url,
             browser=params.browser,
             new_window=params.new_window,
             private=params.private,
         )
+        check_action_active()
         pid = get_opener().open(request)
         _log.info("поиск «%s» в %s: %s", query.strip(), name, request.url)
         return ActionResult.done(
-            f"Ищу «{query.strip()}» в {_provider_ru(name)}.",
+            f"Ищу {'картинки ' if params.mode == 'images' else ''}"
+            f"«{query.strip()}» в {_provider_ru(name)}.",
             value=request.url,
             detail=f"searched {name}: {request.command_ru} as pid {pid}",
             data={
                 "provider": name,
+                "mode": params.mode,
                 "query": query.strip(),
                 "url": request.url,
                 "browser": request.browser,

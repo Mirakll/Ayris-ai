@@ -57,11 +57,13 @@ Groups:
 from __future__ import annotations
 
 import sys
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import ValidationError
 
+from ayris.actions import registry as registry_module
 from ayris.actions.base import FieldKind, build_schema
 from ayris.actions.system.audio import (
     AdjustVolume,
@@ -96,7 +98,7 @@ from ayris.actions.system.audio_devices import (
     match_devices,
     set_device_backend,
 )
-from ayris.core.errors import ActionUnavailable
+from ayris.core.errors import ActionError, ActionUnavailable
 from ayris.utils.winapi import COM_ERRORS
 
 if TYPE_CHECKING:
@@ -302,6 +304,87 @@ def devices() -> Iterator[FakeDevices]:
 # --------------------------------------------------------------------------- #
 # Percent ↔ scalar
 # --------------------------------------------------------------------------- #
+
+
+class TestAddressedAudio:
+    """Выбранное устройство и подтверждённая запись важнее текущего default."""
+
+    @pytest.mark.parametrize(
+        "action_class,params,expected",
+        [
+            (SetVolume, {"level": 61}, 61),
+            (AdjustVolume, {"direction": "down", "amount": 10}, 40),
+            (MuteToggle, {"mode": "on"}, 50),
+        ],
+    )
+    def test_device_id_is_used_for_both_reads_and_writes(
+        self, audio, devices, monkeypatch, action_class, params, expected
+    ):
+        original = audio.get_master_volume
+        read_ids = []
+
+        def read(kind: DeviceKind, device_id: str = "") -> VolumeState:
+            read_ids.append(device_id)
+            assert device_id == "{hdmi}"
+            return original(kind, device_id)
+
+        monkeypatch.setattr(audio, "get_master_volume", read)
+        result = action_class().run(
+            action_class.Params(**params, device="Динамики", device_id="{hdmi}")
+        )
+        assert result.ok and result.value.level == expected
+        assert read_ids == ["{hdmi}", "{hdmi}"]
+        assert all(call[2] == "{hdmi}" for call in audio.volume_calls + audio.mute_calls)
+        assert devices.default_device().device_id == "{spk}"
+
+    def test_missing_id_never_writes_to_the_default_device(self, audio, devices, monkeypatch):
+        def missing(kind: DeviceKind, device_id: str = "") -> VolumeState:
+            assert device_id == "{removed}"
+            raise DeviceUnavailable("gone")
+
+        monkeypatch.setattr(audio, "get_master_volume", missing)
+        with pytest.raises(DeviceUnavailable):
+            SetVolume().run(SetVolume.Params(level=70, device_id="{removed}"))
+        assert audio.volume_calls == []
+        assert devices.default_device().device_id == "{spk}"
+
+    @pytest.mark.parametrize("failure", ["raise", "level", "mute"])
+    def test_setter_acceptance_without_confirmed_readback_is_not_success(
+        self, audio, monkeypatch, failure
+    ):
+        original = audio.get_master_volume
+
+        def read(kind: DeviceKind, device_id: str = "") -> VolumeState:
+            state = original(kind, device_id)
+            if audio.reads == 1:
+                return state
+            if failure == "raise":
+                raise DeviceUnavailable("disconnected after write")
+            return state.with_level(10) if failure == "level" else state.with_mute(True)
+
+        monkeypatch.setattr(audio, "get_master_volume", read)
+        with pytest.raises(ActionError) as caught:
+            SetVolume().run(SetVolume.Params(level=70, device_id="{hdmi}"))
+        assert audio.volume_calls == [(0.7, DeviceKind.OUTPUT, "{hdmi}")]
+        assert "провери" in caught.value.user_message or "подтвердило" in caught.value.user_message
+
+    def test_cancellation_after_read_prevents_the_write(self, audio, monkeypatch):
+        cancelled = threading.Event()
+        original = audio.get_master_volume
+
+        def read(kind: DeviceKind, device_id: str = "") -> VolumeState:
+            state = original(kind, device_id)
+            cancelled.set()
+            return state
+
+        monkeypatch.setattr(audio, "get_master_volume", read)
+        token = registry_module._ACTION_DEADLINE.set((None, threading.Event(), cancelled.is_set))
+        try:
+            with pytest.raises(ActionError, match="cancelled"):
+                SetVolume().run(SetVolume.Params(level=70, device_id="{hdmi}"))
+        finally:
+            registry_module._ACTION_DEADLINE.reset(token)
+        assert audio.volume_calls == audio.mute_calls == []
 
 
 class TestConversion:

@@ -38,6 +38,7 @@ Groups:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -49,11 +50,15 @@ from ayris.nlu.anaphora import resolve_anaphora
 from ayris.nlu.context import (
     DEFAULT_FOLLOWUP_TTL,
     DEFAULT_PENDING_TTL,
+    ContextObject,
+    ContextSnapshot,
+    ContextTtl,
     DialogContext,
     LastCommand,
     ObjectKind,
     PendingKind,
     PendingRequest,
+    WindowInfo,
 )
 from ayris.nlu.followup import (
     CANCEL_PHRASES,
@@ -69,6 +74,7 @@ from ayris.nlu.followup import (
     ask_slot,
     confirm_command,
     is_cancel_phrase,
+    looks_like_new_command,
     publish_cancel,
     repeat_mode,
     resolve_followup,
@@ -309,6 +315,139 @@ class TestRepeatAction:
         assert result.speak == ""
 
 
+class TestVerifiedRepeats:
+    """Повтор сохраняет проверенную цель и не восстанавливает её по имени."""
+
+    @staticmethod
+    def target() -> ContextObject:
+        return ContextObject(
+            kind=ObjectKind.WINDOW,
+            name="Заметки",
+            value="101:42",
+            source="window-provider",
+            verified=True,
+            params={"hwnd": 101, "pid": 42},
+            profile_id=1,
+            window_identity=(101, 42),
+            at=BASE_TIME,
+        )
+
+    def test_confirmation_keeps_action_phrase_original_target_and_request(self):
+        target = self.target()
+        command = LastCommand(
+            action="CloseWindow",
+            phrase="закрой окно заметки",
+            slots=target.params,
+            target=target,
+            dangerous=True,
+        )
+        pending = confirm_command(command, request_id="original-request")
+        assert pending.action == "CloseWindow"
+        assert pending.phrase == "закрой окно заметки"
+        assert pending.target is target
+        assert pending.profile_id == 1
+        assert pending.window_identity == (101, 42)
+        assert pending.request_id == "original-request"
+        assert pending.known == {"hwnd": 101, "pid": 42}
+
+    @pytest.mark.parametrize("phrase", ["повтори", "ещё раз"])
+    @pytest.mark.parametrize(
+        "action",
+        [
+            "AdjustVolume",
+            "SetVolume",
+            "YMNext",
+            "RunApp",
+            "FocusWindow",
+            "CloseWindow",
+            "FileInfo",
+            "CancelTimer",
+        ],
+    )
+    def test_a_restored_builtin_without_verified_target_cannot_repeat(
+        self, context, action, phrase
+    ):
+        context.remember_command(action=action, slots={"target": "старый адресат"})
+        assert resolve_followup(phrase, context.snapshot()).kind is FollowUpKind.UNAVAILABLE
+
+    @pytest.mark.parametrize("phrase", ["повтори", "ещё раз"])
+    def test_restored_file_info_cannot_reuse_the_persisted_path(self, phrase: str) -> None:
+        path = "C:/Ayris-test/отчёт.txt"
+        target = replace(
+            self.target(),
+            kind=ObjectKind.FILE,
+            name="отчёт.txt",
+            value=path,
+            source="explorer_selection",
+            params={"path": path},
+        )
+        command = LastCommand(
+            action="FileInfo",
+            phrase="сведения о выбранном файле",
+            slots=target.params,
+            target=target,
+            at=BASE_TIME,
+        )
+        current = ContextSnapshot(
+            at=BASE_TIME,
+            profile_id=1,
+            touched_at=BASE_TIME,
+            window=WindowInfo(title="Проводник", pid=42, hwnd=101),
+            command=command,
+        )
+        assert resolve_followup(phrase, current).kind is FollowUpKind.REPEAT_ACTION
+
+        restored = LastCommand.from_json(command.as_json())
+        assert restored is not None and restored.target is None
+        assert restored.slots["path"] == path
+        answer = resolve_followup(phrase, replace(current, command=restored))
+        assert answer.kind is FollowUpKind.UNAVAILABLE
+        assert answer.pending is None and answer.command is None
+
+    def test_a_user_macro_keeps_its_own_execution_and_confirmation_path(self, context):
+        context.remember_command(command_id=7, action="CloseWindow", dangerous=True)
+        result = resolve_followup("ещё раз", context.snapshot())
+        assert result.kind is FollowUpKind.CONFIRM
+        assert result.pending is not None and result.pending.command_id == 7
+
+    @pytest.mark.parametrize(
+        "updates",
+        [
+            {"verified": False},
+            {"source": "mention"},
+            {"profile_id": 2},
+            {"at": BASE_TIME - timedelta(days=1)},
+            {"at": BASE_TIME + timedelta(seconds=1)},
+            {"window_identity": (102, 43)},
+        ],
+    )
+    def test_an_invalid_target_cannot_be_repeated_or_confirmed(self, updates):
+        target = replace(self.target(), **updates)
+        state = ContextSnapshot(
+            at=BASE_TIME,
+            profile_id=1,
+            window=WindowInfo(title="Заметки", pid=42, hwnd=101),
+            touched_at=BASE_TIME,
+            command=LastCommand(action="CloseWindow", target=target, dangerous=True),
+        )
+        result = resolve_followup("ещё раз", state)
+        assert result.kind is FollowUpKind.UNAVAILABLE
+        assert result.pending is None
+
+    def test_a_verified_target_survives_confirmation_as_the_same_object(self):
+        target = self.target()
+        state = ContextSnapshot(
+            at=BASE_TIME,
+            profile_id=1,
+            window=WindowInfo(title="Заметки", pid=42, hwnd=101),
+            touched_at=BASE_TIME,
+            command=LastCommand(action="CloseWindow", target=target, dangerous=True),
+        )
+        result = resolve_followup("ещё раз", state)
+        assert result.kind is FollowUpKind.CONFIRM
+        assert result.pending is not None and result.pending.target is target
+
+
 class TestSlotQuestions:
     """The wording of a question about a missing slot."""
 
@@ -362,6 +501,14 @@ class TestSlotQuestions:
             "громкость", slot_type=BuiltinSlotType.VOLUME.value, question="Насколько?"
         )
         assert pending.question == "Насколько?"
+
+    def test_remaining_macro_slots_are_preserved_for_the_next_question(self):
+        remaining = (("когда", "time"), ("название", "str"))
+        pending = ask_slot("кому", slot_type="str", command_id=7, remaining_slots=remaining)
+        assert pending.remaining_slots == remaining
+        result = answer_pending(pending, "маме")
+        assert result.status is AnswerStatus.FILLED
+        assert result.request is not None and result.request.remaining_slots == remaining
 
 
 class TestSlotClarification:
@@ -472,6 +619,145 @@ class TestSlotClarification:
         assert context.pending() is None
         result = answer_pending(context.pending(), "сорок", registry=registry)
         assert result.status is AnswerStatus.NOT_PENDING
+
+
+class TestPendingCommandChange:
+    @pytest.mark.parametrize("phrase", ["потише", "музыка", "ночной режим"])
+    def test_a_matched_command_releases_a_slot_without_spending_an_attempt(self, phrase, registry):
+        pending = ask_slot("duration", slot_type="duration")
+        result = answer_pending(pending, phrase, registry=registry, new_command=True)
+        assert result.status is AnswerStatus.NEW_COMMAND
+        assert not result.handled
+        assert result.request is pending
+        assert result.retry is None and pending.attempts == 0
+
+    @pytest.mark.parametrize(
+        "phrase", ["открой блокнот", "закрой его", "покажи таймеры", "ещё раз"]
+    )
+    def test_an_explicit_new_command_is_not_taken_as_a_free_text_answer(self, phrase):
+        pending = ask_slot("label", slot_type="str")
+        assert looks_like_new_command(phrase)
+        assert answer_pending(pending, phrase).status is AnswerStatus.NEW_COMMAND
+
+    @pytest.mark.parametrize("phrase", ["блокнот", "пять минут", "чай", "второй"])
+    def test_a_bare_slot_value_is_not_a_new_command(self, phrase):
+        assert not looks_like_new_command(phrase)
+
+    def test_cancel_and_confirmation_answers_outrank_matched_commands(self):
+        pending = confirm_command(LastCommand(action="Shutdown", dangerous=True))
+        assert answer_pending(pending, "отмена", new_command=True).status is AnswerStatus.CANCELLED
+        assert answer_pending(pending, "да", new_command=True).status is AnswerStatus.CONFIRMED
+        assert answer_pending(pending, "нет", new_command=True).status is AnswerStatus.DECLINED
+
+    def test_a_retry_keeps_the_absolute_question_deadline(self, clock, registry):
+        context = DialogContext(
+            clock=clock, window_probe=lambda: None, autosave=False, ttl=ContextTtl(pending=10)
+        )
+        original = context.set_pending(ask_slot("duration", slot_type="duration"))
+        clock.advance(8)
+        answer = answer_pending(context.pending(), "не знаю", registry=registry)
+        assert answer.status is AnswerStatus.RETRY and answer.retry is not None
+        assert answer.retry.at == original.at
+        context.set_pending(answer.retry)
+        clock.advance(3)
+        assert context.pending() is None
+
+    @pytest.mark.parametrize(
+        "phrase",
+        ["пять минут и открой блокнот", "пять минут ерунда", "-5 минут", "0 секунд"],
+    )
+    def test_a_fast_timer_answer_must_be_one_complete_duration(self, phrase, registry):
+        pending = PendingRequest(
+            kind=PendingKind.SLOT,
+            question="На сколько?",
+            slot="duration",
+            slot_type="duration",
+            action="SetTimer",
+        )
+        assert answer_pending(pending, phrase, registry=registry).status is AnswerStatus.RETRY
+
+    def test_a_typed_slot_with_unknown_parser_does_not_accept_raw_text(self, registry):
+        pending = ask_slot("value", slot_type="missing-type")
+        assert answer_pending(pending, "текст", registry=registry).status is AnswerStatus.RETRY
+
+
+class TestPendingChoices:
+    @staticmethod
+    def request() -> PendingRequest:
+        target = TestVerifiedRepeats.target()
+        return PendingRequest(
+            kind=PendingKind.CHOICE,
+            question="Какое окно?",
+            action="CloseWindow",
+            request_id="original",
+            known={"reason": "пользователь"},
+            choices=(
+                target,
+                replace(target, name="Дом", value="102:43", params={"hwnd": 102, "pid": 43}),
+            ),
+            at=BASE_TIME,
+        )
+
+    @pytest.mark.parametrize("phrase", ["2", "два", "второе", "Дом"])
+    def test_choice_uses_frozen_target_params(self, phrase):
+        pending = self.request()
+        result = answer_pending(pending, phrase)
+        assert result.status is AnswerStatus.FILLED
+        assert result.value is pending.choices[1]
+        assert result.slots == {"reason": "пользователь", "hwnd": 102, "pid": 43}
+
+    @pytest.mark.parametrize(
+        ("number", "forms"),
+        [
+            (5, ("5", "пять", "пятый", "пятая", "пятое", "пятую", "пятого")),
+            (6, ("6", "шесть", "шестой", "шестая", "шестое", "шестую", "шестого")),
+            (7, ("7", "семь", "седьмой", "седьмая", "седьмое", "седьмую", "седьмого")),
+            (8, ("8", "восемь", "восьмой", "восьмая", "восьмое", "восьмую", "восьмого")),
+        ],
+    )
+    def test_all_eight_options_accept_spoken_ordinals(self, number, forms):
+        pending = self.request()
+        choices = tuple(
+            replace(
+                pending.choices[0],
+                name=f"Окно {index}",
+                value=f"{100 + index}:{40 + index}",
+                params={"hwnd": 100 + index, "pid": 40 + index},
+            )
+            for index in range(1, 9)
+        )
+        pending = replace(pending, choices=choices)
+        for phrase in forms:
+            result = answer_pending(pending, phrase)
+            assert result.status is AnswerStatus.FILLED, phrase
+            assert result.value is choices[number - 1], phrase
+            assert result.slots == {
+                "reason": "пользователь",
+                "hwnd": 100 + number,
+                "pid": 40 + number,
+            }
+
+    def test_duplicate_names_do_not_pick_an_arbitrary_target(self):
+        pending = self.request()
+        pending = replace(
+            pending, choices=(pending.choices[0], replace(pending.choices[1], name="Заметки"))
+        )
+        assert answer_pending(pending, "Заметки").status is AnswerStatus.RETRY
+
+    def test_choice_retry_is_bounded_and_does_not_extend_the_deadline(self):
+        first = self.request()
+        retry = answer_pending(first, "десятый")
+        assert retry.status is AnswerStatus.RETRY and retry.retry is not None
+        assert retry.retry.at == first.at
+        assert answer_pending(retry.retry, "десятый").status is AnswerStatus.EXHAUSTED
+
+    def test_new_command_and_cancel_do_not_select_an_option(self):
+        pending = self.request()
+        assert answer_pending(pending, "открой браузер").status is AnswerStatus.NEW_COMMAND
+        assert (
+            answer_pending(pending, "потише", new_command=True).status is AnswerStatus.NEW_COMMAND
+        )
+        assert answer_pending(pending, "отмена").status is AnswerStatus.CANCELLED
 
 
 class TestConfirm:

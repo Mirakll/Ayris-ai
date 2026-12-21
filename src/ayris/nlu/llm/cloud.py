@@ -322,8 +322,13 @@ class CloudLlmClient(LlmClient):
         reach, so a stopped Ollama reads as a 5xx that becomes the misleading
         «проверьте интернет» sentence instead of a plain refused connection. A
         server you run is always reached directly, regardless of ``NO_PROXY``.
+        Yandex endpoints also go direct so a system VPN proxy does not break TLS.
         """
-        return True
+        host = httpx.URL(self._base_url).host.casefold()
+        return not any(
+            host == suffix[1:] or host.endswith(suffix)
+            for suffix in (".yandex.net", ".yandex.ru", ".yandex.cloud")
+        )
 
     def _extra_ca_path(self) -> Path | None:
         """A provider-specific CA bundle to trust *in addition* to the system roots.

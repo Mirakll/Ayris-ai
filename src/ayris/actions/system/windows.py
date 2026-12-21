@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -43,7 +44,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol
 from pydantic import Field, model_validator
 
 from ayris.actions.base import Action, ActionCategory, ActionMeta, ActionParams
-from ayris.actions.registry import register
+from ayris.actions.registry import check_action_active, register
 from ayris.actions.result import ActionResult
 from ayris.core.errors import ActionError, ActionUnavailable
 from ayris.nlu.normalize import fold_letters
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 __all__ = [
+    "CloseWindow",
     "FocusOutcome",
     "FocusStep",
     "FocusWindow",
@@ -213,6 +215,7 @@ class WindowRecord:
     placement: WindowPlacement = WindowPlacement.NORMAL
     monitor: int = 0
     foreground: bool = False
+    visible: bool = True
 
     @property
     def process_stem(self) -> str:
@@ -235,6 +238,7 @@ class WindowRecord:
             "monitor": self.monitor,
             "placement": str(self.placement),
             "foreground": self.foreground,
+            "visible": self.visible,
             "rect": self.rect.as_dict(),
         }
 
@@ -277,12 +281,31 @@ class WindowQuery:
             return True
         if self.regex:
             return self._regex_matches(record.title)
-        return fold_letters(self.title) in fold_letters(record.title)
+        folded_title = fold_letters(self.title)
+        record_title = fold_letters(record.title)
+        if folded_title in record_title:
+            return True
+        from ayris.nlu.apps import cyr_to_lat, lat_to_cyr
+
+        trans_lat = cyr_to_lat(folded_title)
+        if trans_lat != folded_title and trans_lat in record_title:
+            return True
+        trans_cyr = lat_to_cyr(folded_title)
+        return trans_cyr != folded_title and trans_cyr in record_title
 
     def _process_matches(self, record: WindowRecord) -> bool:
         """«хром» does not name a process; ``chrome`` and ``chrome.exe`` both do."""
         wanted = fold_letters(self.process).removesuffix(".exe")
-        return wanted == record.process_stem or wanted in record.process_stem
+        stem = record.process_stem
+        if wanted == stem or wanted in stem:
+            return True
+        from ayris.nlu.apps import cyr_to_lat, lat_to_cyr
+
+        trans_lat = cyr_to_lat(wanted)
+        if trans_lat != wanted and (trans_lat == stem or trans_lat in stem):
+            return True
+        trans_cyr = lat_to_cyr(wanted)
+        return trans_cyr != wanted and (trans_cyr == stem or trans_cyr in stem)
 
     def _regex_matches(self, title: str) -> bool:
         """A broken pattern is the user's typo, not a crash.
@@ -479,6 +502,7 @@ class WinApiWindows:
             placement=placement,
             monitor=monitors.get(winapi.monitor_from_window(hwnd), 0),
             foreground=hwnd == active,
+            visible=winapi.is_window_visible(hwnd),
         )
 
     def _monitor_indexes(self) -> dict[int, int]:
@@ -563,39 +587,45 @@ def focus_window(
     returning ``TRUE`` is not proof that anything moved.
     """
     active = backend if backend is not None else get_window_backend()
+    _checked_window(active, record.hwnd, record.pid)
     hwnd = record.hwnd
     if active.foreground() == hwnd and record.placement is not WindowPlacement.MINIMIZED:
         return FocusOutcome(hwnd, FocusStep.ALREADY, attempts=0)
 
     if record.placement is WindowPlacement.MINIMIZED:
+        _checked_window(active, hwnd, record.pid)
         active.show(hwnd, winapi.SW_RESTORE)
 
     attempts = 1
-    if _took_foreground(active, hwnd):
+    if _took_foreground(active, record):
         return FocusOutcome(hwnd, FocusStep.DIRECT, attempts=attempts)
 
     # Rung two: borrow the input queue of whoever holds the foreground. Detached in
     # a finally — a stale attachment ties two input queues together for good.
     thread_id = active.thread_of(active.foreground())
+    _checked_window(active, hwnd, record.pid)
     attached = active.attach(thread_id, attach=True)
     try:
         attempts += 1
-        if _took_foreground(active, hwnd):
+        if _took_foreground(active, record):
             return FocusOutcome(hwnd, FocusStep.ATTACHED, attempts=attempts)
     finally:
         if attached:
             active.attach(thread_id, attach=False)
 
     # Rung three: a lone Alt tap makes the shell believe the user just acted.
+    _checked_window(active, hwnd, record.pid)
     active.tap_alt()
     attempts += 1
-    if _took_foreground(active, hwnd):
+    if _took_foreground(active, record):
         return FocusOutcome(hwnd, FocusStep.ALT_TRICK, attempts=attempts)
 
     # Rung four: raise it without the focus. The window is at least visible, and
     # one click gives it the keyboard.
+    _checked_window(active, hwnd, record.pid)
     active.raise_window(hwnd)
     attempts += 1
+    _checked_window(active, hwnd, record.pid)
     if active.foreground() == hwnd:
         return FocusOutcome(hwnd, FocusStep.RAISED, attempts=attempts)
 
@@ -608,10 +638,36 @@ def focus_window(
     return FocusOutcome(hwnd, FocusStep.FAILED, attempts=attempts)
 
 
-def _took_foreground(backend: WindowBackend, hwnd: int) -> bool:
+def _checked_window(
+    backend: WindowBackend,
+    hwnd: int,
+    pid: int,
+    *,
+    require_foreground: bool = False,
+) -> WindowRecord:
+    """Перепроверить именно выбранное окно перед обращением к WinAPI."""
+    check_action_active()
+    current = backend.describe(hwnd)
+    if current is None or current.hwnd != hwnd or current.pid != pid:
+        raise WindowNotFound(
+            f"window identity is stale: hwnd={hwnd}, pid={pid}",
+            user_message="Выбранное окно уже закрыто или изменилось.",
+        )
+    if require_foreground and backend.foreground() != hwnd:
+        raise WindowNotFound(
+            f"foreground changed since selecting hwnd={hwnd}",
+            user_message="Активное окно уже сменилось. Повторите команду для нужного окна.",
+        )
+    check_action_active()
+    return current
+
+
+def _took_foreground(backend: WindowBackend, record: WindowRecord) -> bool:
     """Ask for the foreground and check whether we actually got it."""
-    backend.set_foreground(hwnd)
-    return backend.foreground() == hwnd
+    _checked_window(backend, record.hwnd, record.pid)
+    backend.set_foreground(record.hwnd)
+    _checked_window(backend, record.hwnd, record.pid)
+    return backend.foreground() == record.hwnd
 
 
 def snap_rect(work: Rect, side: SnapSide) -> Rect:
@@ -756,18 +812,37 @@ class FocusWindow(Action):
     )
 
     class Params(_WindowSelector):
+        hwnd: int = Field(default=0, ge=0, description="Дескриптор выбранного окна")
+        pid: int = Field(default=0, ge=0, description="Процесс выбранного окна")
+
         @model_validator(mode="after")
         def _something_to_find(self) -> FocusWindow.Params:
             """Focusing «any window» is not a request anyone means."""
-            if self.to_query().is_empty:
+            if bool(self.hwnd) != bool(self.pid):
+                raise ValueError("hwnd и pid должны быть указаны вместе")
+            if not self.hwnd and self.to_query().is_empty:
                 raise ValueError("укажите заголовок, класс или процесс окна")
             return self
 
     def run(self, params: Params) -> ActionResult[WindowRecord]:
+        check_action_active()
         backend = get_window_backend()
-        record = select_window(backend.list_windows(), params.to_query())
+        record = (
+            _checked_window(backend, params.hwnd, params.pid)
+            if params.hwnd
+            else select_window(backend.list_windows(), params.to_query())
+        )
         outcome = focus_window(record, backend=backend)
-        data = {"window": record.as_dict(), "step": str(outcome.step)}
+        record = _checked_window(backend, record.hwnd, record.pid, require_foreground=outcome.ok)
+        data = {
+            "window": record.as_dict(),
+            "step": str(outcome.step),
+            "verified": outcome.ok,
+            "hwnd": record.hwnd,
+            "pid": record.pid,
+            "title": record.title,
+            "process": record.process,
+        }
         if not outcome.ok:
             return ActionResult.failed(
                 f"Windows не дала переключиться на «{record.label}».",
@@ -780,6 +855,87 @@ class FocusWindow(Action):
             value=record,
             data=data,
         )
+
+
+@register
+class CloseWindow(Action):
+    """Закрыть только подтверждённую пару HWND/PID штатным WM_CLOSE."""
+
+    meta: ClassVar = ActionMeta(
+        name="CloseWindow",
+        category=ActionCategory.WINDOWS,
+        title_ru="Закрыть окно",
+        description_ru="Закрыть выбранное окно без завершения процесса",
+        is_dangerous=True,
+        timeout_ms=7_000,
+    )
+
+    class Params(ActionParams):
+        hwnd: int = Field(gt=0, description="Дескриптор выбранного окна")
+        pid: int = Field(gt=0, description="Процесс выбранного окна")
+        require_foreground: bool = Field(
+            default=False, description="Окно должно оставаться активным"
+        )
+        expected_foreground_hwnd: int = Field(
+            default=0, ge=0, description="Активное окно при выборе контекстной цели"
+        )
+        expected_foreground_pid: int = Field(
+            default=0, ge=0, description="Процесс активного окна при выборе контекстной цели"
+        )
+        timeout_ms: int = Field(default=2_000, ge=0, le=5_000, description="Ожидание закрытия")
+
+        @model_validator(mode="after")
+        def _foreground_identity_complete(self) -> CloseWindow.Params:
+            if bool(self.expected_foreground_hwnd) != bool(self.expected_foreground_pid):
+                raise ValueError(
+                    "expected_foreground_hwnd и expected_foreground_pid должны быть указаны вместе"
+                )
+            return self
+
+    def run(self, params: Params) -> ActionResult[WindowRecord]:
+        from ayris.actions.system.apps import get_launcher
+
+        check_action_active()
+        backend = get_window_backend()
+        launcher = get_launcher()
+        record = _checked_window(
+            backend, params.hwnd, params.pid, require_foreground=params.require_foreground
+        )
+        data = {"window": record.as_dict(), "hwnd": record.hwnd, "pid": record.pid}
+        if params.expected_foreground_hwnd:
+            _checked_window(
+                backend,
+                params.expected_foreground_hwnd,
+                params.expected_foreground_pid,
+                require_foreground=True,
+            )
+        requested = launcher.close_window(record.hwnd)
+        check_action_active()
+        if not requested:
+            return ActionResult.failed(
+                f"Не смогла попросить окно «{record.label}» закрыться.",
+                value=record,
+                data={**data, "verified": False, "closed": False},
+            )
+        deadline = time.monotonic() + params.timeout_ms / 1000
+        while True:
+            check_action_active()
+            current = backend.describe(record.hwnd)
+            if current is None or (current.hwnd, current.pid) != (record.hwnd, record.pid):
+                check_action_active()
+                return ActionResult.done(
+                    f"Закрыла окно «{record.label}».",
+                    value=record,
+                    data={**data, "verified": True, "closed": True},
+                )
+            if time.monotonic() >= deadline:
+                return ActionResult.failed(
+                    f"Окно «{record.label}» пока не закрылось. "
+                    "Возможно, нужно сохранить изменения.",
+                    value=record,
+                    data={**data, "verified": False, "closed": False},
+                )
+            time.sleep(0.05)
 
 
 @register
@@ -807,12 +963,14 @@ class WindowState(Action):
         backend = get_window_backend()
         record = _resolve_target(params.to_query(), backend)
         command = params.command
+        check_action_active()
         backend.show(record.hwnd, command.show_command)
 
         side = command.snap_side
         target: Rect | None = None
         if side is not None:
             target = snap_rect(backend.work_area(record.hwnd), side)
+            check_action_active()
             backend.move(record.hwnd, target)
 
         data: dict[str, Any] = {

@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from ayris.core.errors import AudioError
 from ayris.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -80,6 +81,12 @@ class WorkerAudioSource:
         return self._rate
 
     def record(self, seconds: float) -> bytes:
+        before = self._worker.call_sync("audio", "status")
+        if not before.get("running") or before.get("muted"):
+            raise AudioError(
+                "calibration: microphone unavailable",
+                user_message="Микрофон не передаёт звук. Включите его и проверьте выбранный вход.",
+            )
         self._reads += 1
         if self._on_phase is not None:
             self._on_phase("silence" if self._reads == 1 else "phrase")
@@ -87,7 +94,21 @@ class WorkerAudioSource:
         time.sleep(max(0.0, seconds))
         response = self._worker.call_sync("audio", "read", {"ms": seconds * 1000.0})
         pcm = response.get("pcm", b"")
-        return bytes(pcm) if pcm else b""
+        after = self._worker.call_sync("audio", "status")
+        if (
+            not pcm
+            or not after.get("running")
+            or after.get("muted")
+            or before.get("capture_generation") != after.get("capture_generation")
+            or response.get("position", 0) <= before.get("position", 0)
+        ):
+            raise AudioError(
+                "calibration: no live microphone samples",
+                user_message=(
+                    "Запись с микрофона прервалась. Проверьте вход и повторите калибровку."
+                ),
+            )
+        return bytes(pcm)
 
 
 def worker_calibration_source(control: object) -> Callable[[], AudioSource] | None:

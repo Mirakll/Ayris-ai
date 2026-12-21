@@ -22,6 +22,8 @@ expected to agree exactly.
 from __future__ import annotations
 
 import sys
+from enum import IntEnum
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -40,6 +42,7 @@ from ayris.actions.system.network import (
     NETSH_TIMEOUT_S,
     BluetoothDevice,
     ConnectWifi,
+    GetBluetoothState,
     ListBluetooth,
     ListWifi,
     RadioKind,
@@ -796,7 +799,7 @@ def radio() -> RecordingRadio:
 def registry() -> Iterator[ActionRegistry]:
     """A registry holding the network actions and nothing else."""
     instance = ActionRegistry(audit_enabled=lambda: False)
-    for action in (SetWifi, SetBluetooth, ListWifi, ConnectWifi, ListBluetooth):
+    for action in (SetWifi, SetBluetooth, GetBluetoothState, ListWifi, ConnectWifi, ListBluetooth):
         instance.add(action)
     try:
         yield instance
@@ -909,6 +912,197 @@ class TestRadioMode:
     def test_toggling_an_unreadable_radio_aims_at_on(self) -> None:
         """Someone saying «переключи вайфай» to a radio Ayris cannot read wants it working."""
         assert RadioMode.TOGGLE.target(RadioState.UNKNOWN) is True
+
+
+class _ProjectedState(IntEnum):
+    UNKNOWN = 0
+    ON = 1
+    OFF = 2
+    DISABLED = 3
+
+
+class _ProjectedKind(IntEnum):
+    WIFI = 1
+    BLUETOOTH = 3
+
+
+class _ProjectedAccess(IntEnum):
+    UNSPECIFIED = 0
+    ALLOWED = 1
+    DENIED_BY_USER = 2
+
+
+def _completed(value: object) -> SimpleNamespace:
+    return SimpleNamespace(status=1, get_results=lambda: value)
+
+
+@pytest.fixture
+def projected_radio() -> tuple[network.WinRtRadio, SimpleNamespace, list[str]]:
+    """Проекция с настоящими IntEnum, но без обращения к радио компьютера."""
+    calls: list[str] = []
+    radio = SimpleNamespace(kind=_ProjectedKind.BLUETOOTH, state=_ProjectedState.ON)
+
+    def access() -> SimpleNamespace:
+        calls.append("access")
+        return _completed(_ProjectedAccess.ALLOWED)
+
+    def switch(target: _ProjectedState) -> SimpleNamespace:
+        calls.append("switch")
+        radio.state = target
+        return _completed(_ProjectedAccess.ALLOWED)
+
+    radio.set_state_async = switch
+    backend = object.__new__(network.WinRtRadio)
+    backend._loaded = True
+    backend._access = ""
+    backend._enumeration = None
+    backend._radios = SimpleNamespace(
+        Radio=SimpleNamespace(
+            request_access_async=access,
+            get_radios_async=lambda: _completed([radio]),
+        ),
+        RadioState=_ProjectedState,
+    )
+    return backend, radio, calls
+
+
+class TestProjectedRadio:
+    def test_reading_intenum_state_does_not_request_permission(self, projected_radio) -> None:
+        backend, _radio, calls = projected_radio
+        network.set_radio(backend)
+        result = GetBluetoothState().run(GetBluetoothState.Params())
+        assert result.ok
+        assert result.value is RadioState.ON
+        assert "включён" in result.message_ru
+        assert calls == []
+
+    def test_switching_waits_for_state_and_reuses_permission(self, projected_radio) -> None:
+        backend, _radio, calls = projected_radio
+        assert backend.switch(RadioKind.BLUETOOTH, on=False) is RadioState.OFF
+        assert backend.switch(RadioKind.BLUETOOTH, on=True) is RadioState.ON
+        assert calls == ["access", "switch", "switch"]
+
+    @pytest.mark.parametrize(
+        "status", [_ProjectedAccess.DENIED_BY_USER, _ProjectedAccess.UNSPECIFIED]
+    )
+    def test_permission_refusal_is_cached_and_does_not_touch_radio(
+        self, projected_radio, status: _ProjectedAccess
+    ) -> None:
+        backend, _radio, calls = projected_radio
+
+        def access() -> SimpleNamespace:
+            calls.append("access")
+            return _completed(status)
+
+        backend._radios.Radio.request_access_async = access
+        for _ in range(2):
+            with pytest.raises(ActionUnavailable, match="radio access"):
+                backend.switch(RadioKind.BLUETOOTH, on=False)
+        assert calls == ["access"]
+
+    def test_allowed_switch_is_not_success_until_state_changes(
+        self, projected_radio, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, radio, _calls = projected_radio
+        radio.set_state_async = lambda _target: _completed(_ProjectedAccess.ALLOWED)
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+            radio.state = _ProjectedState.OFF
+
+        monkeypatch.setattr(
+            network, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)
+        )
+        assert backend.switch(RadioKind.BLUETOOTH, on=False) is RadioState.OFF
+        assert clock[0] > 0
+
+    def test_unchanged_state_times_out_as_a_failure(
+        self, projected_radio, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, radio, _calls = projected_radio
+        radio.set_state_async = lambda _target: _completed(_ProjectedAccess.ALLOWED)
+        monkeypatch.setattr(backend, "_STATE_TIMEOUT_S", 0)
+        with pytest.raises(ActionError, match="stayed") as raised:
+            backend.switch(RadioKind.BLUETOOTH, on=False)
+        assert "состояние не изменилось" in raised.value.user_message_ru
+
+    def test_set_state_refusal_does_not_report_success(self, projected_radio) -> None:
+        backend, radio, _calls = projected_radio
+        radio.set_state_async = lambda _target: _completed(_ProjectedAccess.DENIED_BY_USER)
+        with pytest.raises(ActionError, match="set_state_async"):
+            backend.switch(RadioKind.BLUETOOTH, on=False)
+
+    def test_absent_adapter_does_not_request_permission(self, projected_radio) -> None:
+        backend, _radio, calls = projected_radio
+        backend._radios.Radio.get_radios_async = lambda: _completed([])
+        with pytest.raises(ActionUnavailable, match="no .*radio"):
+            backend.switch(RadioKind.BLUETOOTH, on=False)
+        assert calls == []
+
+    @pytest.mark.parametrize("error_type", network.winapi.COM_ERRORS)
+    @pytest.mark.parametrize("operation", ["access", "enumerate", "switch", "devices"])
+    def test_windows_failures_are_explained_instead_of_empty_success(
+        self, projected_radio, error_type: type[Exception], operation: str
+    ) -> None:
+        backend, radio, _calls = projected_radio
+
+        def fail(*args: object) -> None:
+            raise error_type(-1, "Ошибка Windows", None)
+
+        if operation == "enumerate":
+            backend._radios.Radio.get_radios_async = fail
+        elif operation == "devices":
+            backend._enumeration = SimpleNamespace(
+                DeviceInformation=SimpleNamespace(find_all_async=fail),
+                DeviceInformationKind=SimpleNamespace(ASSOCIATION_ENDPOINT=0),
+            )
+        else:
+            if operation == "access":
+                backend._radios.Radio.request_access_async = fail
+            else:
+                radio.set_state_async = fail
+        with pytest.raises((ActionUnavailable, ActionError)) as raised:
+            if operation == "enumerate":
+                backend.state(RadioKind.BLUETOOTH)
+            elif operation == "devices":
+                backend.devices()
+            else:
+                backend.switch(RadioKind.BLUETOOTH, on=False)
+        assert raised.value.user_message_ru
+
+    def test_missing_enumeration_does_not_disable_radio_control(
+        self, projected_radio, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import builtins
+
+        backend, _radio, _calls = projected_radio
+        projection = backend._radios
+        original = builtins.__import__
+
+        def importing(name: str, *args: object, **kwargs: object) -> object:
+            if name == "winrt.windows.devices.radios":
+                return projection
+            if name == "winrt.windows.devices.enumeration":
+                raise ImportError(name)
+            return original(name, *args, **kwargs)
+
+        backend._loaded = False
+        backend._radios = None
+        monkeypatch.setattr(builtins, "__import__", importing)
+        assert backend.available
+        assert backend.switch(RadioKind.BLUETOOTH, on=False) is RadioState.OFF
+        with pytest.raises(ActionUnavailable, match="Enumeration"):
+            backend.devices()
+
+
+def test_switch_radio_verifies_a_backends_returned_state(
+    radio: RecordingRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(radio, "switch", lambda _kind, **_kwargs: RadioState.ON)
+    result = switch_radio(RadioKind.BLUETOOTH, RadioMode.OFF)
+    assert not result.ok
+    assert "Не удалось" in result.message_ru
 
 
 # --------------------------------------------------------------------------- #
@@ -1416,7 +1610,7 @@ class TestListBluetooth:
 # metadata
 # --------------------------------------------------------------------------- #
 
-ACTIONS = (SetWifi, SetBluetooth, ListWifi, ConnectWifi, ListBluetooth)
+ACTIONS = (SetWifi, SetBluetooth, GetBluetoothState, ListWifi, ConnectWifi, ListBluetooth)
 
 
 class TestMetadata:

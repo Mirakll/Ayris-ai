@@ -103,7 +103,7 @@ class TtsSection:
 
         self._voice_combo = ThemedComboBox()
         tab.bind_combo(self._voice_combo, "voice.tts.voice", "Голос")
-        tab.add_card(
+        self._voice_card = tab.add_card(
             "Голос", "Голос выбранного движка. Свои модели можно загрузить ниже.", self._voice_combo
         )
 
@@ -195,6 +195,32 @@ class TtsSection:
             "Модель",
             "Идентификатор модели синтеза у сервиса — обязателен для облачного голоса.",
             self._model_edit,
+        )
+
+        yandex_voice = QLineEdit()
+        yandex_voice.setPlaceholderText("alena")
+        tab.bind_line_edit(yandex_voice, "voice.tts.yandex_voice", "Голос SpeechKit")
+        self._yandex_voice_card = tab.add_card(
+            "Голос SpeechKit", "Идентификатор голоса, например alena или jane.", yandex_voice
+        )
+        yandex_folder = QLineEdit()
+        tab.bind_line_edit(yandex_folder, "voice.tts.yandex_folder_id", "Каталог синтеза")
+        self._yandex_folder_card = tab.add_card(
+            "Каталог SpeechKit", "Для IAM-токена. У API-ключа уже есть каталог.", yandex_folder
+        )
+        fallback_engine = ThemedComboBox()
+        fallback_engine.addItem("Piper", "piper")
+        fallback_engine.addItem("Silero", "silero")
+        fallback_engine.addItem("Coqui XTTS", "xtts")
+        tab.bind_combo(fallback_engine, "voice.tts.local_fallback_engine", "Локальный резерв")
+        self._local_engine_card = tab.add_card(
+            "Локальный резерв", "Движок для озвучки при сбое облака.", fallback_engine
+        )
+        fallback_voice = QLineEdit()
+        fallback_voice.setPlaceholderText("baya")
+        tab.bind_line_edit(fallback_voice, "voice.tts.local_fallback_voice", "Голос резерва")
+        self._local_voice_card = tab.add_card(
+            "Голос резерва", "Пустое поле оставляет голос по умолчанию.", fallback_voice
         )
 
         self._ref_edit = QLineEdit()
@@ -449,6 +475,16 @@ class TtsSection:
         want_key = is_cloud_engine(engine) or self._fallback.isChecked()
         self._endpoint_card.setVisible(is_openai)
         self._model_card.setVisible(is_openai)
+        want_yandex = engine == "yandex" or (
+            not is_cloud_engine(engine)
+            and self._fallback.isChecked()
+            and settings.credential_ref == "yandex"
+        )
+        self._voice_card.setVisible(engine != "yandex")
+        self._yandex_voice_card.setVisible(want_yandex)
+        self._yandex_folder_card.setVisible(want_yandex)
+        self._local_engine_card.setVisible(is_cloud_engine(engine))
+        self._local_voice_card.setVisible(is_cloud_engine(engine))
         self._cloud_card.setVisible(want_key)
         self._expr_card.setVisible(engine == "piper")
         if want_key:

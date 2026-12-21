@@ -676,6 +676,37 @@ class TestFallback:
         assert second.engine == "fake"
         router.close()
 
+    @pytest.mark.parametrize("preview", [False, True])
+    def test_cloud_recovery_retries_after_cooldown_or_in_preview(
+        self, keyring_store: SecretsStore, monkeypatch: pytest.MonkeyPatch, preview: bool
+    ) -> None:
+        pair = EnginePair()
+        pair.handler.failures = [(401, b"expired")]
+        now = 100.0
+        monkeypatch.setattr("ayris.audio.tts.router.monotonic", lambda: now)
+        router = pair.make_router(cloud_retry_sec=60.0)
+        try:
+            first = router.say("Привет!")
+            assert first.wait(TIMEOUT_S) and first.engine == "fake"
+            assert router.using_local
+
+            now += 59.0
+            second = router.say("Как дела?")
+            assert second.wait(TIMEOUT_S) and second.engine == "fake"
+            assert pair.handler.calls == 1
+
+            if preview:
+                recovery = router.preview(text="Проверка голоса.")
+            else:
+                now += 1.0
+                recovery = router.say("Проверка голоса.")
+            assert recovery.wait(TIMEOUT_S) and recovery.engine == "elevenlabs"
+            assert pair.handler.calls == 2
+            assert not router.using_local
+        finally:
+            router.close()
+            pair.player.stop()
+
     def test_a_mid_sentence_failure_does_not_duplicate_audio(
         self, keyring_store: SecretsStore
     ) -> None:
@@ -1488,6 +1519,42 @@ class TestAppRouterRebuild:
     restart the worker, not this process - so the handler rebuilds the slots in
     place when they change, and only nudges the live knobs when they do not.
     """
+
+    def test_switching_output_opens_the_requested_device_on_the_same_player(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        backend = FakeBackend()
+        devices = (
+            *backend.raw_devices(),
+            RawDevice(index=7, name="Headphones", host_api="WASAPI", max_output_channels=2),
+        )
+        monkeypatch.setattr(backend, "raw_devices", lambda: devices)
+        monkeypatch.setattr(
+            "ayris.audio.tts.app_router._providers", lambda *_a, **_k: (None, loaded_local)
+        )
+        monkeypatch.setattr("ayris.audio.tts.app_router.default_cache_dir", lambda: tmp_path)
+        player = TtsPlayer(backend=backend)  # type: ignore[arg-type]
+        app = _stub_app(make_bus(), TtsConfig(output_device="output:wasapi:headphones"))
+        router, close = build_tts_router(app, player)  # type: ignore[arg-type]
+        player.start()
+        try:
+            for selection, expected_index in (
+                (None, 7),
+                ("output:wasapi:динамики", 0),
+                ("", 0),
+            ):
+                if selection is not None:
+                    app.settings.voice.tts = TtsConfig(output_device=selection)
+                    app.bus.publish(_config_changed(app))
+                handle = router.preview()
+                assert handle.wait(TIMEOUT_S) and handle.reason == PlaybackReason.COMPLETED
+                assert backend.stream._request.device_index == expected_index
+                assert backend.stream.writes
+            assert len(backend.streams) == 3
+            assert all(stream.closes == 1 for stream in backend.streams[:-1])
+        finally:
+            close()
+            player.stop()
 
     def test_an_engine_change_rebuilds_the_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Switching the engine swaps the providers rather than only the mode."""

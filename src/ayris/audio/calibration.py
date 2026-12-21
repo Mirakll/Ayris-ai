@@ -199,8 +199,7 @@ class Recommendation:
 
     Attributes:
         gain: Software gain that puts speech at :data:`TARGET_SPEECH_DBFS`.
-        vad_threshold: ``0.0-1.0``, converted from the margin the measurement
-            asks for - see :attr:`ayris.audio.vad.VadSettings.margin_db`.
+        vad_threshold: ``0.0-1.0``, converted from the measured target level.
         noise_floor_db: The measured floor, which anchors every gate.
         silence_ms: End-of-phrase pause, raised when the test phrase split.
         denoise: Suppression mode suited to the room.
@@ -436,10 +435,12 @@ def recommend(
         The recommendation, every value clamped to what the settings window will
         accept.
     """
-    floor = min(noise.rms_db, -20.0)
+    floor = round(max(-90.0, min(noise.rms_db, -20.0)), 1)
     gain = _recommend_gain(phrase, base_gain)
     margin = _recommend_margin(floor, phrase, gain)
-    threshold = (margin - MIN_MARGIN_DB) / (MAX_MARGIN_DB - MIN_MARGIN_DB)
+    threshold = VadSettings(noise_floor_db=floor).threshold_for_gate(floor + margin)
+    gate_db = VadSettings(noise_floor_db=floor, threshold=threshold).gate_db
+    assert gate_db is not None
     silence_ms = base_silence_ms
     if phrase.detected and not phrase.whole:
         # The phrase came back in pieces: the speaker pauses longer than the
@@ -450,11 +451,11 @@ def recommend(
         denoise = DenoiseMode.SPECTRAL
     return Recommendation(
         gain=gain,
-        vad_threshold=min(1.0, max(0.0, round(threshold, 2))),
-        noise_floor_db=round(floor, 1),
+        vad_threshold=threshold,
+        noise_floor_db=floor,
         silence_ms=silence_ms,
         denoise=denoise,
-        gate_db=round(floor + margin, 1),
+        gate_db=round(gate_db, 1),
     )
 
 

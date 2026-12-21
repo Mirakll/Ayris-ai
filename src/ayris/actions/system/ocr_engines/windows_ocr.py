@@ -230,15 +230,16 @@ class WindowsOcr(OcrEngine):
             ) from exc
         finally:
             bitmap.close()
-        blocks = tuple(self._blocks(result))
+        blocks, words = self._blocks(result)
         # Not ``result.text``: that joins every line with a space, so a screen comes
         # back as one endless sentence and ``OcrText.lines`` finds a single line in
         # it. The line structure is already in the blocks — use it.
         return OcrText(
             text="\n".join(block.text for block in blocks),
-            blocks=blocks,
+            blocks=tuple(blocks),
             engine=self.name,
             language=self.language,
+            words=tuple(words),
         )
 
     def _to_bitmap(self, image: Image.Image) -> Any:
@@ -259,13 +260,14 @@ class WindowsOcr(OcrEngine):
             ) from exc
 
     @staticmethod
-    def _blocks(result: Any) -> list[OcrBlock]:
+    def _blocks(result: Any) -> tuple[list[OcrBlock], list[OcrBlock]]:
         """One block per recognised line, boxed around its words.
 
         ``OcrLine`` carries no rectangle, so the line's box is the union of the
         word boxes — which is also the only way to get a box for a line at all.
         """
         blocks: list[OcrBlock] = []
+        words: list[OcrBlock] = []
         for line in result.lines:
             rect = winapi.Rect()
             for word in line.words:
@@ -274,9 +276,10 @@ class WindowsOcr(OcrEngine):
                 word_rect = winapi.Rect(
                     left, top, left + int(round(box.width)), top + int(round(box.height))
                 )
+                words.append(OcrBlock(text=str(word.text), rect=word_rect))
                 rect = word_rect if rect.is_empty else _union(rect, word_rect)
             blocks.append(OcrBlock(text=str(line.text), rect=rect))
-        return blocks
+        return blocks, words
 
 
 def _union(first: winapi.Rect, second: winapi.Rect) -> winapi.Rect:

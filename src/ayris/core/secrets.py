@@ -34,6 +34,8 @@ from ayris.utils.logger import get_logger
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
 
+    from ayris.core.config import Settings
+
 __all__ = [
     "KNOWN_SLOTS",
     "SERVICE_NAME",
@@ -44,6 +46,7 @@ __all__ = [
     "get_secrets",
     "is_valid_ref",
     "mask",
+    "profile_credential_refs",
     "reset_secrets",
     "resolve_secrets",
 ]
@@ -362,6 +365,18 @@ def reset_secrets(store: SecretsStore | None = None) -> None:
     """Replace or drop the process-wide store. Test and profile-switch helper."""
     global _store
     _store = store
+
+
+def profile_credential_refs(settings: Settings) -> tuple[str, ...]:
+    """Slots shown in privacy settings, including user-named cloud connections."""
+    refs = dict.fromkeys(KNOWN_SLOTS)
+    for ref in (
+        *settings.secret_refs().values(),
+        *(item.credential_ref for item in settings.ai.saved_connections),
+    ):
+        if is_valid_ref(ref):
+            refs[ref] = None
+    return tuple(refs)
 
 
 def resolve_secrets(refs: Mapping[str, str | None]) -> Iterator[tuple[str, str]]:

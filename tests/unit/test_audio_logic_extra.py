@@ -933,6 +933,311 @@ class TestSoundDeviceBackend:
             backend.open_output_stream(request)
 
 
+class TestLiveBluetoothDevices:
+    """Живое перечисление Bluetooth-выходов без рестарта PortAudio и безопасный рескан."""
+
+    def test_merge_adds_hotplugged_bluetooth_and_drops_disconnected_wasapi(self) -> None:
+        from ayris.audio.devices import (
+            UNSCANNED_DEVICE_INDEX,
+            DeviceDirection,
+            RawDevice,
+            _build_device_list,
+            merge_live_wasapi_devices,
+        )
+
+        cached = (
+            RawDevice(
+                index=4,
+                name="Динамики (6- USB Audio Device)",
+                host_api="MME",
+                max_output_channels=2,
+                default_output=True,
+            ),
+            RawDevice(
+                index=14,
+                name="Динамики (6- USB Audio Device)",
+                host_api="Windows WASAPI",
+                max_output_channels=2,
+                default_sample_rate=48000.0,
+                host_default_output=True,
+            ),
+            RawDevice(
+                index=15,
+                name="Наушники (Old BT)",
+                host_api="Windows WASAPI",
+                max_output_channels=2,
+                default_sample_rate=48000.0,
+            ),
+        )
+        live = (
+            RawDevice(
+                index=UNSCANNED_DEVICE_INDEX,
+                name="Динамики (6- USB Audio Device)",
+                host_api="Windows WASAPI",
+                max_output_channels=2,
+                default_sample_rate=48000.0,
+                host_default_output=False,
+            ),
+            RawDevice(
+                index=UNSCANNED_DEVICE_INDEX,
+                name="Наушники (BTSP4)",
+                host_api="Windows WASAPI",
+                max_output_channels=2,
+                default_sample_rate=48000.0,
+                default_output=True,
+                host_default_output=True,
+            ),
+            RawDevice(
+                index=UNSCANNED_DEVICE_INDEX,
+                name="Головной телефон (REDMI Buds 8 Lite Hands-Free)",
+                host_api="Windows WASAPI",
+                max_output_channels=1,
+                default_sample_rate=16000.0,
+            ),
+        )
+        merged = merge_live_wasapi_devices(cached, live)
+        wasapi_outputs = _build_device_list(merged, DeviceDirection.OUTPUT, raw=True)
+        assert [dev.name for dev in wasapi_outputs] == [
+            "Динамики (USB Audio Device)",
+            "Наушники (BTSP4)",
+            "Головной телефон (REDMI Buds 8 Lite Hands-Free)",
+        ]
+        # Existing PortAudio device keeps its real index; new Bluetooth gets sentinel -1.
+        assert wasapi_outputs[0].index == 14
+        assert wasapi_outputs[1].index == UNSCANNED_DEVICE_INDEX
+        assert wasapi_outputs[1].is_default is True
+        assert wasapi_outputs[0].is_default is False
+        # Disconnected "Old BT" is no longer returned.
+        assert all("Old BT" not in dev.name for dev in wasapi_outputs)
+
+        # In non-RAW mode, new Bluetooth default wins over stale MME default.
+        all_outputs = _build_device_list(merged, DeviceDirection.OUTPUT, raw=False)
+        bt_dev = next(dev for dev in all_outputs if dev.name == "Наушники (BTSP4)")
+        mme_dev = next(dev for dev in all_outputs if dev.host_api == "MME")
+        assert bt_dev.is_default is True
+        assert mme_dev.is_default is False
+
+    def test_resolve_playback_device_rescans_portaudio_for_hotplugged_bluetooth(self) -> None:
+        from contextlib import contextmanager
+
+        from ayris.audio.devices import (
+            RawDevice,
+            register_portaudio_owner,
+            resolve_playback_device,
+        )
+
+        events: list[str] = []
+
+        class _HotplugBackend:
+            def __init__(self) -> None:
+                self.refreshed = 0
+                self._items = [
+                    RawDevice(
+                        index=1,
+                        name="Динамики (USB Audio Device)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        default_sample_rate=48000.0,
+                        host_default_output=True,
+                    )
+                ]
+
+            def raw_devices(self) -> tuple[RawDevice, ...]:
+                return tuple(self._items)
+
+            def refresh(self) -> None:
+                events.append("refresh")
+                self.refreshed += 1
+                self._items.append(
+                    RawDevice(
+                        index=5,
+                        name="Наушники (BTSP4)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        default_sample_rate=48000.0,
+                    )
+                )
+
+        class _Owner:
+            @contextmanager
+            def suspend(self) -> Iterator[bool]:
+                events.append("suspend_enter")
+                try:
+                    yield True
+                finally:
+                    events.append("suspend_exit")
+
+        other = _Owner()
+        caller = _Owner()
+        unreg_other = register_portaudio_owner(other, other.suspend)
+        unreg_caller = register_portaudio_owner(caller, caller.suspend)
+        try:
+            backend = _HotplugBackend()
+            dev, eff_raw = resolve_playback_device(
+                backend,
+                "output:windows wasapi:наушники (btsp4)",
+                fallback=False,
+                raw=True,
+                owner=caller,
+            )
+            assert dev.index == 5
+            assert dev.name == "Наушники (BTSP4)"
+            assert eff_raw is True
+            assert backend.refreshed == 1
+            # Other owner was suspended around refresh; caller was excluded.
+            assert events == ["suspend_enter", "refresh", "suspend_exit"]
+        finally:
+            unreg_other()
+            unreg_caller()
+
+    def test_rescan_portaudio_is_skipped_if_owner_is_busy(self) -> None:
+        from contextlib import contextmanager
+
+        from ayris.audio.devices import register_portaudio_owner, rescan_portaudio
+
+        class _BusyOwner:
+            @contextmanager
+            def suspend(self) -> Iterator[bool]:
+                yield False
+
+        class _Backend:
+            def __init__(self) -> None:
+                self.refreshed = 0
+
+            def raw_devices(self) -> tuple[Any, ...]:
+                return ()
+
+            def refresh(self) -> None:
+                self.refreshed += 1
+
+        busy = _BusyOwner()
+        unreg = register_portaudio_owner(busy, busy.suspend)
+        try:
+            backend = _Backend()
+            assert rescan_portaudio(backend) is False
+            assert backend.refreshed == 0
+        finally:
+            unreg()
+
+    def test_resolve_playback_device_falls_back_to_directsound_or_mme_if_wasapi_skips_bt(
+        self,
+    ) -> None:
+        from ayris.audio.devices import RawDevice, resolve_playback_device
+
+        class _WasapiSkipsBtBackend:
+            def raw_devices(self) -> tuple[RawDevice, ...]:
+                return (
+                    RawDevice(
+                        index=1,
+                        name="Динамики (USB Audio Device)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        host_default_output=True,
+                    ),
+                    RawDevice(
+                        index=8,
+                        name="Головной телефон (REDMI Buds 8 ",
+                        host_api="MME",
+                        max_output_channels=1,
+                        default_sample_rate=16000.0,
+                    ),
+                )
+
+            def refresh(self) -> None:
+                pass
+
+        dev, eff_raw = resolve_playback_device(
+            _WasapiSkipsBtBackend(),
+            "output:windows wasapi:головной телефон (redmi buds 8 lite hands-free)",
+            fallback=False,
+            raw=True,
+        )
+        assert dev.index == 8
+        assert dev.host_api == "MME"
+        assert eff_raw is False
+
+    def test_resolve_playback_device_rescans_when_live_default_moves_to_bluetooth(self) -> None:
+        from ayris.audio.devices import (
+            UNSCANNED_DEVICE_INDEX,
+            RawDevice,
+            resolve_playback_device,
+        )
+
+        class _DefaultMovedBackend:
+            def __init__(self) -> None:
+                self.refreshed = 0
+                self._cached = [
+                    RawDevice(
+                        index=1,
+                        name="Динамики (USB Audio Device)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        host_default_output=True,
+                    )
+                ]
+
+            def raw_devices(self) -> tuple[RawDevice, ...]:
+                return tuple(self._cached)
+
+            def live_raw_devices(self) -> tuple[RawDevice, ...]:
+                return (
+                    RawDevice(
+                        index=1,
+                        name="Динамики (USB Audio Device)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        host_default_output=False,
+                    ),
+                    RawDevice(
+                        index=UNSCANNED_DEVICE_INDEX if not self.refreshed else 6,
+                        name="Наушники (SRB53)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        host_default_output=True,
+                    ),
+                )
+
+            def refresh(self) -> None:
+                self.refreshed += 1
+                self._cached = [
+                    RawDevice(
+                        index=1,
+                        name="Динамики (USB Audio Device)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        host_default_output=False,
+                    ),
+                    RawDevice(
+                        index=6,
+                        name="Наушники (SRB53)",
+                        host_api="Windows WASAPI",
+                        max_output_channels=2,
+                        host_default_output=True,
+                    ),
+                ]
+
+        backend = _DefaultMovedBackend()
+        dev, eff_raw = resolve_playback_device(backend, "", fallback=False, raw=True)
+        assert backend.refreshed == 1
+        assert dev.index == 6
+        assert dev.name == "Наушники (SRB53)"
+        assert eff_raw is True
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows Core Audio only")
+    def test_live_windows_wasapi_query_runs_cleanly_without_warnings(self) -> None:
+        import warnings
+
+        from ayris.audio.devices import _query_windows_wasapi_endpoints
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            first = _query_windows_wasapi_endpoints()
+            second = _query_windows_wasapi_endpoints()
+        assert first is not None
+        assert second is not None
+        assert not caught
+
+
 # ======================================================================
 # ayris.audio.tts.player — детерминированные ветки без потока-писателя
 # ======================================================================

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
@@ -104,8 +105,182 @@ _LEADING_PREPOSITIONS: Final = frozenset({"в", "во", "на", "из", "с", "�
 #: Verbs that introduce a program name. Stripped for the same reason: a template
 #: whose slot is the whole phrase hands over «открой хром», not «хром».
 _LEADING_VERBS: Final = frozenset(
-    {"открой", "открыть", "запусти", "запустить", "включи", "включить", "покажи"}
+    {
+        "открой",
+        "открыть",
+        "запусти",
+        "запустить",
+        "включи",
+        "включить",
+        "покажи",
+        "привет",
+        "пожалуйста",
+        "слушай",
+        "айрис",
+        "приложение",
+        "приложения",
+        "программа",
+        "программу",
+        "прогу",
+        "игру",
+        "игра",
+        "софт",
+    }
 )
+
+CYR_TO_LAT: Final[Mapping[str, str]] = {
+    "а": "a",
+    "б": "b",
+    "в": "v",
+    "г": "g",
+    "д": "d",
+    "е": "e",
+    "ё": "e",
+    "ж": "zh",
+    "з": "z",
+    "и": "i",
+    "й": "y",
+    "к": "k",
+    "л": "l",
+    "м": "m",
+    "н": "n",
+    "о": "o",
+    "п": "p",
+    "р": "r",
+    "с": "s",
+    "т": "t",
+    "у": "u",
+    "ф": "f",
+    "х": "h",
+    "ц": "ts",
+    "ч": "ch",
+    "ш": "sh",
+    "щ": "sh",
+    "ъ": "",
+    "ы": "y",
+    "ь": "",
+    "э": "e",
+    "ю": "yu",
+    "я": "ya",
+}
+
+CYR_TO_LAT_MULTI: Final[Mapping[str, str]] = {
+    "стейшн": "station",
+    "хаб": "hub",
+    "бук": "book",
+    "крафт": "craft",
+    "шоп": "shop",
+    "чи": "ci",
+    "саб": "sub",
+    "лайм": "lime",
+    "кс": "x",
+    "дж": "j",
+    "фри": "free",
+    "пик": "pic",
+    "роут": "rout",
+    "роутер": "router",
+    "клауд": "cloud",
+    "лаб": "lab",
+    "маркет": "market",
+    "стор": "store",
+    "плэй": "play",
+    "бокс": "box",
+    "драйв": "drive",
+    "диск": "disk",
+    "кино": "kino",
+    "поиск": "poisk",
+    "пат": "pat",
+    "реон": "reon",
+}
+
+LAT_TO_CYR_MULTI: Final[Mapping[str, str]] = {
+    "sh": "ш",
+    "ch": "ч",
+    "zh": "ж",
+    "th": "т",
+    "ph": "ф",
+    "ts": "ц",
+    "ya": "я",
+    "yu": "ю",
+    "yo": "е",
+    "ci": "чи",
+    "ce": "се",
+    "ck": "к",
+    "sub": "саб",
+    "lime": "лайм",
+}
+
+LAT_TO_CYR_SINGLE: Final[Mapping[str, str]] = {
+    "a": "а",
+    "b": "б",
+    "c": "к",
+    "d": "д",
+    "e": "е",
+    "f": "ф",
+    "g": "г",
+    "h": "х",
+    "i": "и",
+    "j": "дж",
+    "k": "к",
+    "l": "л",
+    "m": "м",
+    "n": "н",
+    "o": "о",
+    "p": "п",
+    "q": "к",
+    "r": "р",
+    "s": "с",
+    "t": "т",
+    "u": "у",
+    "v": "в",
+    "w": "в",
+    "x": "кс",
+    "y": "и",
+    "z": "з",
+}
+
+
+def cyr_to_lat(text: str) -> str:
+    """Transliterate Cyrillic text to Latin for app matching."""
+    res: list[str] = []
+    i = 0
+    s = text.lower()
+    while i < len(s):
+        matched = False
+        for length in range(8, 1, -1):
+            if i + length <= len(s):
+                sub = s[i : i + length]
+                if sub in CYR_TO_LAT_MULTI:
+                    res.append(CYR_TO_LAT_MULTI[sub])
+                    i += length
+                    matched = True
+                    break
+        if not matched:
+            res.append(CYR_TO_LAT.get(s[i], s[i]))
+            i += 1
+    return "".join(res)
+
+
+def lat_to_cyr(text: str) -> str:
+    """Transliterate Latin text to Cyrillic for app matching."""
+    res: list[str] = []
+    i = 0
+    s = text.lower()
+    while i < len(s):
+        matched = False
+        for length in (4, 3, 2):
+            if i + length <= len(s):
+                sub = s[i : i + length]
+                if sub in LAT_TO_CYR_MULTI:
+                    res.append(LAT_TO_CYR_MULTI[sub])
+                    i += length
+                    matched = True
+                    break
+        if not matched:
+            res.append(LAT_TO_CYR_SINGLE.get(s[i], s[i]))
+            i += 1
+    return "".join(res)
+
 
 #: How much of an alias has to be present for a stem match. «хром» inside
 #: «хроме» is four of five letters; «про» inside «проводник» is three of nine,
@@ -294,6 +469,59 @@ def _executable_key(name: str) -> str:
     return Path(name).stem.lower()
 
 
+_VERSION_RE: Final = re.compile(
+    r"\b(?:v?\d+(?:\.\d+)*|\d{4}|64-?bit|x64|x86|32-?bit|edition|community|professional)\b",
+    re.IGNORECASE,
+)
+_WORD_SPLIT: Final = re.compile(r"[\s\-_.,]+")
+_VENDOR_NOISE: Final = frozenset(
+    {"adobe", "microsoft", "google", "jetbrains", "apple", "the", "autodesk"}
+)
+
+
+def _derive_app_aliases(name: str) -> Iterator[str]:
+    """Generate sub-phrases, prefixes, vendor-stripped variants and acronyms."""
+    clean_name = name.strip()
+    if not clean_name:
+        return
+    yield clean_name
+
+    num_m = re.search(r"\b(\d+)\b", clean_name)
+    num = num_m.group(1) if num_m else None
+
+    cleaned = _VERSION_RE.sub("", clean_name).strip()
+    if cleaned and cleaned != clean_name:
+        yield cleaned
+
+    words = [w for w in _WORD_SPLIT.split(cleaned or clean_name) if len(w) > 1]
+    if len(words) > 1:
+        # Prefixes: "Visual Studio" from "Visual Studio Code"
+        for i in range(1, len(words) + 1):
+            sub = " ".join(words[:i])
+            if sub:
+                yield sub
+                if num and not sub.endswith(num):
+                    yield f"{sub} {num}"
+        # Suffix without vendor: "Premiere Pro", "Premiere" from "Adobe Premiere Pro"
+        if words[0].lower() in _VENDOR_NOISE and len(words) > 1:
+            yield " ".join(words[1:])
+            yield words[1]
+            if num:
+                yield f"{words[1]} {num}"
+        # Prominent single words (e.g. "Resolve", "DaVinci", "Sublime", "Premiere")
+        for w in words:
+            if len(w) >= 4 and w.lower() not in _VENDOR_NOISE:
+                yield w
+                if num and not w.endswith(num):
+                    yield f"{w} {num}"
+        # Acronym (e.g. "VSC", "OBS", "GTA", "CS")
+        acronym = "".join(w[0] for w in words if w.lower() not in _VENDOR_NOISE)
+        if len(acronym) >= 2:
+            yield acronym
+            if num:
+                yield f"{acronym} {num}"
+
+
 def _strip_lead(key: str) -> str:
     """Drop leading verbs and prepositions from an already folded phrase.
 
@@ -325,6 +553,7 @@ class AppResolver:
     user_aliases: Mapping[str, str] = field(default_factory=dict)
     installed: Mapping[str, InstalledApp] = field(default_factory=dict)
     threshold: float = DEFAULT_ALIAS_THRESHOLD
+    installed_alias_owners: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @classmethod
     def from_apps(
@@ -345,11 +574,19 @@ class AppResolver:
         entries = tuple(apps)
         aliases: dict[str, str] = {}
         for entry in entries:
-            spellings = [entry.name, *entry.aliases, *map(_executable_key, entry.executables)]
+            spellings: list[str] = []
+            for item in [entry.name, *entry.aliases, *map(_executable_key, entry.executables)]:
+                spellings.extend(_derive_app_aliases(item))
             for spelling in spellings:
                 key = _alias_key(spelling)
                 if key and key not in aliases:
                     aliases[key] = entry.id
+                trans_ru = lat_to_cyr(key)
+                if trans_ru and trans_ru not in aliases:
+                    aliases[trans_ru] = entry.id
+                trans_en = cyr_to_lat(key)
+                if trans_en and trans_en not in aliases:
+                    aliases[trans_en] = entry.id
         return cls(entries=entries, aliases=aliases, threshold=threshold)
 
     def with_installed(self, apps: Iterable[InstalledApp]) -> Self:
@@ -363,22 +600,39 @@ class AppResolver:
         """
         found = dict(self.installed)
         aliases = dict(self.aliases)
+        owners = {alias: set(ids) for alias, ids in self.installed_alias_owners.items()}
         known = {entry.id for entry in self.entries}
         for app in apps:
             app_id = app.catalog_id if app.catalog_id in known else _alias_key(app.name)
             if not app_id:
                 continue
-            found.setdefault(app_id, app)
-            for spelling in (app.name, _executable_key(app.executable or app.target)):
+            current = found.get(app_id)
+            if (
+                current is None
+                or (not current.executable and app.executable)
+                or (
+                    current.target.lower().endswith((".url", ".lnk"))
+                    and app.target.lower().endswith(".exe")
+                )
+            ):
+                found[app_id] = app
+            spellings: list[str] = []
+            for item in (app.name, _executable_key(app.executable or app.target)):
+                spellings.extend(_derive_app_aliases(item))
+            for spelling in spellings:
                 key = _alias_key(spelling)
-                if key and key not in aliases:
-                    aliases[key] = app_id
+                for alias in (key, lat_to_cyr(key), cyr_to_lat(key)):
+                    if alias:
+                        aliases.setdefault(alias, app_id)
+                        if app_id not in known:
+                            owners.setdefault(alias, set()).add(app_id)
         return type(self)(
             entries=self.entries,
             aliases=aliases,
             user_aliases=self.user_aliases,
             installed=found,
             threshold=self.threshold,
+            installed_alias_owners={alias: tuple(sorted(ids)) for alias, ids in owners.items()},
         )
 
     def with_user_aliases(self, aliases: Mapping[str, str]) -> Self:
@@ -395,6 +649,7 @@ class AppResolver:
             user_aliases=folded,
             installed=self.installed,
             threshold=self.threshold,
+            installed_alias_owners=self.installed_alias_owners,
         )
 
     def resolve(self, text: str) -> AppMatch | None:
@@ -406,6 +661,17 @@ class AppResolver:
         1.0 and a bare prefix does not qualify at all. A fuzzy match scores its
         similarity ratio. User aliases are checked exactly before any of it.
         """
+        match = self._resolve_raw(text)
+        if match is not None:
+            return match
+        clean = text.strip()
+        if re.search(r"\.(?:exe|lnk|bat|cmd)$", clean, re.I) or "/" in clean or "\\" in clean:
+            alt = Path(re.sub(r"\.(?:exe|lnk|bat|cmd)$", "", clean, flags=re.I)).stem
+            if alt and alt.lower() != clean.lower():
+                return self._resolve_raw(alt)
+        return None
+
+    def _resolve_raw(self, text: str) -> AppMatch | None:
         key = _strip_lead(_alias_key(text))
         if not key:
             return None
@@ -415,7 +681,30 @@ class AppResolver:
         app_id = self.aliases.get(key)
         if app_id is not None:
             return self._build(app_id, key, 1.0)
-        return self._resolve_stem(key) or self._resolve_fuzzy(key)
+        trans_lat = cyr_to_lat(key)
+        if trans_lat != key:
+            user_id = self.user_aliases.get(trans_lat)
+            if user_id is not None:
+                return self._build(user_id, key, 1.0)
+            app_id = self.aliases.get(trans_lat)
+            if app_id is not None:
+                return self._build(app_id, key, 1.0)
+        trans_cyr = lat_to_cyr(key)
+        if trans_cyr != key:
+            user_id = self.user_aliases.get(trans_cyr)
+            if user_id is not None:
+                return self._build(user_id, key, 1.0)
+            app_id = self.aliases.get(trans_cyr)
+            if app_id is not None:
+                return self._build(app_id, key, 1.0)
+        return (
+            self._resolve_stem(key)
+            or (self._resolve_stem(trans_lat) if trans_lat != key else None)
+            or (self._resolve_stem(trans_cyr) if trans_cyr != key else None)
+            or self._resolve_fuzzy(key)
+            or (self._resolve_fuzzy(trans_lat) if trans_lat != key else None)
+            or (self._resolve_fuzzy(trans_cyr) if trans_cyr != key else None)
+        )
 
     def resolve_prefix(self, text: str) -> tuple[AppMatch, str] | None:
         """The program a phrase *starts* with, and the words left over.

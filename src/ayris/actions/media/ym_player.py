@@ -17,11 +17,12 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
+from itertools import chain
 from pathlib import Path
 from typing import Any, ClassVar, Final
 from xml.etree import ElementTree
@@ -30,41 +31,134 @@ import av
 import numpy as np
 import requests
 import sounddevice as sd
+from numpy.typing import NDArray
 from yandex_music import Client, StationTracksResult, Track
 from yandex_music.exceptions import BadRequestError, NetworkError, NotFoundError, TimedOutError
 from yandex_music.utils.request import Request
 from yandex_music.utils.schema_mismatch import set_current_endpoint
 
+from ayris.actions.registry import check_action_active
 from ayris.audio.aec_route import raw_settings
-from ayris.audio.devices import DeviceDirection, SoundDeviceBackend, resolve_device
+from ayris.audio.devices import (
+    DeviceDirection,
+    SoundDeviceBackend,
+    _default_output_stale,
+    register_portaudio_owner,
+    rescan_portaudio,
+    resolve_device,
+    resolve_playback_device,
+)
 from ayris.audio.music_commands import (
     LIKE,
     MUSIC_PHRASES,
+    MUSIC_VOLUME_STEP,
     NEXT,
     PAUSE,
     PREV,
     RESUME,
+    MusicVolumeIntent,
     normalize_shortcut,
+    parse_music_volume,
 )
 from ayris.audio.render_reference import RenderPacket, RenderSink, RenderTap, silent_source
 from ayris.audio.wasapi_route import WasapiRoute
 from ayris.core.config import get_settings
+from ayris.core.errors import ActionError
 from ayris.core.models import ExecutionResult
 from ayris.core.paths import get_paths
 from ayris.nlu.normalize import DEFAULT_ADDRESS_FORMS
 from ayris.utils.logger import get_logger
 
 _log = get_logger(__name__)
+_DEFAULT_RESOLVE_DEVICE: Final = resolve_device
 
 _FEEDBACK_ATTEMPTS: Final = 2
 _FEEDBACK_TIMEOUT_S: Final = 3.0
 _STREAM_FAILURE_LIMIT: Final = 3
 _STREAM_RECONNECT_LIMIT: Final = 8
 _STREAM_RECOVERED_SEC: Final = 5.0
+_AUDIO_PREFILL_MS: Final = 300
+_AUDIO_BUFFER_SEC: Final = 1
+_VOLUME_RAMP_MS: Final = 10
+_MUSIC_BOOST_STEP_DB: Final = 10
+_MUSIC_BOOST_MAX_DB: Final = 50
+_MUSIC_LIMITER_KNEE: Final = 0.8
+_MUSIC_LIMITER_CEILING: Final = 0.98
 
 
 class _OutputChangedError(Exception):
     """Переподключить текущий трек при смене устройства без нового play/feedback."""
+
+
+def _scale_music(samples: NDArray[Any], volume: float, boost_db: int) -> NDArray[np.float32]:
+    if not boost_db:
+        return np.ascontiguousarray(samples * volume, dtype=np.float32)
+    data = np.ascontiguousarray(samples * 10 ** (boost_db / 20), dtype=np.float32)
+    peaks = np.max(np.abs(data), axis=1)
+    over = peaks > _MUSIC_LIMITER_KNEE
+    headroom = _MUSIC_LIMITER_CEILING - _MUSIC_LIMITER_KNEE
+    high = peaks[over]
+    limited = _MUSIC_LIMITER_KNEE + headroom * np.tanh((high - _MUSIC_LIMITER_KNEE) / headroom)
+    # Один коэффициент для обоих каналов сохраняет стереобаланс.
+    data[over] *= (limited / high)[:, None]
+    data *= volume
+    return data
+
+
+@dataclass(frozen=True)
+class _DecodeEnd:
+    stage: str
+    error: Exception | None = None
+
+
+class _DecodedAudio:
+    """Очередь PCM одного подключения, ограниченная по длительности."""
+
+    def __init__(self, sample_rate: int) -> None:
+        self._ready = threading.Condition()
+        self._frames: deque[tuple[av.AudioFrame, int]] = deque()
+        self._samples = 0
+        self._capacity = sample_rate * _AUDIO_BUFFER_SEC
+        self._prefill = sample_rate * _AUDIO_PREFILL_MS // 1000
+        self._end: _DecodeEnd | None = None
+        self.cancelled = threading.Event()
+
+    def append(self, frame: av.AudioFrame, skip: int) -> bool:
+        with self._ready:
+            # Последний кадр может пересечь границу на длину одного кадра.
+            self._ready.wait_for(lambda: self._samples < self._capacity or self.cancelled.is_set())
+            if self.cancelled.is_set():
+                return False
+            self._frames.append((frame, skip))
+            self._samples += frame.samples - skip
+            self._ready.notify()
+            return True
+
+    def take(self, *, prefill: bool) -> tuple[av.AudioFrame, int] | _DecodeEnd | None:
+        minimum = self._prefill if prefill else 1
+        with self._ready:
+            if not self._ready.wait_for(
+                lambda: self._samples >= minimum or self._end is not None, timeout=0.025
+            ):
+                return None
+            if not self._frames:
+                return self._end
+            frame, skip = self._frames.popleft()
+            self._samples -= frame.samples - skip
+            self._ready.notify()
+            return frame, skip
+
+    def finish(self, end: _DecodeEnd) -> None:
+        with self._ready:
+            self._end = end
+            self._ready.notify()
+
+    def cancel(self) -> None:
+        with self._ready:
+            self.cancelled.set()
+            self._frames.clear()
+            self._samples = 0
+            self._ready.notify()
 
 
 #: Mapping of spoken Russian genres to Yandex Music rotor station tags
@@ -183,6 +277,7 @@ class _Playback:
     sample_rate: int = 44100
     output_channels: int = 2
     output_revision: int = 0
+    applied_volume: tuple[float, int] | None = None
 
     def __post_init__(self) -> None:
         self.write_finished.set()
@@ -228,8 +323,10 @@ class YMPlayer:
         self._current_track: YMTrack | None = None
         self._is_playing: bool = False
         self._is_paused: bool = False
+        self._repeat_current = False
         self._position_s: float = 0.0
         self._volume: float = 1.0
+        self._boost_db = 0
         self._queue: list[YMTrack] = []
         self._history: list[YMTrack] = []
         self._station_id: str | None = None
@@ -255,6 +352,22 @@ class YMPlayer:
         self._output_device: str | None = None
         self._raw_output = False
         self._output_revision = 0
+        register_portaudio_owner(self, self._suspend_for_rescan)
+
+    @contextmanager
+    def _suspend_for_rescan(self) -> Iterator[bool]:
+        """Temporarily close active playback stream while PortAudio rescans devices."""
+        with self._lock:
+            if self._playback is not None:
+                self._output_revision += 1
+        acquired = self._audio_lock.acquire(timeout=1.5)
+        if not acquired:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            self._audio_lock.release()
 
     def configure_output(self, device: str | None, *, raw: bool = False) -> None:
         """Применить выбранный TTS-выход и RAW на границе следующего write.
@@ -553,6 +666,7 @@ class YMPlayer:
     def _begin_source(self, station: str | None = None) -> int:
         """Reserve a cancellable request; network work never holds the state lock."""
         with self._lock:
+            check_action_active()
             previous = self._playback
             self._stop_playback()
             self._station_id = station
@@ -561,6 +675,7 @@ class YMPlayer:
             self._queue.clear()
             self._history.clear()
             self._current_track = None
+            self._repeat_current = False
             self._position_s = 0.0
             self._pending = True
             self._is_playing = True
@@ -713,6 +828,7 @@ class YMPlayer:
         with self._lock:
             if generation != self._generation or not self._pending:
                 return None
+            check_action_active()
             self._queue.extend(tracks[1:])
             thread = self._install_track_locked(tracks[0])
         self._notify()
@@ -723,6 +839,8 @@ class YMPlayer:
         run = _Playback(track, self._generation)
         if self._is_paused:
             run.pause.set()
+        if self._current_track is not track:
+            self._repeat_current = False
         self._pending = False
         self._playback = run
         self._current_track = track
@@ -768,15 +886,22 @@ class YMPlayer:
             samples = samples.mean(axis=0, keepdims=True)
         elif samples.shape[0] == 1:
             samples = np.repeat(samples, 2, axis=0)
-        samples = samples[:, skip_samples:]
-        if not samples.shape[1]:
+        samples = samples[:, skip_samples:].T
+        if not len(samples):
             return self._is_current(run)
         with self._lock:
-            volume = self._volume
-        data = np.ascontiguousarray(samples.T * volume, dtype=np.float32)
+            volume = self._volume, self._boost_db
+        data = _scale_music(samples, *volume)
+        if run.applied_volume is not None and run.applied_volume != volume:
+            count = min(len(data), max(1, run.sample_rate * _VOLUME_RAMP_MS // 1000))
+            old = _scale_music(samples[:count], *run.applied_volume)
+            fade = np.linspace(0.0, 1.0, count + 1, dtype=np.float32)[1:, None]
+            data[:count] = old + (data[:count] - old) * fade
         with self._lock:
             if self._playback is not run or run.stop.is_set():
                 return False
+            if run.output_revision != self._output_revision:
+                raise _OutputChangedError
             run.writing = True
             run.write_finished.clear()
         written = False
@@ -799,6 +924,7 @@ class YMPlayer:
         finally:
             with self._lock:
                 if written:
+                    run.applied_volume = volume
                     run.played_s += len(data) / run.sample_rate
                     if not run.started:
                         run.started = True
@@ -824,32 +950,21 @@ class YMPlayer:
                 run.write_finished.set()
         return self._is_current(run)
 
-    def _stream_audio(self, run: _Playback) -> bool:
+    def _decode_audio(
+        self, run: _Playback, audio: _DecodedAudio, url: str, sample_rate: int, resolve_ms: int
+    ) -> None:
         track = run.track
         container = None
-        output = None
-        route = None
-        completed = False
-        owns_output = False
-        # Keep the same run on reconnect. Decoding and discarding its already
-        # written samples restores position without another Started/skip pair.
-        skip_samples = 0
+        stage = "open_stream"
+        error: Exception | None = None
+        # При переподключении пропускаем отправленный устройству PCM.
+        skip_samples = round(run.played_s * sample_rate)
         try:
-            if not self._is_current(run):
-                return False
-            run.stage = "resolve"
-            resolve_started = time.monotonic()
-            if not track.direct_url:
-                tracks = self._init_client().tracks([track.id])
-                if not tracks:
-                    raise RuntimeError("Трек недоступен")
-                track.direct_url = self._resolve_direct_url(tracks[0])
-            if not self._is_current(run):
-                return False
-            run.stage = "open_stream"
+            if audio.cancelled.is_set() or run.stop.is_set():
+                return
             open_started = time.monotonic()
             container = av.open(
-                track.direct_url,
+                url,
                 timeout=(15.0, 15.0),
                 options={
                     "reconnect": "1",
@@ -861,81 +976,24 @@ class YMPlayer:
                     "reconnect_max_retries": "3",
                 },
             )
+            if audio.cancelled.is_set() or run.stop.is_set():
+                return
             _log.info(
                 "Поток музыки открыт: трек=%s, позиция=%.2f, resolve_ms=%d, open_ms=%d",
                 track.label,
                 run.played_s,
-                round((open_started - resolve_started) * 1000),
+                resolve_ms,
                 round((time.monotonic() - open_started) * 1000),
             )
             if not container.streams.audio:
                 raise RuntimeError("В потоке нет аудио")
-            while not owns_output:
-                if not self._is_current(run):
-                    return False
-                owns_output = self._audio_lock.acquire(timeout=0.1)
-            if not self._is_current(run):
-                return False
-            run.stage = "output_open"
-            with self._lock:
-                device_spec, raw = self._output_device, self._raw_output
-                run.output_revision = self._output_revision
-            options: dict[str, Any] = {}
-            run.sample_rate, run.output_channels = 44100, 2
-            if raw or device_spec:
-                device = resolve_device(
-                    SoundDeviceBackend(),
-                    device_spec or "",
-                    direction=DeviceDirection.OUTPUT,
-                    fallback=not raw,
-                )
-                options["device"] = device.index
-                run.output_channels = max(1, min(2, device.channels))
-                if raw:
-                    run.sample_rate = int(device.default_sample_rate)
-                    options.update(
-                        extra_settings=raw_settings(sd, device.index),
-                        latency="high",
-                        blocksize=run.sample_rate // 50,
-                    )
-            output = sd.OutputStream(
-                samplerate=run.sample_rate,
-                channels=run.output_channels,
-                dtype="float32",
-                **options,
-            )
-            if raw:
-                route = WasapiRoute(sd, output, output=True, raw=True, sample_format="float32")
-            run.stage = "resample"
-            resampler = av.AudioResampler(format="fltp", layout="stereo", rate=run.sample_rate)
-            skip_samples = round(run.played_s * run.sample_rate)
-            run.stage = "output_open"
-            output.start()
-            with self._lock:
-                run.tap = RenderTap(
-                    "ym",
-                    run.sample_rate,
-                    run.output_channels,
-                    self._render,
-                    sample_format="float32",
-                    route_snapshot=route.snapshot if route is not None else None,
-                )
-                self._render_tap = run.tap
-
-            def write_resampled(frame: Any) -> bool:
-                nonlocal skip_samples
-                discard = min(skip_samples, frame.samples)
-                skip_samples -= discard
-                if discard == frame.samples:
-                    return self._is_current(run)
-                return self._write_audio(run, frame, output, skip_samples=discard)
-
-            last_notify = 0.0
-            run.stage = "decode"
+            stage = "resample"
+            resampler = av.AudioResampler(format="fltp", layout="stereo", rate=sample_rate)
+            stage = "decode"
             read_started = time.monotonic()
-            for frame in container.decode(container.streams.audio[0]):
-                if not self._is_current(run):
-                    return False
+            for frame in chain(container.decode(container.streams.audio[0]), (None,)):
+                if audio.cancelled.is_set() or run.stop.is_set():
+                    return
                 now = time.monotonic()
                 read_sec = now - read_started
                 if read_sec >= 0.5 and now - run.last_slow_read_log >= 10.0:
@@ -946,26 +1004,172 @@ class YMPlayer:
                         run.played_s,
                         round(read_sec * 1000),
                     )
-                run.stage = "resample"
-                for resampled in resampler.resample(frame):
-                    if not write_resampled(resampled):
+                stage = "resample"
+                for decoded in resampler.resample(frame):
+                    discard = min(skip_samples, decoded.samples)
+                    skip_samples -= discard
+                    if discard < decoded.samples and not audio.append(decoded, discard):
+                        return
+                stage = "decode"
+                read_started = time.monotonic()
+        except Exception as exc:
+            error = exc
+        finally:
+            if container is not None:
+                with suppress(Exception):
+                    container.close()
+            audio.finish(_DecodeEnd(stage, error))
+
+    def _stream_audio(self, run: _Playback) -> bool:
+        track = run.track
+        audio = None
+        output = None
+        route = None
+        completed = False
+        owns_output = False
+        try:
+            if not self._is_current(run):
+                return False
+            run.stage = "resolve"
+            resolve_started = time.monotonic()
+            if not track.direct_url:
+                tracks = self._init_client().tracks([track.id])
+                if not tracks:
+                    raise RuntimeError("Трек недоступен")
+                track.direct_url = self._resolve_direct_url(tracks[0])
+            resolve_ms = round((time.monotonic() - resolve_started) * 1000)
+            if not self._is_current(run):
+                return False
+            run.stage = "output_open"
+            with self._lock:
+                device_spec, raw = self._output_device, self._raw_output
+                run.output_revision = self._output_revision
+            options: dict[str, Any] = {}
+            run.sample_rate, run.output_channels = 44100, 2
+            effective_raw = raw
+            if raw or device_spec:
+                backend = SoundDeviceBackend()
+                if resolve_device is _DEFAULT_RESOLVE_DEVICE:
+                    device, effective_raw = resolve_playback_device(
+                        backend,
+                        device_spec or "",
+                        fallback=not raw,
+                        raw=raw,
+                        owner=self,
+                    )
+                else:
+                    device = resolve_device(
+                        backend,
+                        device_spec or "",
+                        direction=DeviceDirection.OUTPUT,
+                        fallback=not raw,
+                        raw=raw,
+                    )
+                options["device"] = device.index
+                run.output_channels = max(1, min(2, device.channels))
+                if effective_raw:
+                    run.sample_rate = int(device.default_sample_rate)
+                    options.update(
+                        extra_settings=raw_settings(sd, device.index),
+                        latency="high",
+                        blocksize=run.sample_rate // 50,
+                    )
+                elif int(device.default_sample_rate) > 0:
+                    run.sample_rate = int(device.default_sample_rate)
+            elif resolve_device is _DEFAULT_RESOLVE_DEVICE:
+                backend = SoundDeviceBackend()
+                if _default_output_stale(backend, raw=False):
+                    rescan_portaudio(backend, exclude=self)
+            audio = _DecodedAudio(run.sample_rate)
+            threading.Thread(
+                target=self._decode_audio,
+                args=(run, audio, track.direct_url, run.sample_rate, resolve_ms),
+                name="YMPlayer-Decoder",
+                daemon=True,
+            ).start()
+            last_notify = 0.0
+            while self._is_current(run):
+                if run.output_revision != self._output_revision:
+                    raise _OutputChangedError
+                pending = audio.take(prefill=output is None)
+                if pending is None:
+                    if run.pause.is_set() and run.tap is not None:
+                        run.tap.idle()
+                    continue
+                if isinstance(pending, _DecodeEnd):
+                    run.stage = pending.stage
+                    if pending.error is not None:
+                        raise pending.error
+                    break
+                if output is None:
+                    while not self._audio_lock.acquire(timeout=0.025):
+                        if not self._is_current(run):
+                            return False
+                        if run.output_revision != self._output_revision:
+                            raise _OutputChangedError
+                    owns_output = True
+                    if not self._is_current(run):
                         return False
+                    if run.output_revision != self._output_revision:
+                        raise _OutputChangedError
+                    run.stage = "output_open"
+                    try:
+                        output = sd.OutputStream(
+                            samplerate=run.sample_rate,
+                            channels=run.output_channels,
+                            dtype="float32",
+                            **options,
+                        )
+                    except Exception as raw_exc:
+                        if not effective_raw or "extra_settings" not in options:
+                            raise
+                        _log.warning(
+                            "Музыка: устройство вывода отклонило WASAPI RAW (%s), "
+                            "открываю в обычном режиме",
+                            type(raw_exc).__name__,
+                        )
+                        fallback_options = (
+                            {"device": options["device"]} if "device" in options else {}
+                        )
+                        output = sd.OutputStream(
+                            samplerate=run.sample_rate,
+                            channels=run.output_channels,
+                            dtype="float32",
+                            **fallback_options,
+                        )
+                        effective_raw = False
+                    if effective_raw:
+                        route = WasapiRoute(
+                            sd, output, output=True, raw=True, sample_format="float32"
+                        )
+                    output.start()
+                    with self._lock:
+                        run.tap = RenderTap(
+                            "ym",
+                            run.sample_rate,
+                            run.output_channels,
+                            self._render,
+                            sample_format="float32",
+                            route_snapshot=route.snapshot if route is not None else None,
+                        )
+                        self._render_tap = run.tap
+                frame, discard = pending
+                if not self._write_audio(run, frame, output, skip_samples=discard):
+                    return False
                 now = time.monotonic()
                 if now - last_notify >= 1.0:
                     last_notify = now
                     self._notify()
-                run.stage = "decode"
-                read_started = time.monotonic()
-            run.stage = "resample"
-            for resampled in resampler.resample(None):
-                if not write_resampled(resampled):
-                    return False
+            if not self._is_current(run):
+                return False
             run.stage = "decode"
             if not run.started or (track.duration_s > 0 and run.played_s + 2 < track.duration_s):
                 raise OSError("Аудиопоток закончился раньше конца трека")
             completed = run.started and self._is_current(run)
             return completed
         finally:
+            if audio is not None:
+                audio.cancel()
             if output is not None:
                 drained = (completed or self._is_current(run)) and (
                     run.output_revision == self._output_revision
@@ -1007,9 +1211,7 @@ class YMPlayer:
                 with self._lock:
                     if self._render_tap is run.tap:
                         self._render_tap = None
-            if container is not None:
-                with suppress(Exception):
-                    container.close()
+                    run.tap = None
             if owns_output:
                 self._audio_lock.release()
 
@@ -1071,27 +1273,41 @@ class YMPlayer:
                 self._notify()
                 return
 
-    def _next(self, reason: str, expected: _Playback | None = None) -> YMTrack | None:
+    def _next(
+        self,
+        reason: str,
+        expected: _Playback | None = None,
+        *,
+        expected_generation: int | None = None,
+    ) -> YMTrack | None:
         with self._lock:
+            self._check_transport_target(expected_generation)
+            if expected_generation is not None and not self.get_status()["can_next"]:
+                raise ActionError("next track is unavailable", user_message="Нет следующего трека.")
             if self._pending or (expected is not None and not self._is_current(expected)):
                 return None
             current = self._current_track
             station = self._station_id
             previous = self._playback
             paused = self._is_paused
+            repeat = expected is not None and self._repeat_current
+            check_action_active()
             self._stop_playback(reason)
             generation = self._generation
             self._pending = True
             self._is_playing = True
             self._is_paused = paused
-            if current is not None:
-                self._history.append(current)
-                del self._history[:-100]
-            track = self._queue.pop(0) if self._queue else None
+            if repeat:
+                track = current
+            else:
+                if current is not None:
+                    self._history.append(current)
+                    del self._history[:-100]
+                track = self._queue.pop(0) if self._queue else None
         self._notify()
-        if track is not None:
-            return self._commit_tracks(generation, [track])
         try:
+            if track is not None:
+                return self._commit_tracks(generation, [track])
             if station:
                 # A last write may have been in flight when «дальше» arrived.
                 # Its Started/skip must be queued before asking for a refill.
@@ -1108,6 +1324,9 @@ class YMPlayer:
                 tracks = self._radio_tracks(station, cursor)
                 if tracks:
                     return self._commit_tracks(generation, tracks)
+        except ActionError:
+            self._finish_pending(generation)
+            raise
         except Exception as exc:
             _log.warning("Не удалось продолжить станцию: %s", type(exc).__name__)
         self._finish_pending(generation)
@@ -1116,19 +1335,42 @@ class YMPlayer:
     def _on_track_finished(self, run: _Playback) -> None:
         self._next("trackFinished", expected=run)
 
-    def pause(self) -> None:
+    def set_repeat(self, enabled: bool) -> bool:
+        """Повторять текущий трек до выключения повтора или смены трека."""
         with self._lock:
+            if enabled and self._playback is None:
+                return False
+            check_action_active()
+            self._repeat_current = enabled
+            return True
+
+    def _check_transport_target(self, expected_generation: int | None) -> None:
+        """Вызывается под lock: чтение цели и изменение относятся к одному запуску."""
+        if expected_generation is not None and (
+            expected_generation != self._generation or self._current_track is None
+        ):
+            raise ActionError(
+                "the addressed YM playback has changed",
+                user_message="Воспроизведение уже изменилось. Повтори команду.",
+            )
+
+    def pause(self, *, expected_generation: int | None = None) -> None:
+        with self._lock:
+            self._check_transport_target(expected_generation)
             if self._playback is None and not self._pending:
                 return
+            check_action_active()
             self._is_paused = True
             if self._playback is not None:
                 self._playback.pause.set()
             _log.info("Музыка: вызов pause, позиция=%.2f", self._position_s)
         self._notify()
 
-    def resume(self) -> None:
+    def resume(self, *, expected_generation: int | None = None) -> None:
         thread = None
         with self._lock:
+            self._check_transport_target(expected_generation)
+            check_action_active()
             self._is_paused = False
             run = self._playback
             if run is not None:
@@ -1152,19 +1394,27 @@ class YMPlayer:
         else:
             self.resume()
 
-    def next_track(self) -> YMTrack | None:
+    def next_track(self, *, expected_generation: int | None = None) -> YMTrack | None:
+        if expected_generation is not None:
+            return self._next("skip", expected_generation=expected_generation)
         with self._lock:
             if self._pending:
                 return None
             empty = self._current_track is None
         return self.play_wave() if empty else self._next("skip")
 
-    def prev_track(self) -> YMTrack | None:
+    def prev_track(self, *, expected_generation: int | None = None) -> YMTrack | None:
         with self._lock:
+            self._check_transport_target(expected_generation)
             track = self._current_track
             if track is None:
                 return None
-            if self._position_s <= 5.0 and self._history:
+            if expected_generation is not None and not self.get_status()["can_previous"]:
+                raise ActionError(
+                    "previous track is unavailable", user_message="Нет предыдущего трека."
+                )
+            check_action_active()
+            if self._history and (expected_generation is not None or self._position_s <= 5.0):
                 self._queue.insert(0, track)
                 track = self._history.pop()
             paused = self._is_paused
@@ -1178,13 +1428,34 @@ class YMPlayer:
     def stop(self) -> None:
         with self._lock:
             self._stop_playback()
+            self._repeat_current = False
             self._position_s = 0.0
         self._notify()
 
     def set_volume(self, val: float) -> None:
-        """Set volume 0.0 .. 1.0."""
+        """Установить громкость 0.0 .. 1.0 и сбросить усиление."""
         with self._lock:
             self._volume = max(0.0, min(1.0, float(val)))
+            self._boost_db = 0
+
+    def apply_volume_command(self, command: MusicVolumeIntent) -> tuple[int, int] | None:
+        """Применить команду целиком под блокировкой плеера."""
+        with self._lock:
+            check_action_active()
+            if command.kind == "level":
+                if command.level is None:
+                    return None
+                self.set_volume(command.level / 100)
+            elif not self._is_playing:
+                return None
+            elif command.kind == "up" and self._volume == 1.0:
+                self._boost_db = min(_MUSIC_BOOST_MAX_DB, self._boost_db + _MUSIC_BOOST_STEP_DB)
+            elif command.kind == "down" and self._boost_db:
+                self._boost_db -= _MUSIC_BOOST_STEP_DB
+            else:
+                step = MUSIC_VOLUME_STEP if command.kind == "up" else -MUSIC_VOLUME_STEP
+                self.set_volume((round(self._volume * 100) + step) / 100)
+            return round(self._volume * 100), self._boost_db
 
     @property
     def has_current_track(self) -> bool:
@@ -1209,9 +1480,13 @@ class YMPlayer:
             track_id = track.id
         try:
             client = self._init_client()
-            client.users_likes_tracks_add(track_id)
+            check_action_active()
+            if not client.users_likes_tracks_add(track_id):
+                return False
             _log.info("YMPlayer: поставила лайк треку %s (id=%s)", track.label, track_id)
             return True
+        except ActionError:
+            raise
         except Exception as e:
             _log.error("YMPlayer: не удалось поставить лайк треку %s: %s", track.label, e)
             return False
@@ -1222,6 +1497,7 @@ class YMPlayer:
             t = self._current_track
             if t is not None:
                 return {
+                    "generation": self._generation,
                     "has_media": True,
                     "track_id": t.id,
                     "active": self._is_playing,
@@ -1234,10 +1510,13 @@ class YMPlayer:
                     "position_s": round(self._position_s, 1),
                     "duration_s": round(t.duration_s, 1),
                     "cover_url": t.cover_url,
-                    "can_play": True,
-                    "can_pause": True,
+                    "can_play": not self._pending,
+                    "can_pause": self._is_playing and not self._is_paused,
+                    "can_next": not self._pending and bool(self._queue or self._station_id),
+                    "can_previous": not self._pending and bool(self._history),
                 }
             return {
+                "generation": self._generation,
                 "has_media": False,
                 "track_id": "",
                 "active": self._is_playing,
@@ -1252,12 +1531,20 @@ class YMPlayer:
                 "cover_url": "",
                 "can_play": True,
                 "can_pause": False,
+                "can_next": False,
+                "can_previous": False,
             }
 
 
 def get_ym_player() -> YMPlayer:
     """Return the singleton Yandex Music player."""
     return YMPlayer.instance()
+
+
+def peek_ym_player() -> YMPlayer | None:
+    """Прочитать существующий плеер, не создавая его и не обращаясь к сети."""
+    with YMPlayer._instance_lock:
+        return YMPlayer._instance
 
 
 #: Prefixes for voice commands
@@ -1281,6 +1568,26 @@ _HOTWORD_NOW_PLAYING: Final[frozenset[str]] = frozenset(
         "какая песня",
     }
 )
+_REPEAT_TRACK_RE: Final = re.compile(
+    r"(?:поставь|включи|вруби|запусти|зацикли) "
+    r"(?:(?:(?:эту|этот|текущую|текущий) )?(?:песню|трек|композицию) )?"
+    r"(?:на повтор|на репит)"
+)
+_STOP_REPEAT_RE: Final = re.compile(
+    r"(?:(?:отключи|выключи|убери|сними|отмени) повтор|"
+    r"(?:убери|сними) (?:(?:эту|этот|текущую|текущий) )?(?:песню|трек|композицию) с повтора)"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MusicIntent:
+    """Распознанная команда без создания плеера и выполнения действий."""
+
+    kind: str
+    query: str = ""
+    station_id: str = ""
+    search_kind: str = "track"
+    volume: MusicVolumeIntent | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1315,71 +1622,54 @@ def handle_music_command(text: str, *, allow_search: bool = True) -> tuple[bool,
     return reply.matched, reply.text, reply.speak_aloud, reply.extra_chat
 
 
-def execute_music_command(text: str, *, allow_search: bool = True) -> MusicCommandResult:
-    """Исполнить музыкальную команду, сохранив результат до озвучки ответа."""
+def parse_music_command(text: str, *, allow_search: bool = True) -> MusicIntent | None:
+    """Выбрать музыкальный маршрут, не меняя воспроизведение."""
     raw = text.strip()
     if not raw:
-        return MusicCommandResult()
-
+        return None
+    volume = parse_music_volume(raw)
+    if volume is not None:
+        return MusicIntent("volume", volume=volume)
     cleaned = normalize_shortcut(raw)
-    # Background recognitions are a closed set, never a general music request.
+    addressed = _HOTWORD_PREFIX_RE.sub("", cleaned).strip()
+    if _REPEAT_TRACK_RE.fullmatch(addressed) or addressed in {
+        "на повтор",
+        "включи повтор",
+        "зацикли трек",
+        "поставь песню матовтор",
+    }:
+        return MusicIntent("repeat")
+    if _STOP_REPEAT_RE.fullmatch(addressed):
+        return MusicIntent("repeat_off")
+    if addressed in _HOTWORD_NOW_PLAYING:
+        return MusicIntent("now_playing")
     if not allow_search and cleaned not in MUSIC_PHRASES:
-        return MusicCommandResult()
+        return None
     if allow_search:
-        cleaned = _HOTWORD_PREFIX_RE.sub("", cleaned).strip()
-    player = get_ym_player()
-    if not allow_search and not (player.is_playing or player.is_paused):
-        return MusicCommandResult()
-
-    # 1. Hotwords: next, prev, pause, resume, like, now_playing
-    if cleaned in NEXT:
-        t = player.next_track()
-        msg = f"Следующий трек: {t.label}" if t else "Не удалось переключить трек."
-        # User requested silent execution (chat only, no TTS voice interruption)
-        return _music_reply(msg, ok=t is not None)
-
-    if cleaned in PREV:
-        t = player.prev_track()
-        msg = f"Предыдущий трек: {t.label}" if t else "Не удалось переключить трек."
-        return _music_reply(msg, ok=t is not None)
-
-    if cleaned in PAUSE:
-        _log.info("YM voice control: pause phrase=%r background=%s", cleaned, not allow_search)
-        player.pause()
-        ok = player.is_paused
-        return _music_reply("Поставила на паузу." if ok else "Нет играющего трека.", ok=ok)
-
-    if cleaned in RESUME:
-        _log.info("YM voice control: resume phrase=%r background=%s", cleaned, not allow_search)
-        player.resume()
-        ok = player.is_playing
-        return _music_reply(
-            "Продолжаю воспроизведение." if ok else "Не удалось продолжить воспроизведение.",
-            ok=ok,
-        )
-
-    if cleaned in LIKE:
-        ok = player.like_current_track()
-        status = player.get_status()
-        title = status.get("title", "")
-        artist = status.get("artist", "")
-        label = f" «{artist} — {title}»" if title else ""
-        if ok:
-            return _music_reply(f"Поставила лайк{label}.", ok=True)
-        return _music_reply(f"Не удалось поставить лайк{label}.", ok=False)
-
+        cleaned = addressed
+    # Удалённая команда усиления не должна запускать поиск трека.
+    if cleaned == "включи усиление музыки":
+        return None
+    # A rejected timer duration must not become a music search and start audio.
+    # A bare song title «Таймер» (or an explicit «песню Таймер») still works.
+    if re.match(
+        r"^(?:поставь|установи|запусти|включи)\s+таймер\s+"
+        r"(?:на\b|[+−–-]?\d|.*\b(?:секунд[ауы]?|минут[ауы]?|час(?:а|ов)?|"
+        r"день|дня|дней|полчаса|полминуты)\b)",
+        cleaned,
+    ):
+        return None
+    for kind, phrases in (
+        ("next", NEXT),
+        ("previous", PREV),
+        ("pause", PAUSE),
+        ("resume", RESUME),
+        ("like", LIKE),
+    ):
+        if cleaned in phrases:
+            return MusicIntent(kind)
     if not allow_search:
-        return MusicCommandResult()
-
-    if cleaned in _HOTWORD_NOW_PLAYING:
-        st = player.get_status()
-        if st.get("title"):
-            lbl = f"{st.get('artist')} — {st.get('title')}" if st.get("artist") else st.get("title")
-            return _music_reply(f"Сейчас играет: {lbl}.", ok=True, speak_aloud=True)
-        return _music_reply("Сейчас ничего не играет.", ok=True, speak_aloud=True)
-
-    # 2. Wave / My Wave
-    # Normalize: strip service suffixes/pronouns («в яндекс музыке», «я музыка», «мне», «нам», etc.)
+        return None
     norm_wave = re.sub(
         r"\b(?:в\s+|на\s+)?(?:яндекс(?:\s*музык[а-я]*)?|я\s*музык[а-я]*|яндексе)\b",
         "",
@@ -1388,16 +1678,8 @@ def execute_music_command(text: str, *, allow_search: bool = True) -> MusicComma
     norm_wave = re.sub(r"\b(?:мне|нам|пожалуйста)\b", "", norm_wave)
     norm_wave = re.sub(r"\s+", " ", norm_wave).strip()
 
-    # Match the entire command and tolerate STT's mixed endings. Explicit
-    # «песню/трек Волна» remains a song search even when the title has «моя».
     if _WAVE_COMMAND.fullmatch(norm_wave):
-        t = player.play_wave("")
-        if t is None:
-            return _music_reply("Не удалось запустить волну.", ok=False, speak_aloud=True)
-        msg = random.choice(_WAVE_REPLIES)
-        return _music_reply(msg, ok=True, speak_aloud=True, extra_chat=f"Сейчас играет: {t.label}")
-
-    # 3. Generic music
+        return MusicIntent("wave")
     if cleaned in {
         "включи музыку",
         "вруби музыку",
@@ -1408,20 +1690,7 @@ def execute_music_command(text: str, *, allow_search: bool = True) -> MusicComma
         "сыграй музыку",
         "поиграй музыку",
     }:
-        if player.is_paused:
-            player.resume()
-            ok = player.is_playing
-            return _music_reply(
-                "Продолжаю воспроизведение." if ok else "Не удалось продолжить воспроизведение.",
-                ok=ok,
-            )
-        t = player.play_wave("")
-        if t is None:
-            return _music_reply("Не удалось запустить волну.", ok=False, speak_aloud=True)
-        msg = random.choice(_WAVE_REPLIES)
-        return _music_reply(msg, ok=True, speak_aloud=True, extra_chat=f"Сейчас играет: {t.label}")
-
-    # 4. Genre wave: «включи альтернативу», «включи рок», «включи рэп»
+        return MusicIntent("music")
     m_genre = re.match(
         r"^(?:включи|вруби|поставь|запусти|сыграй)\s+(?:волну\s+)?([а-яёa-z\s-]+?)(?:\s+волну)?$",
         cleaned,
@@ -1430,16 +1699,7 @@ def execute_music_command(text: str, *, allow_search: bool = True) -> MusicComma
         genre_cand = m_genre.group(1).strip()
         station_id = GENRE_STATIONS.get(genre_cand)
         if station_id:
-            t = player.play_wave(station_id)
-            if t is None:
-                return _music_reply("Не удалось запустить волну.", ok=False, speak_aloud=True)
-            template = random.choice(_GENRE_REPLIES)
-            msg = template.format(genre=genre_cand)
-            return _music_reply(
-                msg, ok=True, speak_aloud=True, extra_chat=f"Сейчас играет: {t.label}"
-            )
-
-    # 5. Search & play track / artist
+            return MusicIntent("wave", query=genre_cand, station_id=station_id)
     m_play = re.match(
         r"^(?:включи|вруби|поставь|сыграй|проиграй|найди и включи)\s+"
         r"(?:трек|песню|исполнителя|группу|композицию)?\s*(.+)$",
@@ -1448,11 +1708,11 @@ def execute_music_command(text: str, *, allow_search: bool = True) -> MusicComma
     if m_play:
         query = m_play.group(1).strip()
         if not query:
-            return MusicCommandResult()
+            return None
 
         # Check before punctuation normalisation erases the dot in a domain.
         if re.search(r"(?:https?://|www\.)\S+|\b[\w-]+\.[a-zа-я]{2,}(?:/\S*)?", raw, re.I):
-            return MusicCommandResult()
+            return None
 
         # Check if query is an installed app or website
         from ayris.actions.system.app_index import get_app_index
@@ -1460,18 +1720,85 @@ def execute_music_command(text: str, *, allow_search: bool = True) -> MusicComma
         try:
             cand = get_app_index().resolve(query)
             if cand.installed:
-                # User wants to run an app, not play music!
-                return MusicCommandResult()
+                return None
         except Exception:
             pass
 
-        # Play track via YMPlayer
         kind = "artist" if re.search(r"\b(?:исполнителя|группу)\b", cleaned) else "track"
-        t = player.play_track(query, kind=kind)
-        if t:
-            return _music_reply(f"Включаю: {t.label}.", ok=True, speak_aloud=True)
+        return MusicIntent("search", query=query, search_kind=kind)
+    return None
+
+
+def execute_music_command(text: str, *, allow_search: bool = True) -> MusicCommandResult:
+    """Исполнить музыкальную команду, сохранив результат до озвучки ответа."""
+    intent = parse_music_command(text, allow_search=allow_search)
+    if intent is None:
+        return MusicCommandResult()
+    if intent.volume is not None:
+        command = intent.volume
+        if command.kind == "level" and command.level is None:
+            return _music_reply("Назови громкость музыки от 0 до 100 с шагом 5.", ok=False)
+        volume = get_ym_player().apply_volume_command(command)
+        if volume is None:
+            return _music_reply("Встроенный плеер сейчас не играет.", ok=False)
+        level, boost_db = volume
+        boost_label = f" (+{boost_db} дБ)" if boost_db else ""
+        return _music_reply(f"Громкость музыки {level}%{boost_label}.", ok=True)
+    if intent.kind == "now_playing":
+        from ayris.actions.media.smtc import NowPlaying
+
+        check_action_active()
+        result = NowPlaying().run(None)
+        return _music_reply(result.message_ru, ok=result.ok, speak_aloud=True)
+    player = get_ym_player()
+    if intent.kind in {"repeat", "repeat_off"}:
+        enabled = intent.kind == "repeat"
+        ok = player.set_repeat(enabled)
+        message = "Поставила текущий трек на повтор." if enabled else "Выключила повтор."
+        return _music_reply(message if ok else "Сейчас ничего не играет.", ok=ok, speak_aloud=True)
+    if not allow_search and not (player.is_playing or player.is_paused):
+        return MusicCommandResult()
+    check_action_active()
+    if intent.kind in {"next", "previous"}:
+        track = player.next_track() if intent.kind == "next" else player.prev_track()
+        prefix = "Следующий трек" if intent.kind == "next" else "Предыдущий трек"
+        msg = f"{prefix}: {track.label}" if track else "Не удалось переключить трек."
+        return _music_reply(msg, ok=track is not None)
+    if intent.kind == "pause":
+        player.pause()
+        ok = player.is_paused
+        return _music_reply("Поставила на паузу." if ok else "Нет играющего трека.", ok=ok)
+    if intent.kind == "resume" or (intent.kind == "music" and player.is_paused):
+        player.resume()
+        ok = player.is_playing
         return _music_reply(
-            f"Не удалось найти в Яндекс Музыке: {query}.", ok=False, speak_aloud=True
+            "Продолжаю воспроизведение." if ok else "Не удалось продолжить воспроизведение.",
+            ok=ok,
+        )
+    if intent.kind == "like":
+        ok = player.like_current_track()
+        status = player.get_status()
+        title = status.get("title", "")
+        artist = status.get("artist", "")
+        label = f" «{artist} — {title}»" if title else ""
+        msg = f"Поставила лайк{label}." if ok else f"Не удалось поставить лайк{label}."
+        return _music_reply(msg, ok=ok)
+    if intent.kind in {"wave", "music"}:
+        track = player.play_wave(intent.station_id)
+        if track is None:
+            return _music_reply("Не удалось запустить волну.", ok=False, speak_aloud=True)
+        msg = (
+            random.choice(_GENRE_REPLIES).format(genre=intent.query)
+            if intent.station_id
+            else random.choice(_WAVE_REPLIES)
+        )
+        return _music_reply(msg, ok=True, extra_chat=f"Сейчас играет: {track.label}")
+    if intent.kind == "search":
+        track = player.play_track(intent.query, kind=intent.search_kind)
+        if track is not None:
+            return _music_reply(f"Включаю: {track.label}.", ok=True)
+        return _music_reply(
+            f"Не удалось найти в Яндекс Музыке: {intent.query}.", ok=False, speak_aloud=True
         )
 
     return MusicCommandResult()

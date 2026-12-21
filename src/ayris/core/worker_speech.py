@@ -108,7 +108,7 @@ class WorkerSttSource:
     def __init__(self, manager: WorkerCaller) -> None:
         self._manager = manager
 
-    def transcribe(self, audio: AudioBuffer) -> TranscriptResult:
+    def transcribe(self, audio: AudioBuffer, *, local_only: bool = False) -> TranscriptResult:
         """Text for one phrase, or an empty result when the worker cannot answer.
 
         Raises:
@@ -121,6 +121,7 @@ class WorkerSttSource:
             reply = self._manager.call_sync(
                 WorkerKind.STT.value,
                 "transcribe",
+                {"local_only": True} if local_only else None,
                 audio=audio.pcm,
                 sample_rate=audio.sample_rate,
                 channels=audio.channels,
@@ -233,7 +234,8 @@ def make_transcribe_once(
     *,
     listen_sec: float = _SELF_TEST_LISTEN_SEC,
     poll_sec: float = _SELF_TEST_POLL_SEC,
-) -> Callable[[], tuple[str, int]]:
+    report_engine: bool = False,
+) -> Callable[[], tuple[str, int] | tuple[str, int, str]]:
     """Build the «Тест распознавания» self-test over the workers.
 
     The returned callable is what
@@ -322,7 +324,7 @@ def make_transcribe_once(
             _log.warning("self-test: некорректное окно аудио: %s", exc)
             return None
 
-    def transcribe_once() -> tuple[str, int]:
+    def transcribe_once() -> tuple[str, int] | tuple[str, int, str]:
         ensure_capturing()
         # Drop whatever was buffered before the button was pressed.
         phrase_source()
@@ -352,6 +354,6 @@ def make_transcribe_once(
                 "self-test: recogniser returned an empty transcript",
                 user_message="Не разобрала слова. Скажите фразу чуть чётче и попробуйте ещё раз.",
             )
-        return text, elapsed_ms
+        return (text, elapsed_ms, result.engine) if report_engine else (text, elapsed_ms)
 
     return transcribe_once
