@@ -1,27 +1,24 @@
-"""Каркас мастера первого запуска.
+"""Каркас мастера первого запуска в стиле Obsidian (frameless-окно).
 
-Мастер — модальный :class:`QDialog` с горизонтальной лентой шагов сверху,
-областью текущего шага в центре и панелью навигации снизу. Каждый шаг —
-самостоятельный виджет за общим интерфейсом :class:`WizardStep`; мастер ничего
-не знает об их внутренностях, только вызывает ``validate()``/``apply()`` и слушает
-``completion_changed``.
-
+Мастер — модальный :class:`QDialog` без системной рамки Windows (с собственной
+перетаскиваемой шапкой и кнопкой закрытия), компактным индикатором прогресса
+вместо переполненной ленты шагов, областью текущего шага и панелью навигации.
 Состояние живёт в конфиге (``general.onboarding_last_step`` и
-``general.onboarding_completed``): прерванный на середине мастер при следующем
-запуске открывается на том же шаге, а пройденный до конца больше не показывается.
-Каждый шаг применяется атомарно в своём ``apply()`` на переходе «Далее» — «Назад»
-и «Пропустить шаг» ничего не пишут, поэтому брошенный посередине мастер не
-оставляет полуприменённых настроек.
+``general.onboarding_completed``).
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+import contextlib
+
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -38,96 +35,145 @@ _log = get_logger(__name__)
 
 
 class WizardStep(QWidget):
-    """Общий интерфейс шага мастера.
+    """Общий интерфейс шага мастера."""
 
-    Наследники задают ``key`` и ``title`` и по необходимости переопределяют
-    ``is_complete``/``validate``/``apply`` и хуки жизненного цикла. База даёт
-    рабочие значения по умолчанию: шаг «выполнен», без ошибок валидации, без
-    побочных эффектов и с возможностью пропуска — так любой шаг деградирует до
-    «пропустить и продолжить», ничего не ломая.
-    """
-
-    #: Мастер переспрашивает навигацию, когда шаг сообщает об изменении.
     completion_changed = Signal()
 
     key: str = ""
     title: str = ""
 
     def is_complete(self) -> bool:
-        """Достигнута ли цель шага (галочка в индикаторе прогресса)."""
         return True
 
     def validate(self) -> str | None:
-        """Причина, по которой нельзя перейти дальше, или ``None`` если можно."""
         return None
 
     def apply(self) -> None:
-        """Атомарно применить выбор шага в конфиг. По умолчанию — ничего."""
+        pass
 
     def can_skip(self) -> bool:
-        """Можно ли пропустить шаг кнопкой «Пропустить шаг»."""
         return True
 
-    # -- жизненный цикл ----------------------------------------------------
-
     def activate(self) -> None:
-        """Шаг стал видимым: можно запускать анимацию/подписки."""
+        pass
 
     def deactivate(self) -> None:
-        """Ушли с шага (вперёд/назад): приостановить то, что не нужно скрытым."""
+        pass
 
     def teardown(self) -> None:
-        """Мастер закрывается: погасить таймеры, потоки и подписки."""
+        pass
+
+
+class _WizardHeader(QFrame):
+    """Перетаскиваемая шапка мастера в стиле Ayris Obsidian."""
+
+    close_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("wizardHeader")
+        self._drag_origin: QPoint | None = None
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(20, 14, 14, 12)
+        row.setSpacing(10)
+
+        self._brand = QLabel("AYRIS")
+        self._brand.setObjectName("wizardBrand")
+        self._brand.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        row.addWidget(self._brand)
+
+        dot = QLabel("·")
+        dot.setObjectName("wizardHeaderDot")
+        dot.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        row.addWidget(dot)
+
+        self._subtitle = QLabel("Быстрая настройка")
+        self._subtitle.setObjectName("wizardHeaderSub")
+        self._subtitle.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        row.addWidget(self._subtitle)
+
+        row.addStretch(1)
+
+        self._close_btn = QPushButton("✕")
+        self._close_btn.setObjectName("wizardCloseBtn")
+        self._close_btn.setFixedSize(30, 30)
+        self._close_btn.setToolTip("Завершить позже (прогресс сохранится)")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.clicked.connect(self.close_clicked.emit)
+        row.addWidget(self._close_btn)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            win = self.window()
+            handle = win.windowHandle() if win is not None else None
+            if handle is not None and handle.startSystemMove():
+                event.accept()
+                return
+            if win is not None:
+                self._drag_origin = event.globalPosition().toPoint() - win.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_origin is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            win = self.window()
+            if win is not None:
+                win.move(event.globalPosition().toPoint() - self._drag_origin)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._drag_origin = None
+        super().mouseReleaseEvent(event)
 
 
 class _StepRibbon(QFrame):
-    """Горизонтальная лента шагов с подсветкой текущего.
+    """Компактный индикатор прогресса: «Шаг X из N · Название» + полоска."""
 
-    Подсветка держится на жирности шрифта (работает без завязки на QSS) плюс
-    свойстве ``role`` для темы, если она умеет его красить.
-    """
-
-    def __init__(self, theme: ThemeManager, titles: list[str]) -> None:
+    def __init__(self, _theme: ThemeManager, titles: list[str]) -> None:
         super().__init__()
         self.setObjectName("wizardRibbon")
-        self._labels: list[QLabel] = []
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(theme.metric("spacing_lg"))
-        for i, title in enumerate(titles):
-            if i:
-                sep = QLabel("›")
-                sep.setProperty("role", "muted")
-                layout.addWidget(sep)
-            label = QLabel(f"{i + 1}. {title}")
-            label.setProperty("role", "muted")
-            self._labels.append(label)
-            layout.addWidget(label)
-        layout.addStretch(1)
+        self._titles = titles
+        self._total = max(1, len(titles))
+
+        col = QVBoxLayout(self)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        self._step_counter = QLabel()
+        self._step_counter.setObjectName("wizardStepCounter")
+        self._step_counter.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self._step_name = QLabel()
+        self._step_name.setObjectName("wizardStepName")
+        self._step_name.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        top.addWidget(self._step_counter)
+        top.addSpacing(8)
+        top.addWidget(self._step_name)
+        top.addStretch(1)
+        col.addLayout(top)
+
+        self._bar = QProgressBar()
+        self._bar.setObjectName("wizardProgress")
+        self._bar.setTextVisible(False)
+        self._bar.setRange(0, self._total)
+        self._bar.setFixedHeight(4)
+        col.addWidget(self._bar)
 
     def set_current(self, index: int) -> None:
-        for i, label in enumerate(self._labels):
-            font = label.font()
-            font.setBold(i == index)
-            label.setFont(font)
-            label.setProperty("role", "accent" if i == index else "muted")
-            style = label.style()
-            style.unpolish(label)
-            style.polish(label)
-
-
-# placeholder-onboarding-wizard
+        clamped = max(0, min(index, len(self._titles) - 1))
+        self._step_counter.setText(f"Шаг {clamped + 1} из {self._total}")
+        self._step_name.setText(f"· {self._titles[clamped]}")
+        self._bar.setValue(clamped + 1)
 
 
 class OnboardingWizard(QDialog):
-    """Модальный мастер первого запуска.
+    """Модальный мастер первого запуска в стиле Ayris Obsidian."""
 
-    Принимает готовый список шагов и сам ведёт навигацию, прогресс и сохранение
-    состояния. Шаги строит фабрика (см. ``build_default_steps``), поэтому мастер
-    не зависит от сервисов приложения и легко проверяется на подставных шагах.
-    """
-
-    #: Мастер пройден до конца (в отличие от «Завершить позже»).
     completed = Signal()
 
     def __init__(
@@ -149,10 +195,15 @@ class OnboardingWizard(QDialog):
 
         self.setWindowTitle("Первый запуск — Айрис")
         self.setModal(True)
-        self.setMinimumSize(760, 580)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMinimumSize(780, 560)
+        self.resize(820, 600)
 
         self._build_ui()
         self._connect_steps()
+        self._theme.theme_changed.connect(self._apply_chrome_theme)
+        self._apply_chrome_theme()
         self.finished.connect(self._on_finished)
 
         self._navigate(self._resume_index())
@@ -160,39 +211,72 @@ class OnboardingWizard(QDialog):
     # -- построение интерфейса --------------------------------------------
 
     def _build_ui(self) -> None:
-        metric = self._theme.metric
-        outer = metric("spacing_2xl")
-        root = QVBoxLayout(self)
-        root.setContentsMargins(outer, outer, outer, outer)
-        root.setSpacing(metric("spacing_lg"))
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        self._shell = QFrame(self)
+        self._shell.setObjectName("wizardShell")
+        outer_layout.addWidget(self._shell)
+
+        shell_layout = QVBoxLayout(self._shell)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+
+        self._header = _WizardHeader(self._shell)
+        self._header.close_clicked.connect(self._on_finish_later)
+        shell_layout.addWidget(self._header)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(28, 16, 28, 22)
+        body.setSpacing(14)
+        shell_layout.addLayout(body, 1)
 
         self._ribbon = _StepRibbon(self._theme, [step.title for step in self._steps])
-        root.addWidget(self._ribbon)
+        body.addWidget(self._ribbon)
 
         self._stack = QStackedWidget()
+        self._stack.setObjectName("wizardStack")
         for step in self._steps:
             self._stack.addWidget(step)
-        root.addWidget(self._stack, 1)
+        body.addWidget(self._stack, 1)
 
         self._error = QLabel()
         self._error.setObjectName("wizardError")
         self._error.setWordWrap(True)
-        self._error.setStyleSheet(f"color: {self._theme.theme.color('error')};")
         self._error.hide()
-        root.addWidget(self._error)
+        body.addWidget(self._error)
 
-        root.addLayout(self._build_nav())
+        sep = QFrame()
+        sep.setObjectName("wizardFooterLine")
+        sep.setFixedHeight(1)
+        body.addWidget(sep)
+
+        body.addLayout(self._build_nav())
 
     def _build_nav(self) -> QHBoxLayout:
         nav = QHBoxLayout()
-        nav.setSpacing(self._theme.metric("spacing_lg"))
+        nav.setContentsMargins(0, 4, 0, 0)
+        nav.setSpacing(10)
+
         self._back_btn = QPushButton("Назад")
+        self._back_btn.setObjectName("wizardBtn")
+        self._back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._back_btn.clicked.connect(self._on_back)
-        self._skip_btn = QPushButton("Пропустить шаг")
+
+        self._skip_btn = QPushButton("Пропустить")
+        self._skip_btn.setObjectName("wizardBtnGhost")
+        self._skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._skip_btn.clicked.connect(self._on_skip)
+
         self._later_btn = QPushButton("Завершить позже")
+        self._later_btn.setObjectName("wizardBtn")
+        self._later_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._later_btn.clicked.connect(self._on_finish_later)
+
         self._next_btn = QPushButton("Далее")
+        self._next_btn.setObjectName("wizardBtnPrimary")
+        self._next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._next_btn.setDefault(True)
         self._next_btn.clicked.connect(self._on_next)
 
@@ -203,11 +287,128 @@ class OnboardingWizard(QDialog):
         nav.addWidget(self._next_btn)
         return nav
 
+    def _apply_chrome_theme(self, _theme: object | None = None) -> None:
+        c = self._theme.theme.color
+        accent = c("accent")
+        on_accent = c("on_accent")
+        bg = c("background")
+        surface = c("surface")
+        border = c("border")
+        t1 = c("text_primary")
+        t2 = c("text_secondary")
+        t3 = c("text_muted")
+        err = c("error")
+        self._shell.setStyleSheet(
+            f"""
+            QFrame#wizardShell {{
+                background: {bg};
+                border: 1px solid {border};
+                border-radius: 16px;
+            }}
+            QFrame#wizardHeader {{
+                background: {surface};
+                border-top-left-radius: 15px;
+                border-top-right-radius: 15px;
+                border-bottom: 1px solid {border};
+            }}
+            QLabel#wizardBrand {{
+                color: {t1};
+                font-size: 13px;
+                font-weight: 700;
+                letter-spacing: 2px;
+                background: transparent;
+            }}
+            QLabel#wizardHeaderDot, QLabel#wizardHeaderSub {{
+                color: {t3};
+                font-size: 12px;
+                background: transparent;
+            }}
+            QPushButton#wizardCloseBtn {{
+                background: transparent;
+                border: none;
+                border-radius: 8px;
+                color: {t2};
+                font-size: 14px;
+            }}
+            QPushButton#wizardCloseBtn:hover {{
+                background: {err};
+                color: #FFFFFF;
+            }}
+            QLabel#wizardStepCounter {{
+                color: {t1};
+                font-size: 12px;
+                font-weight: 600;
+                background: transparent;
+            }}
+            QLabel#wizardStepName {{
+                color: {t2};
+                font-size: 12px;
+                background: transparent;
+            }}
+            QProgressBar#wizardProgress {{
+                background: {surface};
+                border: none;
+                border-radius: 2px;
+            }}
+            QProgressBar#wizardProgress::chunk {{
+                background: {accent};
+                border-radius: 2px;
+            }}
+            QFrame#wizardFooterLine {{
+                background: {border};
+                border: none;
+            }}
+            QLabel#wizardError {{
+                color: {err};
+                font-size: 13px;
+                background: transparent;
+            }}
+            QPushButton#wizardBtn {{
+                background: {surface};
+                color: {t1};
+                border: 1px solid {border};
+                border-radius: 10px;
+                padding: 8px 16px;
+                font-size: 13px;
+                font-weight: 500;
+            }}
+            QPushButton#wizardBtn:hover:enabled {{
+                border-color: {t2};
+            }}
+            QPushButton#wizardBtn:disabled {{
+                color: {t3};
+                border-color: {border};
+            }}
+            QPushButton#wizardBtnGhost {{
+                background: transparent;
+                color: {t2};
+                border: none;
+                border-radius: 10px;
+                padding: 8px 12px;
+                font-size: 13px;
+            }}
+            QPushButton#wizardBtnGhost:hover {{
+                color: {t1};
+            }}
+            QPushButton#wizardBtnPrimary {{
+                background: {accent};
+                color: {on_accent};
+                border: 1px solid {accent};
+                border-radius: 10px;
+                padding: 8px 22px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton#wizardBtnPrimary:hover {{
+                background: {c("accent_hover")};
+                border-color: {c("accent_hover")};
+            }}
+            """
+        )
+
     def _connect_steps(self) -> None:
         for step in self._steps:
             step.completion_changed.connect(self._refresh_nav)
-
-    # placeholder-wizard-nav
 
     # -- навигация ---------------------------------------------------------
 
@@ -216,7 +417,6 @@ class OnboardingWizard(QDialog):
         return max(0, min(raw, len(self._steps) - 1))
 
     def _navigate(self, index: int) -> None:
-        """Показать шаг ``index`` без применения настроек."""
         if not 0 <= index < len(self._steps):
             return
         if index != self._index:
@@ -299,6 +499,8 @@ class OnboardingWizard(QDialog):
         if self._torn_down:
             return
         self._torn_down = True
+        with contextlib.suppress(RuntimeError, TypeError):
+            self._theme.theme_changed.disconnect(self._apply_chrome_theme)
         for step in self._steps:
             try:
                 step.teardown()

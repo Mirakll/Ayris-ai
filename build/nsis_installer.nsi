@@ -121,6 +121,15 @@ Section "!${APP_NAME} (обязательно)" SecCore
   SectionIn RO
   !insertmacro StopRunningAyris
 
+  ; При обновлении поверх старой версии очищаем старые каталоги приложения,
+  ; чтобы от прошлых релизов не оставались устаревшие DLL/PYD и ресурсы.
+  ; Пользовательский профиль (%APPDATA%\Ayris / AYRIS_PROFILE) не затрагивается.
+  IfFileExists "$INSTDIR\ayris.exe" 0 +5
+    RMDir /r "$INSTDIR\_internal"
+    RMDir /r "$INSTDIR\resources"
+    RMDir /r "$INSTDIR\design"
+    RMDir /r "$INSTDIR\models"
+
   SetOutPath "$INSTDIR"
   File /r "${DIST_DIR}\*.*"
 

@@ -26,9 +26,13 @@ widgets, so closing the window never cancels a running download.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -81,7 +85,13 @@ __all__ = [
     "ReleaseInfo",
     "UpdatesServices",
     "UpdatesTab",
+    "check_github_release",
+    "cleanup_stale_update_files",
+    "download_update_installer",
+    "is_newer",
+    "launch_installer_and_cleanup",
     "parse_github_release",
+    "verify_file_sha256",
 ]
 
 _log = get_logger(__name__)
@@ -92,6 +102,13 @@ _CHECK_MODES: tuple[tuple[str, str], ...] = (
     ("daily", "Раз в день"),
     ("manual", "Только вручную"),
 )
+
+
+_GITHUB_REPO = "Mirakll/Ayris-ai"
+_GITHUB_API_BASE = f"https://api.github.com/repos/{_GITHUB_REPO}"
+_GITHUB_RELEASE_URL_PREFIX = f"https://github.com/{_GITHUB_REPO}/releases/tag/"
+_GITHUB_DOWNLOAD_URL_PREFIX = f"https://github.com/{_GITHUB_REPO}/releases/download/"
+_UPDATE_TEMP_DIRNAME = "ayris-update"
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +122,9 @@ class ReleaseInfo:
     published_at: str = ""
     prerelease: bool = False
     download_url: str = ""
+    sha256_url: str = ""
+    asset_name: str = ""
+    asset_size: int = 0
 
     @property
     def title(self) -> str:
@@ -123,15 +143,35 @@ def parse_github_release(payload: dict[str, Any]) -> ReleaseInfo:
     version = tag[1:] if tag[:1] in {"v", "V"} else tag
     assets = payload.get("assets")
     download_url = ""
+    asset_name = ""
+    asset_size = 0
+    sha256_url = ""
     if isinstance(assets, list):
+        candidates: list[tuple[int, str, str, int]] = []
+        sha_map: dict[str, str] = {}
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
-            name = str(asset.get("name", "")).lower()
+            raw_name = str(asset.get("name", "")).strip()
+            low = raw_name.lower()
             url = asset.get("browser_download_url")
-            if isinstance(url, str) and name.endswith((".exe", ".msi", ".zip")):
-                download_url = url
-                break
+            if not isinstance(url, str) or not url:
+                continue
+            if low.endswith(".sha256"):
+                sha_map[low[: -len(".sha256")]] = url
+                continue
+            if low.endswith((".exe", ".msi", ".zip")):
+                priority = (
+                    0
+                    if (low.endswith(".exe") and "setup" in low)
+                    else (1 if low.endswith(".exe") else 2)
+                )
+                size = int(asset.get("size") or 0)
+                candidates.append((priority, raw_name, url, size))
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            _, asset_name, download_url, asset_size = candidates[0]
+            sha256_url = sha_map.get(asset_name.lower(), "")
     return ReleaseInfo(
         version=version,
         name=str(payload.get("name", "")).strip(),
@@ -140,6 +180,9 @@ def parse_github_release(payload: dict[str, Any]) -> ReleaseInfo:
         published_at=str(payload.get("published_at", "")).strip(),
         prerelease=bool(payload.get("prerelease", False)),
         download_url=download_url,
+        sha256_url=sha256_url,
+        asset_name=asset_name,
+        asset_size=asset_size,
     )
 
 
@@ -169,26 +212,174 @@ def is_newer(available: str, current: str) -> bool:
     return _version_tuple(available) > _version_tuple(current)
 
 
-def check_github_release() -> ReleaseInfo | None:
-    """Return the latest published stable GitHub release, if one exists."""
+def check_github_release(channel: str = "stable") -> ReleaseInfo | None:
+    """Return the latest published GitHub release for ``channel`` (``stable`` or ``beta``)."""
+    include_pre = channel.strip().lower() == "beta"
+    endpoint = (
+        f"{_GITHUB_API_BASE}/releases?per_page=10"
+        if include_pre
+        else (f"{_GITHUB_API_BASE}/releases/latest")
+    )
     request = Request(
-        "https://api.github.com/repos/Mirakll/Ayris-ai/releases/latest",
+        endpoint,
         headers={"Accept": "application/vnd.github+json", "User-Agent": f"Ayris/{__version__}"},
     )
     try:
-        with urlopen(request, timeout=5) as response:
+        with urlopen(request, timeout=8) as response:
             payload = json.load(response)
     except HTTPError as exc:
         if exc.code == 404:
             return None
         raise
+    if include_pre:
+        if not isinstance(payload, list):
+            raise ValueError("Некорректный ответ GitHub")
+        selected: ReleaseInfo | None = None
+        for item in payload:
+            if not isinstance(item, dict) or item.get("draft"):
+                continue
+            candidate = parse_github_release(item)
+            try:
+                ver = _version_tuple(candidate.version)
+            except ValueError:
+                continue
+            if not candidate.url.startswith(_GITHUB_RELEASE_URL_PREFIX):
+                continue
+            if selected is None or ver > _version_tuple(selected.version):
+                selected = candidate
+        return selected
     if not isinstance(payload, dict):
         raise ValueError("Некорректный ответ GitHub")
     release = parse_github_release(payload)
     _version_tuple(release.version)
-    if not release.url.startswith("https://github.com/Mirakll/Ayris-ai/releases/tag/"):
+    if not release.url.startswith(_GITHUB_RELEASE_URL_PREFIX):
         raise ValueError("В ответе GitHub нет ссылки на релиз Ayris")
     return release
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> bool:
+    """Return ``True`` when ``path`` matches ``expected_sha256`` (hex)."""
+    expected = expected_sha256.strip().lower()
+    if not expected:
+        return True
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower() == expected
+
+
+def _parse_sha256_text(text: str) -> str:
+    match = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+    return match.group(1).lower() if match else ""
+
+
+def cleanup_stale_update_files() -> None:
+    """Remove leftover temporary installer files from previous update runs."""
+    base = Path(tempfile.gettempdir()) / _UPDATE_TEMP_DIRNAME
+    if base.is_dir():
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def download_update_installer(
+    release: ReleaseInfo,
+    *,
+    dest_dir: Path | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> Path:
+    """Download ``release`` installer to a temp folder and verify its SHA-256."""
+    if not release.download_url.startswith(_GITHUB_DOWNLOAD_URL_PREFIX):
+        raise ValueError("Недопустимая ссылка загрузки обновления.")
+    safe_name = Path(release.asset_name or f"Ayris-Setup-{release.version}.exe").name
+    if not safe_name.lower().endswith(".exe"):
+        raise ValueError("Установщик должен быть файлом .exe.")
+    target_dir = dest_dir or (Path(tempfile.gettempdir()) / _UPDATE_TEMP_DIRNAME / release.version)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    part_path = target_dir / f"{safe_name}.part"
+    final_path = target_dir / safe_name
+    part_path.unlink(missing_ok=True)
+
+    req = Request(release.download_url, headers={"User-Agent": f"Ayris/{__version__}"})
+    downloaded = 0
+    total = release.asset_size
+    try:
+        with urlopen(req, timeout=30) as response, part_path.open("wb") as out:
+            header_len = response.headers.get("Content-Length")
+            if header_len and header_len.isdigit():
+                total = int(header_len)
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if on_progress is not None:
+                    on_progress(downloaded, total, "downloading")
+        if release.sha256_url and release.sha256_url.startswith(_GITHUB_DOWNLOAD_URL_PREFIX):
+            if on_progress is not None:
+                on_progress(downloaded, total, "verifying")
+            sha_req = Request(release.sha256_url, headers={"User-Agent": f"Ayris/{__version__}"})
+            with urlopen(sha_req, timeout=15) as resp:
+                expected = _parse_sha256_text(resp.read().decode("utf-8", errors="replace"))
+            if not expected or not verify_file_sha256(part_path, expected):
+                part_path.unlink(missing_ok=True)
+                raise ValueError("Контрольная сумма SHA-256 установщика не совпала.")
+        part_path.replace(final_path)
+        return final_path
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
+
+
+def build_update_cleanup_script(
+    installer_path: Path,
+    *,
+    relaunch_exe: Path | None = None,
+) -> str:
+    """Build a Windows batch script that runs NSIS silently, relaunches, and deletes temp files."""
+    inst_dir = str(installer_path.parent)
+    lines = [
+        "@echo off",
+        "chcp 65001 >nul",
+        "timeout /t 2 /nobreak >nul",
+        f'start "" /wait "{installer_path}" /S',
+    ]
+    if relaunch_exe is not None:
+        lines.append(f'if exist "{relaunch_exe}" start "" "{relaunch_exe}"')
+    lines.extend(
+        [
+            f'del /f /q "{installer_path}" >nul 2>&1',
+            f'rmdir /s /q "{inst_dir}" >nul 2>&1',
+            f'rmdir /s /q "{installer_path.parent.parent}" >nul 2>&1',
+            'del /f /q "%~f0" >nul 2>&1',
+        ]
+    )
+    return "\r\n".join(lines) + "\r\n"
+
+
+def launch_installer_and_cleanup(
+    installer_path: Path,
+    *,
+    relaunch_exe: Path | None = None,
+) -> Path:
+    """Spawn detached helper script that installs the update and removes all temp artifacts."""
+    root_tmp = installer_path.parent.parent
+    root_tmp.mkdir(parents=True, exist_ok=True)
+    script_path = root_tmp / "apply_update.cmd"
+    script_path.write_text(
+        build_update_cleanup_script(installer_path, relaunch_exe=relaunch_exe),
+        encoding="utf-8",
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "DETACHED_PROCESS", 0
+    )
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(script_path)],
+        cwd=os.environ.get("TEMP") or None,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    return script_path
 
 
 #: Checks for a newer build; ``None`` when up to date. Raises on failure. Wired by

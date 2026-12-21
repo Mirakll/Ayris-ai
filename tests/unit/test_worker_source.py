@@ -32,6 +32,7 @@ class _FakeWorker:
         self._pcm = pcm
         self.reads: list[float] = []
         self.status_calls = 0
+        self._position = 0
 
     def is_ready(self, name: str) -> bool:
         return self._ready and name == "audio"
@@ -40,10 +41,22 @@ class _FakeWorker:
         assert worker == "audio"
         if method == "status":
             self.status_calls += 1
-            return {"sample_rate": self._sample_rate}
+            self._position += 1600
+            return {
+                "sample_rate": self._sample_rate,
+                "running": True,
+                "muted": False,
+                "capture_generation": 1,
+                "position": self._position,
+            }
         if method == "read":
             self.reads.append(float((params or {})["ms"]))
-            return {"pcm": self._pcm, "sample_rate": self._sample_rate}
+            self._position += len(self._pcm) // 2
+            return {
+                "pcm": self._pcm,
+                "sample_rate": self._sample_rate,
+                "position": self._position,
+            }
         raise AssertionError(f"неожиданный метод воркера: {method}")
 
 

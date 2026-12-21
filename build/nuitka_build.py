@@ -112,7 +112,7 @@ INCLUDE_PACKAGES = (
 #: database, pyrnnoise its RNNoise library, llama_cpp its ``llama.dll``/``ggml`` CPU
 #: runtime; the ONNX/CTranslate2/av stacks ship their runtimes as data too.
 INCLUDE_PACKAGE_DATA = (
-    "sounddevice",
+    "_sounddevice_data",
     "vosk",
     "openwakeword",
     "onnxruntime",

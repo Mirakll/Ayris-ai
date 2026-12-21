@@ -8,9 +8,23 @@ from urllib.parse import urlsplit
 from ayris.core.config import AiConfig, CloudLlmConnection, ConfigManager, Settings
 from ayris.core.errors import ConfigError
 from ayris.core.secrets import SecretsStore, is_valid_ref
+from ayris.nlu.llm.cloud import is_local_base_url
 from ayris.nlu.llm.factory import is_cloud_provider
 
 CONNECTION_FIELDS = frozenset({"provider", "model", "host", "credential_ref"})
+
+
+def requires_api_key(provider: str, host: str = "") -> bool:
+    """Whether ``provider`` at ``host`` needs a stored API key to be usable."""
+    if provider == "custom" and is_local_base_url(host):
+        return False
+    return is_cloud_provider(provider)
+
+
+def _connection_available(item: CloudLlmConnection, store: SecretsStore) -> bool:
+    if not requires_api_key(item.provider, item.host):
+        return True
+    return store.has(item.credential_ref)
 
 
 def remember_model(
@@ -63,7 +77,7 @@ def _remember(
         if not recent or saved[0] == current:
             return
         saved.remove(current)
-    elif not store.has(current.credential_ref):
+    elif not _connection_available(current, store):
         return
     saved.insert(0, current)
 
@@ -76,14 +90,19 @@ def connection_options(ai: AiConfig, store: SecretsStore) -> list[dict[str, obje
     if current is not None:
         refs.add(current.credential_ref)
     stored = {ref: store.has(ref) for ref in refs}
-    if current is not None and current not in saved and stored[current.credential_ref]:
+
+    def is_available(item: CloudLlmConnection) -> bool:
+        return not requires_api_key(item.provider, item.host) or stored[item.credential_ref]
+
+    if current is not None and current not in saved and is_available(current):
         saved.insert(0, current)
     return [
         {
             **item.model_dump(),
             "id": _identifier(item),
             "active": item == current,
-            "available": stored[item.credential_ref],
+            "available": is_available(item),
+            "key_required": requires_api_key(item.provider, item.host),
         }
         for item in saved
     ]
@@ -132,7 +151,7 @@ def edit_connection(
             if value == ai.provider:
                 return {}
             for item in ai.saved_connections:
-                if item.provider == value and store.has(item.credential_ref):
+                if item.provider == value and _connection_available(item, store):
                     return _config_updates(ai, item.model_dump(), store, leaving=True)
             history = ai.model_history.get(value, [])
             fields = {
@@ -156,7 +175,7 @@ def activate_connection(manager: ConfigManager, identifier: str, store: SecretsS
         _remember(saved, ai, store)
         for item in saved:
             if _identifier(item) == identifier:
-                if not store.has(item.credential_ref):
+                if not _connection_available(item, store):
                     raise ConfigError(
                         "LLM credential missing",
                         user_message=f"В хранилище Windows нет ключа «{item.credential_ref}».",

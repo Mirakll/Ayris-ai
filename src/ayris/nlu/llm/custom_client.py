@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from ayris.nlu.llm.cloud import OpenAiCompatibleClient
+from ayris.nlu.llm.cloud import OpenAiCompatibleClient, is_local_base_url
 
 __all__ = ["CustomOpenAiLlmClient"]
 
@@ -29,8 +29,8 @@ class CustomOpenAiLlmClient(OpenAiCompatibleClient):
 
     The base URL arrives through :attr:`~ayris.nlu.llm.cloud.CloudOptions.base_url`
     (the factory reads it from ``ai.host`` for this provider only) and the model
-    through :attr:`~ayris.nlu.llm.cloud.CloudOptions.model`. Both auth and stream
-    framing are inherited unchanged.
+    through :attr:`~ayris.nlu.llm.cloud.CloudOptions.model`. Local/LAN servers
+    (``127.0.0.1``, ``localhost``, private IPs) work without an API key.
     """
 
     name: ClassVar[str] = "custom"
@@ -40,11 +40,12 @@ class CustomOpenAiLlmClient(OpenAiCompatibleClient):
 
     @property
     def configured(self) -> bool:
-        """Needs both a key and an endpoint — there is no default host here.
+        """Needs an endpoint, and a key for remote (non-local) hosts.
 
-        A key without a base URL is not usable: unlike the branded providers this
-        client has nowhere to send the request. Reporting ``False`` makes the
-        worker answer with the «не настроено» hint instead of failing a doomed
-        POST to a hostless URL.
+        Local OpenAI-compatible servers (vLLM, llama.cpp server, PolyStrata,
+        LM Studio, etc.) often run without authentication, so a loopback or
+        private-network ``base_url`` is considered configured even with no key.
         """
-        return bool(self._api_key and self._base_url)
+        if not self._base_url:
+            return False
+        return bool(self._api_key) or is_local_base_url(self._base_url)

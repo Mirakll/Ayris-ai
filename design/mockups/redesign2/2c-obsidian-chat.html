@@ -1648,6 +1648,62 @@ body.theme-dark .delay-chip,
   color: #FFFFFF !important;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5) !important;
 }
+body.theme-dark::before,
+:root[data-theme="dark"] body::before {
+  background: radial-gradient(1000px 600px at 50% -5%, rgba(255, 255, 255, 0.06), transparent 60%), #000000 !important;
+}
+body.theme-dark .chh-item.active,
+:root[data-theme="dark"] .chh-item.active {
+  background: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28) !important;
+}
+body.theme-dark .chh-pill.active,
+:root[data-theme="dark"] .chh-pill.active {
+  color: #0E0E11 !important;
+  background: #FFFFFF !important;
+  box-shadow: 0 1px 6px rgba(255, 255, 255, 0.25) !important;
+}
+body.theme-dark .chat-input .mic.live,
+:root[data-theme="dark"] .chat-input .mic.live {
+  color: #0E0E11 !important;
+  background: #FFFFFF !important;
+  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.25) !important;
+}
+body.theme-dark .btn.primary,
+:root[data-theme="dark"] .btn.primary {
+  background: #FFFFFF !important;
+  color: #0E0E11 !important;
+  border-color: #FFFFFF !important;
+}
+body.theme-dark .btn.primary:hover,
+:root[data-theme="dark"] .btn.primary:hover {
+  background: #E4E4E7 !important;
+  color: #0E0E11 !important;
+  box-shadow: 0 8px 20px -8px rgba(255, 255, 255, 0.45) !important;
+}
+body.theme-dark .sel-btn:hover,
+:root[data-theme="dark"] .sel-btn:hover {
+  border-color: rgba(255, 255, 255, 0.35) !important;
+}
+body.theme-dark .sclose:hover,
+:root[data-theme="dark"] .sclose:hover {
+  background: rgba(255, 255, 255, 0.12) !important;
+  color: #FFFFFF !important;
+}
+html, body, .app, .app * {
+  -webkit-user-select: none;
+  user-select: none;
+}
+img, svg, iframe {
+  -webkit-user-drag: none;
+  user-select: none;
+}
+input, textarea, [contenteditable="true"],
+.msg .bub, .msg .bub *,
+pre, code, .selectable, .selectable * {
+  -webkit-user-select: text;
+  user-select: text;
+}
 </style>
 </head>
 <body>
@@ -1762,9 +1818,17 @@ body.theme-dark .delay-chip,
         </div>
       </div>
       <div class="settings" id="settings">
-        <div class="shead"><h2>Настройки</h2>
-          <div class="sr"><div class="srch"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input placeholder="Найти настройку" /></div>
-          <button class="sclose" id="sclose"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+        <div class="shead">
+          <button class="sclose" id="sclose" title="Закрыть настройки (Esc)" aria-label="Закрыть настройки"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 6l-6 6 6 6"/></svg></button>
+          <h2>Настройки</h2>
+          <div class="sr">
+            <div class="srch"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input placeholder="Найти настройку" /></div>
+            <div class="wbtns">
+              <button id="s-win-min" title="Свернуть" aria-label="Свернуть окно"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/></svg></button>
+              <button id="s-win-full" title="Во весь экран (F11)" aria-label="Полноэкранный режим" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path class="expand-glyph" d="M8 3H4v4M16 3h4v4M8 21H4v-4M16 21h4v-4"/><path class="restore-glyph" d="M4 8h5V3m11 5h-5V3M4 16h5v5m11-5h-5v5"/></svg></button>
+              <button class="x" id="s-win-close" title="Закрыть" aria-label="Закрыть окно"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+            </div>
+          </div>
         </div>
         <div class="sbody">
           <nav class="snav2" id="snav2">
@@ -2205,15 +2269,15 @@ body.theme-dark .delay-chip,
             <section class="spage" id="sp-updates">
 <div class="sptitle">Обновления</div>
 <div class="spsub">Обновление самого приложения, менеджер моделей и папка данных. Ручную проверку можно запустить в любой момент.</div>
-<div class="notice info" id="notice-app-update" style="display:none;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span id="notice-app-update-text">Доступна новая версия Ayris.</span><button class="btn sm primary" id="btn-install-updates-top">Скачать и установить</button></div>
+<div class="notice info" id="notice-app-update" style="display:none;flex-wrap:wrap;gap:10px;align-items:center;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span id="notice-app-update-text" style="flex:1 1 200px;">Доступна новая версия Ayris.</span><button class="btn sm" id="btn-open-release">GitHub</button><button class="btn sm primary" id="btn-install-updates-top">Скачать и установить</button></div>
 <div class="sgroup"><div class="gh">Приложение</div>
-  <div class="srow"><div class="lbl"><div class="t">Текущая версия</div><div class="d">Установленная сейчас сборка Ayris. Ручную проверку можно запустить в любой момент.</div></div><div class="ctl"><span class="badge2" id="app-current-version">0.1.0</span><div class="sbtns"><button class="btn" id="btn-check-updates">Проверить сейчас</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Проверка обновлений</div><div class="d">Когда искать новую версию. Ручную проверку можно запустить в любой момент.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>Раз в день</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button>При запуске</button><button class="sel-on">Раз в день</button><button>Только вручную</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Канал</div><div class="d">Стабильные сборки или ранние бета-версии с новыми возможностями.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>Стабильный</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Стабильный</button><button>Бета</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Скачивать обновления автоматически</div><div class="d">Найденное обновление скачивается в фоне; установка — по вашему подтверждению.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Устанавливать при следующем запуске</div><div class="d">Скачанное обновление ставится без вопроса при следующем старте Ayris.</div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Проверять обновления моделей</div><div class="d">Вместе с программой проверять, не вышли ли новые версии моделей из каталога.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow col"><div class="lbl"><div class="t">О текущей версии</div><div class="d">Информация о сборке Ayris.</div></div><div class="ctl"><textarea class="ta ro" id="updates-changelog-text" rows="5" readonly aria-label="Информация о версии">Ayris 0.1.0 — актуальная рабочая версия.
+  <div class="srow"><div class="lbl"><div class="t">Текущая версия</div><div class="d" id="updates-status">Установленная сейчас сборка Ayris. Ручную проверку можно запустить в любой момент.</div><div class="pbar" id="updates-progress-wrap" style="display:none;margin-top:8px;"><i id="updates-progress-bar" style="width:0%;"></i></div></div><div class="ctl"><span class="badge2" id="app-current-version">0.1.0</span><div class="sbtns"><button class="btn" id="btn-check-updates">Проверить сейчас</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Проверка обновлений</div><div class="d">Когда искать новую версию. Ручную проверку можно запустить в любой момент.</div></div><div class="ctl"><div class="sel" id="sel-update-mode"><button class="sel-btn"><span>Раз в день</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="startup">При запуске</button><button data-val="daily" class="sel-on">Раз в день</button><button data-val="manual">Только вручную</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Канал</div><div class="d">Стабильные сборки или ранние бета-версии с новыми возможностями.</div></div><div class="ctl"><div class="sel" id="sel-update-channel" data-path="updates.channel"><button class="sel-btn"><span>Стабильный</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="stable" class="sel-on">Стабильный</button><button data-val="beta">Бета</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Скачивать обновления автоматически</div><div class="d">Найденное обновление скачивается в фоне; установка — по вашему подтверждению.</div></div><div class="ctl"><button class="sw" data-path="updates.auto_download" aria-pressed="false"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Устанавливать при следующем запуске</div><div class="d">Скачанное обновление ставится без вопроса при следующем старте Ayris.</div></div><div class="ctl"><button class="sw" data-path="updates.auto_install" aria-pressed="false"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Проверять обновления моделей</div><div class="d">Вместе с программой проверять, не вышли ли новые версии моделей из каталога.</div></div><div class="ctl"><button class="sw" data-path="updates.check_models" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow col" id="updates-changelog"><div class="lbl"><div class="t">О версии</div><div class="d">Информация о сборке и изменениях из GitHub Releases.</div></div><div class="ctl"><textarea class="ta ro" id="updates-changelog-text" rows="5" readonly aria-label="Информация о версии">Ayris 0.1.0 — актуальная рабочая версия.
 
 • Менеджер моделей: загрузка, валидация SHA-256 и управление активными моделями
 • Офлайн-настройки Piper: тембр, скорость и выразительность
@@ -2500,7 +2564,7 @@ if(gl){
       vec2 r=vec2(fbm(p+3.4*q+vec2(1.7,9.2)+t*0.5),fbm(p+3.4*q+vec2(8.3,2.8)-t*0.4));
       float f=clamp(fbm(p+3.7*r)*1.05,0.,1.);
       vec3 c0_p=vec3(0.042,0.034,0.072),c1_p=vec3(0.13,0.088,0.25),c2_p=vec3(0.35,0.235,0.60),c3_p=vec3(0.84,0.78,0.99);
-      vec3 c0_d=vec3(0.012,0.012,0.016),c1_d=vec3(0.05,0.05,0.065),c2_d=vec3(0.18,0.19,0.23),c3_d=vec3(0.78,0.80,0.86);
+      vec3 c0_d=vec3(0.015,0.015,0.017),c1_d=vec3(0.068,0.068,0.075),c2_d=vec3(0.24,0.24,0.26),c3_d=vec3(0.88,0.88,0.91);
       vec3 c0=mix(c0_p, c0_d, uTheme);
       vec3 c1=mix(c1_p, c1_d, uTheme);
       vec3 c2=mix(c2_p, c2_d, uTheme);
@@ -2919,6 +2983,7 @@ function applyTheme(themeName, syncBackend = true) {
   }
   if (window._themeRatio) {
     window._themeRatio.tgt = isDark ? 1.0 : 0.0;
+    if (!syncBackend) window._themeRatio.cur = window._themeRatio.tgt;
   }
 
   // Forward to 3D sphere iframe
@@ -2965,7 +3030,7 @@ if (icosaFrame) {
 }
 
 setTimeout(() => {
-  const initTheme = localStorage.getItem('ayris.theme') || (window._currentAyrisSettings && window._currentAyrisSettings.general && window._currentAyrisSettings.general.theme) || 'dark_purple';
+  const initTheme = (window._currentAyrisSettings && window._currentAyrisSettings.general && window._currentAyrisSettings.general.theme) || localStorage.getItem('ayris.theme') || 'dark_purple';
   applyTheme(initTheme, false);
 }, 20);
 
@@ -3238,12 +3303,16 @@ let mockRingTimer = setInterval(()=>{
 
 const app=$('.app');
 const fullscreenButton=$('#win-full');
+const settingsFullscreenButton=$('#s-win-full');
 function setFullscreen(active){
   document.body.classList.toggle('full',active);
   app.classList.toggle('full',active);
   const label=active?'Вернуть размер окна':'Во весь экран';
-  fullscreenButton.setAttribute('aria-pressed',String(active));
-  fullscreenButton.title=label+' (F11)';
+  for(const btn of [fullscreenButton,settingsFullscreenButton]){
+    if(!btn)continue;
+    btn.setAttribute('aria-pressed',String(active));
+    btn.title=label+' (F11)';
+  }
   $('#window-menu [data-action="fullscreen"] span').textContent=label;
 }
 async function requestWindowAction(action){
@@ -3259,6 +3328,7 @@ function toggleFull(){
   else setFullscreen(!app.classList.contains('full'));
 }
 fullscreenButton.addEventListener('click',toggleFull);
+if(settingsFullscreenButton)settingsFullscreenButton.addEventListener('click',toggleFull);
 
 const windowMenu=$('#window-menu');
 const windowMenuItems=[...windowMenu.querySelectorAll('button')];
@@ -3621,26 +3691,29 @@ window.ayrisAPI = {
 };
 
 // Перехват кнопок окна для Ayris
-$('#win-min').addEventListener('click',()=>{
+function handleMinimizeClick(){
   if(window.isAyrisRuntime){requestWindowAction('minimize');return;}
   app.style.transition='transform .25s,opacity .25s';app.style.transform='scale(.96)';app.style.opacity='.5';
   setTimeout(()=>{app.style.transform='';app.style.opacity='';},300);say('Свернуть (демо)');
-});
-$('#win-close').addEventListener('click',()=>{
+}
+function handleCloseClick(){
   if(window.isAyrisRuntime){requestWindowAction('close');return;}
   app.style.transition='transform .3s,opacity .3s';app.style.opacity='0';app.style.transform='scale(.97)';
   setTimeout(()=>{app.style.opacity='';app.style.transform='';},460);say('Закрыть (демо)');
-});
+}
+$('#win-min').addEventListener('click',handleMinimizeClick);
+$('#win-close').addEventListener('click',handleCloseClick);
+$('#s-win-min')?.addEventListener('click',handleMinimizeClick);
+$('#s-win-close')?.addEventListener('click',handleCloseClick);
 $('#mic').addEventListener('click',()=>{
   if(window.isAyrisRuntime) fetch('/api/trigger-voice', {method:'POST'}).catch(()=>{});
 });
 $('#btn-launch').addEventListener('click',()=>{
   if(window.isAyrisRuntime) fetch('/api/trigger-voice', {method:'POST'}).catch(()=>{});
 });
-const topBar = document.querySelector('.top');
-if(topBar){
-  topBar.addEventListener('mousedown', e=>{
-    if(e.button!==0 || e.target.closest('button, input, select, .sel, .ctl, a, .wbtns'))return;
+for (const dragEl of document.querySelectorAll('.top, .shead, .chat-top, .ne-topbar')) {
+  dragEl.addEventListener('mousedown', e=>{
+    if(e.button!==0 || e.target.closest('button, input, textarea, select, .sel, .ctl, a, .wbtns, .srch, .modeseg, .pf-wrap, .chh-actions, .ne-tools, .ne-right, .sclose'))return;
     if(window.isAyrisRuntime)requestWindowAction('start-drag');
   });
 }
@@ -4290,11 +4363,54 @@ async function sendSetting(path, value) {
   }
 }
 
+function isLocalEndpoint(url) {
+  if (!url) return false;
+  try {
+    const host = new URL(url.trim()).hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host === '::1' || host === '0.0.0.0') return true;
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (!m) return false;
+    const a = Number(m[1]), b = Number(m[2]);
+    return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+  } catch(_) {
+    return false;
+  }
+}
+
+function isKeyOptionalForAi(provider, host) {
+  return provider === 'custom' && isLocalEndpoint(host);
+}
+
 const secretStatusRequests = new Map();
 
 async function checkSecretStatus(prefix, ref) {
   const badge = document.getElementById(prefix + '-key-status');
   if (!badge) return false;
+  if (prefix === 'ai') {
+    const curProv = document.querySelector('#ai-provider-menu .sel-on')?.dataset.val || window._currentAyrisSettings?.ai?.provider || '';
+    const curHost = document.getElementById('ai-host-input')?.value.trim() || window._currentAyrisSettings?.ai?.host || '';
+    if (isKeyOptionalForAi(curProv, curHost)) {
+      const request = Symbol();
+      secretStatusRequests.set(prefix, request);
+      try {
+        const res = await fetch('/api/secret/status?ref=' + encodeURIComponent(ref), {
+          signal: AbortSignal.timeout(5000),
+        });
+        const data = await res.json();
+        if (secretStatusRequests.get(prefix) !== request) return false;
+        if (res.ok && data.status === 'ok' && data.stored) {
+          badge.textContent = 'Ключ «' + ref + '» сохранён';
+          badge.className = 'badge2 ok';
+          return true;
+        }
+      } catch(_) {}
+      if (secretStatusRequests.get(prefix) === request) {
+        badge.textContent = 'Ключ не нужен (локальный сервер)';
+        badge.className = 'badge2 ok';
+      }
+      return true;
+    }
+  }
   const request = Symbol();
   secretStatusRequests.set(prefix, request);
   try {
@@ -4646,7 +4762,10 @@ function renderAiConnections(ai) {
     const detail = document.createElement('div');
     detail.className = 'd';
     const provider = document.querySelector('#ai-provider-menu [data-val="' + item.provider + '"]');
-    detail.textContent = [provider?.textContent, item.host, 'Ключ «' + item.credential_ref + '»'].filter(Boolean).join(' · ');
+    const keyLabel = (item.key_required === false || isKeyOptionalForAi(item.provider, item.host))
+      ? 'Без ключа (локально)'
+      : 'Ключ «' + item.credential_ref + '»';
+    detail.textContent = [provider?.textContent, item.host, keyLabel].filter(Boolean).join(' · ');
     label.append(title, detail);
     const control = document.createElement('div');
     control.className = 'ctl';
@@ -5002,6 +5121,14 @@ function initAiTab() {
 
   // 6. Provider Dropdown
   const providerMenu = document.getElementById('ai-provider-menu');
+  const hostInputEl = document.getElementById('ai-host-input');
+  if (hostInputEl) {
+    hostInputEl.addEventListener('input', () => {
+      const refVal = document.getElementById('ai-key-ref-input')?.value.trim()
+        || document.querySelector('#ai-provider-menu .sel-on')?.dataset.val || 'custom';
+      checkSecretStatus('ai', refVal);
+    });
+  }
   if (providerMenu) {
     providerMenu.querySelectorAll('button').forEach(btn => {
       btn.addEventListener('click', async (e) => {
@@ -5308,6 +5435,7 @@ async function loadAllSettings() {
       cfg.voice.wake.phrases = window._currentAyrisSettings.voice.wake.phrases;
     }
     window._currentAyrisSettings = cfg;
+    if (cfg?.general?.theme) applyTheme(cfg.general.theme, false);
     if (!wakePhraseSaving) renderWakePhrases(cfg.voice?.wake?.phrases);
     if (window.isAyrisRuntime && voiceTabOpen()) loadAudioDevices();
     if(cfg?.privacy?.dialog_retention_days){
@@ -10372,43 +10500,138 @@ function initActionButtons() {
   }
 
   const btnCheckUpdates = document.getElementById('btn-check-updates');
+  const btnInstallUpdates = document.getElementById('btn-install-updates-top');
   let releaseUrl = '';
-  if (btnCheckUpdates) {
-    btnCheckUpdates.addEventListener('click', async () => {
-      const status = $('#updates-status');
-      const notice = $('#notice-app-update');
-      const changelog = $('#updates-changelog');
-      btnCheckUpdates.disabled = true;
-      notice.style.display = changelog.style.display = 'none';
-      releaseUrl = '';
-      status.textContent = 'Проверяем релизы…';
-      try {
-        const res = await fetch('/api/updates/check', {method: 'POST', signal: AbortSignal.timeout(8000)});
-        const d = await res.json();
-        if(d.current_version)$('#app-current-version').textContent=d.current_version;
-        if(!res.ok)throw new Error(d.error || 'Не удалось проверить обновления');
-        if(d.status==='no_releases'){
-          status.textContent='На GitHub пока нет стабильных релизов.';
-        } else if(d.has_update){
-          status.textContent='Проверка завершена.';
-          $('#notice-app-update-text').textContent='Доступна версия '+d.latest_version;
-          releaseUrl=d.release_url;
-          notice.style.display='flex';
-          if(d.notes){
-            $('#updates-changelog-text').value=d.notes;
-            changelog.style.display='';
-          }
-        } else if(d.status==='ok'){
-          status.textContent='Обновлений нет. Последний стабильный релиз '+d.latest_version+'.';
-        } else {
-          throw new Error('Не удалось проверить обновления');
+  let updateDownloadUrl = '';
+  let updatePollTimer = null;
+
+  function setUpdateProgress(pct, label) {
+    const wrap = $('#updates-progress-wrap');
+    const bar = $('#updates-progress-bar');
+    const status = $('#updates-status');
+    if (status && label) status.textContent = label;
+    if (wrap && bar) {
+      if (pct === null) {
+        wrap.style.display = 'none';
+      } else {
+        wrap.style.display = '';
+        bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+      }
+    }
+  }
+
+  async function runUpdateCheck(silent = false) {
+    const status = $('#updates-status');
+    const notice = $('#notice-app-update');
+    const changelogText = $('#updates-changelog-text');
+    if (btnCheckUpdates && !silent) btnCheckUpdates.disabled = true;
+    if (!silent) {
+      if (notice) notice.style.display = 'none';
+      setUpdateProgress(null, 'Проверяем релизы на GitHub…');
+    }
+    try {
+      const channel = document.querySelector('#sel-update-channel .sel-on')?.dataset.val ||
+        window._currentAyrisSettings?.updates?.channel || 'stable';
+      const res = await fetch('/api/updates/check', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({channel}),
+        signal: AbortSignal.timeout(10000),
+      });
+      const d = await res.json();
+      if (d.current_version && $('#app-current-version')) {
+        $('#app-current-version').textContent = d.current_version;
+      }
+      if (!res.ok) throw new Error(d.error || 'Не удалось проверить обновления');
+      if (d.status === 'no_releases') {
+        releaseUrl = '';
+        updateDownloadUrl = '';
+        if (!silent) setUpdateProgress(null, 'На GitHub пока нет релизов для выбранного канала.');
+      } else if (d.has_update) {
+        releaseUrl = d.release_url || '';
+        updateDownloadUrl = d.download_url || '';
+        const sizeMb = d.asset_size > 0 ? ' · ' + (d.asset_size / 1048576).toFixed(0) + ' МБ' : '';
+        if ($('#notice-app-update-text')) {
+          $('#notice-app-update-text').textContent =
+            'Доступна версия ' + d.latest_version + (d.prerelease ? ' (бета)' : '') + sizeMb;
         }
+        if (notice) notice.style.display = 'flex';
+        if (btnInstallUpdates) btnInstallUpdates.style.display = updateDownloadUrl ? '' : 'none';
+        if (changelogText && d.notes) changelogText.value = d.notes;
+        setUpdateProgress(null, 'Доступно обновление до версии ' + d.latest_version + '.');
+        if (silent && typeof say === 'function') {
+          say('Доступно обновление Ayris ' + d.latest_version + ' (раздел «Обновления»)');
+        }
+      } else if (d.status === 'ok') {
+        releaseUrl = d.release_url || '';
+        updateDownloadUrl = '';
+        if (notice) notice.style.display = 'none';
+        if (!silent) {
+          setUpdateProgress(null, 'Установлена актуальная версия (' + d.latest_version + ').');
+        }
+      }
+    } catch(err) {
+      if (!silent) setUpdateProgress(null, err.message || 'Не удалось проверить обновления.');
+    } finally {
+      if (btnCheckUpdates && !silent) btnCheckUpdates.disabled = false;
+    }
+  }
+
+  function pollUpdateInstall() {
+    clearTimeout(updatePollTimer);
+    updatePollTimer = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/updates/status', {signal: AbortSignal.timeout(5000)});
+        const st = await res.json();
+        if (st.state === 'downloading') {
+          setUpdateProgress(st.percent || 0, 'Скачивание обновления: ' + (st.percent || 0) + '%…');
+          pollUpdateInstall();
+        } else if (st.state === 'verifying') {
+          setUpdateProgress(100, 'Проверка контрольной суммы SHA-256…');
+          pollUpdateInstall();
+        } else if (st.state === 'installing') {
+          setUpdateProgress(100, 'Установка обновления… Приложение перезапустится, временные файлы будут удалены.');
+        } else if (st.state === 'error') {
+          if (btnInstallUpdates) btnInstallUpdates.disabled = false;
+          setUpdateProgress(null, 'Ошибка обновления: ' + (st.error || 'попробуйте снова'));
+        }
+      } catch(_) {
+        pollUpdateInstall();
+      }
+    }, 500);
+  }
+
+  if (btnCheckUpdates) {
+    btnCheckUpdates.addEventListener('click', () => runUpdateCheck(false));
+  }
+  if (btnInstallUpdates) {
+    btnInstallUpdates.addEventListener('click', async () => {
+      btnInstallUpdates.disabled = true;
+      setUpdateProgress(0, 'Запуск загрузки обновления…');
+      try {
+        const channel = document.querySelector('#sel-update-channel .sel-on')?.dataset.val ||
+          window._currentAyrisSettings?.updates?.channel || 'stable';
+        const res = await fetch('/api/updates/install', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({channel}),
+          signal: AbortSignal.timeout(10000),
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || 'Не удалось начать обновление.');
+        pollUpdateInstall();
       } catch(err) {
-        status.textContent=err.message;
-      } finally {
-        btnCheckUpdates.disabled=false;
+        btnInstallUpdates.disabled = false;
+        setUpdateProgress(null, 'Ошибка: ' + (err.message || 'не удалось начать обновление.'));
       }
     });
+  }
+
+  if (window.isAyrisRuntime) {
+    setTimeout(() => {
+      const checkOnStart = window._currentAyrisSettings?.updates?.check_on_start;
+      if (checkOnStart !== false) runUpdateCheck(true);
+    }, 4500);
   }
 
   const btnOpenRelease = $('#btn-open-release');
@@ -10424,7 +10647,7 @@ function initActionButtons() {
         const d = await res.json();
         if(!res.ok || !d.opened)throw new Error();
       } catch(_) {
-        $('#updates-status').textContent='Не удалось открыть страницу релиза.';
+        if ($('#updates-status')) $('#updates-status').textContent='Не удалось открыть страницу релиза.';
       }
     });
   }

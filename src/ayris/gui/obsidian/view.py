@@ -166,11 +166,12 @@ class ObsidianView(QWidget):
         self._page = _LoggingPage(self._profile, self._view)
         self._view.setPage(self._page)
 
-        # Solid dark obsidian background prevents transparent GPU tile flicker and DWM bleed-through
+        # Solid dark background prevents transparent GPU tile flicker and DWM bleed-through
         from PySide6.QtGui import QColor
 
-        self._page.setBackgroundColor(QColor("#0B0912"))
-        self._view.setStyleSheet("background: #0B0912;")
+        init_bg = self._bg_color_for_theme(self._current_theme_setting())
+        self._page.setBackgroundColor(QColor(init_bg))
+        self._view.setStyleSheet(f"background: {init_bg};")
 
         # Enable local storage and WebGL
         settings = self._page.settings()
@@ -219,6 +220,7 @@ class ObsidianView(QWidget):
             "document.body.classList.add('runtime');"
             f"window.ayrisAPI?.setFullscreen?.({json.dumps(self._window.fullscreen)});"
         )
+        self.set_theme(self._current_theme_setting())
         # Synchronise current assistant state and profile immediately
         state = getattr(self._window, "_current_state", "idle")
         mode = getattr(self._window, "_current_mode_name", "hybrid")
@@ -381,6 +383,34 @@ class ObsidianView(QWidget):
             self._window._start_system_move()
 
     # -- Public API called by MainWindow ------------------------------------
+
+    def _current_theme_setting(self) -> str:
+        try:
+            return str(self._window._manager.settings.general.theme)
+        except Exception:
+            return "dark_purple"
+
+    @staticmethod
+    def _bg_color_for_theme(theme_name: str) -> str:
+        return "#08080A" if theme_name == "dark" else "#0B0912"
+
+    def set_theme(self, theme_name: str) -> None:
+        from PySide6.QtGui import QColor
+
+        resolved = theme_name
+        if theme_name == "system":
+            try:
+                mode = self._window._theme.theme.mode
+                resolved = "dark" if mode == "dark" else "dark_purple"
+            except Exception:
+                resolved = "dark"
+        bg = self._bg_color_for_theme(resolved)
+        self._page.setBackgroundColor(QColor(bg))
+        self._view.setStyleSheet(f"background: {bg};")
+        self._run_js(
+            "if (typeof window.applyTheme === 'function') "
+            f"window.applyTheme({json.dumps(theme_name)}, false);"
+        )
 
     def set_state(self, state: str) -> None:
         self._run_js(f"window.ayrisAPI && window.ayrisAPI.setState({json.dumps(state)});")

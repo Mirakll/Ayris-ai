@@ -1341,6 +1341,17 @@ class MainWindow(QMainWindow):
             f"#columnSeam {{ color: {color('border')}; background: {color('border')};"
             " border: none; }"
         )
+        if self._obsidian_view is not None and hasattr(self._obsidian_view, "set_theme"):
+            try:
+                mode = getattr(self._theme, "mode", None)
+                theme_setting = (
+                    mode
+                    if mode in ("dark_purple", "dark", "light", "system")
+                    else self._manager.settings.general.theme
+                )
+                self._obsidian_view.set_theme(str(theme_setting))
+            except Exception:
+                _log.debug("Не удалось синхронизировать тему в ObsidianView", exc_info=True)
 
     # -- window state -------------------------------------------------------
 

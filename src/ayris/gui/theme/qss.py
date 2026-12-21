@@ -754,7 +754,10 @@ class ThemeManager(QObject):
         self._application.setFont(font)
         style = self._application.style()
         if style is not None:
-            for widget in self._application.allWidgets():
+            for item in self._application.allWidgets():
+                widget: object = item
+                if not isinstance(widget, QWidget):
+                    continue
                 style.unpolish(widget)
                 style.polish(widget)
                 widget.repaint()

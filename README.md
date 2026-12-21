@@ -2,54 +2,64 @@
 
 [![CI](https://github.com/Mirakll/Ayris-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Mirakll/Ayris-ai/actions/workflows/ci.yml)
 [![Nightly](https://github.com/Mirakll/Ayris-ai/actions/workflows/nightly.yml/badge.svg)](https://github.com/Mirakll/Ayris-ai/actions/workflows/nightly.yml)
+[![Release](https://img.shields.io/github/v/release/Mirakll/Ayris-ai?label=release)](https://github.com/Mirakll/Ayris-ai/releases/latest)
 [![coverage](https://img.shields.io/badge/coverage-84%25-brightgreen)](https://github.com/Mirakll/Ayris-ai/actions/workflows/nightly.yml)
 
-Голосовой помощник для Windows 11. Русскоязычный интерфейс, офлайн-first
-распознавание и синтез речи с облачными фоллбеками, движок макросов в стиле
-VoiceAttack и оверлей.
+**Ayris** — русскоязычный голосовой помощник для Windows 10/11 с современным
+интерфейсом **Obsidian**, локальным распознаванием и синтезом речи (офлайн-first
+с облачными резервами), движком макросов и нодовым редактором команд,
+интеграцией LLM (облачные провайдеры и локальные модели) и 3D-аватаром.
 
-Проект в разработке. Полное описание — в `AYRIS_SPEC.md`, карта работ — в
-`AYRIS_ROADMAP.md`.
+## Установка готового приложения
+
+1. Перейдите в раздел [GitHub Releases](https://github.com/Mirakll/Ayris-ai/releases/latest).
+2. Скачайте **`Ayris-Setup-0.1.0-windows-x64.exe`** (файл `.sha256` рядом нужен только для проверки целостности).
+3. Запустите установщик — он распакует приложение со всеми зависимостями и предустановленными офлайн-моделями речи.
+4. При выходе новых версий Ayris сам проверяет обновления в разделе **Настройки → Обновления**, проверяет SHA-256, чисто ставит новую версию поверх старой (профиль, команды и ключи сохраняются) и удаляет временные файлы установки.
+
+## Возможности
+
+- **Интерфейс Obsidian** — перетаскиваемое окно без системной рамки, кнопки свернуть/развернуть/закрыть на главном экране и в настройках, защита элементов UI от случайного выделения мышкой.
+- **Темы оформления** — «Тёмная (фиолетовая)», строгая монохромная «Тёмная (чёрно-белая)» с перекраской фона и 3D-икосаэдра, и системная тема.
+- **Мастер первого запуска** — компактный frameless-мастер с карточками тем, выбором режима, калибровкой микрофона и обзором возможностей.
+- **Голос и звук** — активация по слову (`openWakeWord`, фраза «Айрис»), офлайн-распознавание (`GigaAM v3`, `Vosk`, `faster-whisper`), синтез (`Silero`, `Piper`), шумоподавление (`RNNoise`), эхокомпенсация (`WebRTC AEC3` / `SpeexDSP`) и облачные фоллбеки (Яндекс SpeechKit и др.).
+- **ИИ / LLM** — режимы «Команды», «Гибрид» и «ИИ»; поддержка облачных провайдеров (Gemini, YandexGPT, OpenAI, Anthropic, OpenRouter, DeepSeek, GigaChat), локальных движков (`llama.cpp`, `Ollama`, `LM Studio`) и **своего OpenAI-совместимого сервера** (`custom`). Локальные и LAN-серверы (`127.0.0.1`, `localhost`, `::1`, `192.168.*`, `10.*`) работают **без API-ключа**.
+- **Команды и автоматизация** — библиотека команд, визуальный нодовый редактор, работа с файлами/приложениями/браузером/буфером/экраном/OCR, таймеры и профили.
+- **Яндекс Музыка** — прямое потоковое воспроизведение, управление «Моей волной» и виджет плеера.
 
 ## Требования
 
-- Windows 10 1909 или новее (целевая платформа — Windows 11 22H2+)
-- Python 3.11 или 3.12
-- 4 ГБ RAM минимум, 16 ГБ для локальных языковых моделей
+- Windows 10 (64-bit) или Windows 11 (22H2+)
+- 4 ГБ RAM минимум (16 ГБ для локальных языковых моделей)
+- Для запуска из исходников: Python 3.11 или 3.12
 
 ## Установка для разработки
 
 ```powershell
 git clone https://github.com/Mirakll/Ayris-ai.git
 cd Ayris-ai
-py -3.11 -m venv .venv
-.venv\Scripts\activate
+py -3.12 -m venv _tools\venv
+_tools\venv\Scripts\activate
 pip install -e ".[dev]"
 bash scripts/install_hooks.sh
 ```
 
-> Хуков два, и оба зовут `scripts/check.sh` — тот же скрипт и тот же питон, каким
-> проверки запускаются вручную: `pre-commit` его форму `--lint`, `pre-push` весь
-> набор. Не `pre-commit install`: генератор из пакета вписывает в хук абсолютный
-> путь к питону в кодировке консоли, и на пути с не-латиницей хук получается
-> битый. Конфиг `.pre-commit-config.yaml` в корне остаётся для
-> `pre-commit run --all-files`.
+> Хуки git зовут `scripts/check.sh` — `pre-commit` запускает `--lint`, `pre-push` весь набор.
+> Не используйте `pre-commit install` на путях с кириллицей: он вписывает абсолютный путь
+> к Python в кодировке консоли.
 
-Тяжёлые зависимости не тянутся по умолчанию. Ставьте их группами по мере
-необходимости:
+Дополнительные группы зависимостей (`pip install -e ".[dev,<group>]"`):
 
 | Группа | Что даёт |
 | --- | --- |
 | `cuda` | GPU-ускорение faster-whisper и llama.cpp |
-| `ocr` | распознавание текста на скриншотах |
-| `games` | глобальные хоткеи в полноэкранных играх (нужен драйвер Interception) |
-| `web` | браузерная автоматизация Яндекс Музыки |
-| `llm-local` | локальные языковые модели без Ollama |
+| `ocr` | дополнительное распознавание текста (PaddleOCR) |
+| `games` | глобальные хоткеи в полноэкранных играх (драйвер Interception) |
+| `web` | браузерная автоматизация |
+| `llm-local` | встроенный движок `llama.cpp` |
 | `tts-extra` | клонирование голоса Coqui XTTS v2 |
 | `wake-extra` | слово активации через Porcupine |
-| `build` | сборка дистрибутива Nuitka |
-
-Пример: `pip install -e ".[dev,cuda]"`.
+| `build` | сборка дистрибутива |
 
 ## Запуск
 
@@ -57,64 +67,35 @@ bash scripts/install_hooks.sh
 python -m ayris
 ```
 
-Аргументы:
-
 | Аргумент | Назначение |
 | --- | --- |
 | `--minimized` | запуск без показа окна настроек |
-| `--profile PATH` | папка профиля вместо `%APPDATA%\Ayris` |
+| `--profile PATH` | папка профиля вместо `%APPDATA%\Ayris` (также через переменную `AYRIS_PROFILE`) |
 | `--log-level LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `--portable` | хранить профиль рядом с исполняемым файлом |
 | `--no-console-log` | не дублировать логи в консоль |
 
-Данные пользователя лежат в `%APPDATA%\Ayris`: `config.toml`, `ayris.db`,
-`logs/`, `models/`. Логи пишутся в
-`%APPDATA%\Ayris\logs\ayris_ГГГГММДД.log` с ротацией по 10 МБ и хранением
-7 дней; трассировка пайплайна — в отдельный `pipeline_ГГГГММДД.log`.
+Данные пользователя лежат в `%APPDATA%\Ayris` (или в `AYRIS_PROFILE`): `config.toml`, `ayris.db`, `logs/`, `models/`.
 
 ## Проверки
 
-Всё одной командой — линтеры, типы, тесты, сверка установленных версий с пинами,
-запуск приложения и поиск секретов:
-
 ```bash
-bash scripts/check.sh
-```
-
-Полный прогон — около минуты: тесты идут в фон и в несколько процессов, линтеры
-успевают закончиться внутри них. Вывод — строка на проверку, разворачивается
-только упавшая. Во время работы полезны более короткие формы:
-
-```bash
-bash scripts/check.sh --lint                 # ruff/black/mypy/пины/запуск, ~6 с
+bash scripts/check.sh                        # все проверки: линтеры + тесты + окружение
+bash scripts/check.sh --lint                 # ruff / black / mypy / пины / smoke / секреты
 bash scripts/check.sh tests/unit/test_x.py   # линтеры и один тест-файл
-bash scripts/check.sh --fmt                  # black переформатирует на месте
+bash scripts/check.sh --fmt                  # автоформатирование black
 ```
 
-Тесты, которым нужен настоящий микрофон, экран или Диспетчер учётных данных,
-помечены маркером `hardware`. В полный прогон они входят: устройство либо
-отвечает, либо тест сам говорит «скип» и почему. В CI их нет — там нечем. Тесты,
-которые делят один ресурс на всю машину (буфер обмена, мьютекс единственного
-экземпляра), собраны в группы `xdist_group` и уходят на один воркер — иначе они
-отбирают ресурс друг у друга.
+## Сборка дистрибутива и NSIS-установщика
 
-Хуки git зовут этот же скрипт: `pre-commit` — `--lint`, `pre-push` — весь набор.
-Полный набор гоняет CI на Windows 3.11/3.12 и Linux. После пуша прогон удобно
-ждать так:
-
-```bash
-python scripts/ci_wait.py
-```
-
-## Сборка
-
-Дистрибутив собирается Nuitka, инсталлятор — Inno Setup. Скрипты появятся в
-`build/` (задачи 71–72).
+Standalone-приложение собирается через PyInstaller, установщик — через NSIS 3.x:
 
 ```powershell
-pip install -e ".[build]"
-python build\nuitka_build.py
+python -m build.pyinstaller_build --output-dir dist --models-dir _tools\models-ci
+python -m build.nsis_build --dist-dir dist\ayris --output dist\Ayris-Setup-0.1.0-windows-x64.exe
 ```
+
+Полное описание архитектуры — в `AYRIS_SPEC.md`, история и карта работ — в `AYRIS_ROADMAP.md`.
 
 ## Лицензия
 

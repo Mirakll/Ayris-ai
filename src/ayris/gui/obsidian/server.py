@@ -9,6 +9,7 @@ import json
 import logging
 import socket
 import sys
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
@@ -24,6 +25,16 @@ if TYPE_CHECKING:
     from ayris.gui.main_window import MainWindow
 
 _log = logging.getLogger(__name__)
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_STATE: dict[str, Any] = {
+    "state": "idle",
+    "percent": 0,
+    "downloaded": 0,
+    "total": 0,
+    "error": "",
+    "latest_version": "",
+    "has_update": False,
+}
 
 OBSIDIAN_PAGE = "/redesign2/2c-obsidian-chat.html?runtime=1"
 
@@ -568,6 +579,12 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 )
             except Exception as e:
                 self._send_json({"status": "error", "stored": False, "ref": ref, "error": str(e)})
+            return
+
+        if path == "/api/updates/status":
+            with _UPDATE_LOCK:
+                snapshot = dict(_UPDATE_STATE)
+            self._send_json(snapshot)
             return
 
         if path == "/api/system/folders":
@@ -2520,10 +2537,21 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/updates/check":
             from ayris import __version__
-            from ayris.gui.tabs.updates import check_github_release, is_newer
+            from ayris.gui.tabs.updates import (
+                check_github_release,
+                cleanup_stale_update_files,
+                is_newer,
+            )
 
+            cleanup_stale_update_files()
+            channel = str(body.get("channel") or "").strip().lower()
+            if not channel and window is not None:
+                with contextlib.suppress(Exception):
+                    channel = str(window._manager.settings.updates.channel).strip().lower()
+            if channel not in ("stable", "beta"):
+                channel = "stable"
             try:
-                release = check_github_release()
+                release = check_github_release(channel=channel)
             except (OSError, ValueError):
                 _log.warning("Не удалось проверить релизы Ayris", exc_info=True)
                 self._send_json(
@@ -2534,17 +2562,93 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                     status=502,
                 )
                 return
-            result: dict[str, Any] = {"current_version": __version__, "status": "no_releases"}
+            result: dict[str, Any] = {
+                "current_version": __version__,
+                "channel": channel,
+                "status": "no_releases",
+            }
             if release is not None:
+                has_upd = is_newer(release.version, __version__)
                 result.update(
                     status="ok",
                     latest_version=release.version,
-                    has_update=is_newer(release.version, __version__),
+                    has_update=has_upd,
+                    prerelease=release.prerelease,
                     release_date=release.published_at,
                     notes=release.notes,
                     release_url=release.url,
+                    download_url=release.download_url,
+                    asset_name=release.asset_name,
+                    asset_size=release.asset_size,
                 )
+                with _UPDATE_LOCK:
+                    _UPDATE_STATE["latest_version"] = release.version
+                    _UPDATE_STATE["has_update"] = has_upd
             self._send_json(result)
+            return
+
+        if path == "/api/updates/install":
+            import sys as _sys
+
+            from ayris import __version__
+            from ayris.gui.tabs.updates import (
+                check_github_release,
+                download_update_installer,
+                is_newer,
+                launch_installer_and_cleanup,
+            )
+
+            with _UPDATE_LOCK:
+                if _UPDATE_STATE["state"] in ("downloading", "verifying", "installing"):
+                    self._send_json({"status": "busy", **_UPDATE_STATE}, status=409)
+                    return
+                _UPDATE_STATE.update(
+                    state="downloading",
+                    percent=0,
+                    downloaded=0,
+                    total=0,
+                    error="",
+                )
+
+            channel = str(body.get("channel") or "").strip().lower()
+            if not channel and window is not None:
+                with contextlib.suppress(Exception):
+                    channel = str(window._manager.settings.updates.channel).strip().lower()
+            if channel not in ("stable", "beta"):
+                channel = "stable"
+
+            def _run_install() -> None:
+                try:
+                    release = check_github_release(channel=channel)
+                    if release is None or not is_newer(release.version, __version__):
+                        raise ValueError("Новых версий для установки не найдено.")
+                    if not release.download_url:
+                        raise ValueError("В релизе нет файла установщика (.exe).")
+
+                    def _progress(dl: int, tot: int, phase: str) -> None:
+                        pct = int(dl * 100 / tot) if tot > 0 else 0
+                        with _UPDATE_LOCK:
+                            _UPDATE_STATE.update(
+                                state=phase,
+                                downloaded=dl,
+                                total=tot,
+                                percent=max(0, min(100, pct)),
+                            )
+
+                    installer = download_update_installer(release, on_progress=_progress)
+                    with _UPDATE_LOCK:
+                        _UPDATE_STATE.update(state="installing", percent=100)
+                    relaunch = Path(_sys.executable) if getattr(_sys, "frozen", False) else None
+                    launch_installer_and_cleanup(installer, relaunch_exe=relaunch)
+                    if signals is not None:
+                        signals.window_action_requested.emit("exit")
+                except Exception as exc:
+                    _log.warning("Не удалось установить обновление Ayris", exc_info=True)
+                    with _UPDATE_LOCK:
+                        _UPDATE_STATE.update(state="error", error=str(exc))
+
+            threading.Thread(target=_run_install, daemon=True, name="ayris-self-update").start()
+            self._send_json({"status": "started"})
             return
 
         if path == "/api/models/download":

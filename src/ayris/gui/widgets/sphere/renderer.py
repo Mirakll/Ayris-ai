@@ -67,10 +67,12 @@ def paint_scene(
     painter: QPainter, widget: QWidget, scene: RenderScene, theme: ThemeManager
 ) -> None:
     # QOpenGLWidget keeps its previous framebuffer between QPainter passes on some
-    # drivers.  Replacing every pixel first is essential: without it the moving
-    # grid accumulates into the pink rectangular trails seen on real Windows GPUs.
-    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-    painter.fillRect(widget.rect(), Qt.GlobalColor.transparent)
+    # drivers, and offscreen QImage targets expect a cleared canvas. On a plain
+    # QWidget hosted inside a styled dialog/window, CompositionMode_Source with
+    # transparent punches an opaque black rectangle through the parent backdrop.
+    if isinstance(widget, QOpenGLWidget) or not isinstance(painter.device(), QWidget):
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(widget.rect(), Qt.GlobalColor.transparent)
     painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 

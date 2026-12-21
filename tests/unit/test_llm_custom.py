@@ -218,6 +218,32 @@ class TestConfigured:
         assert client.configured is False
         client.close()
 
+    @pytest.mark.parametrize(
+        "local_url",
+        [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:1234/v1",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.42:8080/v1",
+        ],
+    )
+    def test_local_endpoint_without_key_is_configured(self, local_url: str) -> None:
+        recorder = Recorder()
+        client = create_llm_client(
+            "custom",
+            base_url=local_url,
+            model="local-model",
+            api_key="",
+            transport=httpx.MockTransport(recorder),
+            max_retries=0,
+        )
+        assert client.configured is True
+        assert client._trust_env() is False  # type: ignore[attr-defined]
+        check = client.check_credentials()
+        assert check.ok is True
+        assert "authorization" not in recorder.last.headers
+        client.close()
+
     def test_both_present_is_configured(self) -> None:
         client = create_llm_client("custom", base_url=BASE_URL, api_key=KEY)
         assert client.configured is True

@@ -173,7 +173,9 @@ def test_explicit_includes_present(options: BuildOptions) -> None:
     for package in INCLUDE_PACKAGES:
         assert f"--include-package={package}" in args
     assert "--include-package=keyring.backends" in args, "keyring находит бэкенд по entry point"
-    assert "--include-package-data=sounddevice" in args, "в sounddevice лежит PortAudio DLL"
+    assert (
+        "--include-package-data=_sounddevice_data" in args
+    ), "в _sounddevice_data лежит PortAudio DLL"
 
 
 # PLACEHOLDER_TESTS2

@@ -3324,13 +3324,19 @@ class Pipeline:
 
     def _folder_intercept(self, session: _Session) -> None:
         gateway = self._gateway
-        if gateway is None or session.dry_run or not gateway.has_action("OpenFolder"):
+        has_action = getattr(gateway, "has_action", None)
+        if (
+            gateway is None
+            or session.dry_run
+            or not callable(has_action)
+            or not has_action("OpenFolder")
+        ):
             return
         request = parse_open_folder(session.text)
         if request is None:
             return
         folder, filename = request
-        if filename and not gateway.has_action("WriteTextFile"):
+        if filename and not has_action("WriteTextFile"):
             return
         trace = session.trace
         trace.intent = trace.intent or "open_folder"

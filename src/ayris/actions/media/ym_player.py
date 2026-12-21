@@ -303,7 +303,7 @@ class _PooledRequest(Request):
             raise NetworkError(exc) from exc
         if not HTTPStatus.OK <= response.status_code < HTTPStatus.MULTIPLE_CHOICES:
             self._handle_error_response(response.status_code, response.content)
-        return response.content
+        return bytes(response.content)
 
 
 class YMPlayer:
@@ -514,7 +514,7 @@ class YMPlayer:
             # Fast direct link via yandex-music
             direct_url = info.get_direct_link(timeout=20)
             if direct_url:
-                return direct_url
+                return str(direct_url)
         except Exception as e:
             _log.warning("get_direct_link failed (%s), trying manual XML parsing", type(e).__name__)
 

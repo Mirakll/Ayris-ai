@@ -31,6 +31,7 @@ already decided to talk to the network.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import secrets as random_secrets
 import ssl
@@ -242,6 +243,26 @@ class CloudOptions:
     extra: Mapping[str, Any] = field(default_factory=dict)
 
 
+def is_local_base_url(url: str) -> bool:
+    """Whether ``url`` targets a local or private-network server (no API key required)."""
+    raw = url.strip()
+    if not raw:
+        return False
+    try:
+        host = (httpx.URL(raw).host or "").strip("[]").rstrip(".").casefold()
+    except (ValueError, httpx.InvalidURL):
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_unspecified
+
+
 class CloudLlmClient(LlmClient):
     """Base for cloud LLM providers: HTTP client, auth, retries, error mapping.
 
@@ -324,6 +345,8 @@ class CloudLlmClient(LlmClient):
         server you run is always reached directly, regardless of ``NO_PROXY``.
         Yandex endpoints also go direct so a system VPN proxy does not break TLS.
         """
+        if is_local_base_url(self._base_url):
+            return False
         host = httpx.URL(self._base_url).host.casefold()
         return not any(
             host == suffix[1:] or host.endswith(suffix)
@@ -709,6 +732,8 @@ class OpenAiCompatibleClient(CloudLlmClient):
         return f"{self._base_url}/models"
 
     def _auth_headers(self) -> Mapping[str, str]:
+        if not self._api_key:
+            return {}
         return {"Authorization": f"Bearer {self._api_key}"}
 
     def _build_payload(

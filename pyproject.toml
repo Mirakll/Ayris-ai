@@ -112,7 +112,9 @@ dependencies = [
     "winrt-Windows.Devices.Radios==3.2.1; sys_platform == 'win32'",
     "winrt-Windows.Devices.Enumeration==3.2.1; sys_platform == 'win32'",
     # --- Web ---
-    "requests==2.32.3",
+    "requests==2.34.2",
+    "yandex-music==3.2.2",
+    "av==18.1.0",
     # Windows не носит с собой базу таймзон IANA, поэтому `zoneinfo` там
     # падает на любом `ZoneInfo("Asia/Tokyo")` с ZoneInfoNotFoundError и пустым
     # TZPATH. Мгновенные ответы («сколько времени в Токио») получают имя зоны от
@@ -314,6 +316,7 @@ plugins = ["pydantic.mypy"]
 [[tool.mypy.overrides]]
 # Библиотеки без аннотаций: сторонние WinAPI/аудио/ML-обёртки.
 module = [
+    "av.*",
     "comtypes.*",
     "ctranslate2.*",
     "faster_whisper.*",
@@ -331,6 +334,7 @@ module = [
     "pytesseract.*",
     "pvporcupine.*",
     "pywinauto.*",
+    "requests.*",
     "screeninfo.*",
     "send2trash.*",
     "sounddevice.*",
@@ -339,6 +343,7 @@ module = [
     "vosk.*",
     "webrtcvad.*",
     "winrt.*",
+    "yandex_music.*",
 ]
 ignore_missing_imports = true
 
