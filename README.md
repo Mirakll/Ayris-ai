@@ -13,7 +13,7 @@
 ## Установка готового приложения
 
 1. Перейдите в раздел [GitHub Releases](https://github.com/Mirakll/Ayris-ai/releases/latest).
-2. Скачайте **`Ayris-Setup-0.1.0-windows-x64.exe`** (файл `.sha256` рядом нужен только для проверки целостности).
+2. Скачайте **`Ayris-Setup-0.1.1-windows-x64.exe`** (файл `.sha256` рядом нужен только для проверки целостности).
 3. Запустите установщик — он распакует приложение со всеми зависимостями и предустановленными офлайн-моделями речи.
 4. При выходе новых версий Ayris сам проверяет обновления в разделе **Настройки → Обновления**, проверяет SHA-256, чисто ставит новую версию поверх старой (профиль, команды и ключи сохраняются) и удаляет временные файлы установки.
 
@@ -92,7 +92,7 @@ Standalone-приложение собирается через PyInstaller, у�
 
 ```powershell
 python -m build.pyinstaller_build --output-dir dist --models-dir _tools\models-ci
-python -m build.nsis_build --dist-dir dist\ayris --output dist\Ayris-Setup-0.1.0-windows-x64.exe
+python -m build.nsis_build --dist-dir dist\ayris --output dist\Ayris-Setup-0.1.1-windows-x64.exe
 ```
 
 Полное описание архитектуры — в `AYRIS_SPEC.md`, история и карта работ — в `AYRIS_ROADMAP.md`.
