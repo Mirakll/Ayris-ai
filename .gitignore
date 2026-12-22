@@ -108,6 +108,11 @@ plugins/*/
 .env
 .env.*
 *.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
 secrets.toml
 _wheels/
 _tools/

@@ -950,23 +950,28 @@ def test_compound_navigation_uses_registry_before_the_model(
         def run(self, params: UiInspect.Params) -> ActionResult[str]:
             assert params.window == "Демо"
             label = "Настройки" if not clicks else "Звук"
-            return ActionResult.done(
-                "Нашла элемент.",
-                data={
-                    "window": window,
-                    "snapshot": label,
-                    "total": 1,
-                    "elements": [
-                        {
-                            "name": label,
-                            "control_type": "tabitem",
-                            "element_id": label,
-                            "offscreen": False,
-                            "enabled": True,
-                        }
-                    ],
-                },
-            )
+            row = {
+                "name": label,
+                "control_type": "tabitem",
+                "element_id": label,
+                "offscreen": False,
+                "enabled": True,
+            }
+            data: dict[str, object] = {
+                "window": window,
+                "snapshot": label,
+                "total": 1,
+                "elements": [row],
+            }
+            if params.target_name:
+                data.update(
+                    target_name=params.target_name,
+                    target_navigation=params.target_navigation,
+                    named_target=row,
+                    target_matches=1,
+                    target_unavailable=False,
+                )
+            return ActionResult.done("Нашла элемент.", data=data)
 
     class ClickDemo(UiClick):
         def run(self, params: UiClick.Params) -> ActionResult[bool]:
