@@ -35,15 +35,17 @@ runs in the main process, and a top-level import would drag the settings model
 
 from __future__ import annotations
 
+import base64
 import math
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic, perf_counter, perf_counter_ns
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
+from uuid import uuid4
 
 from ayris.audio.acoustic_acceptance import RECEIPT_NAME, AcousticAcceptance, config_digest
 from ayris.audio.aec import AecSettings, EchoCanceller
@@ -207,10 +209,13 @@ class AudioWorker(Worker):
         self._speech_start: SpeechStart | None = None
         self._detection_position: int | None = None
         self._music_loading = False
+        self._remote_wake_lock = threading.Lock()
+        self._remote_wake_pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         self._music_revision = 0
         self._music_config: tuple[str, str, int, bool] | None = None
         self._music_error = ""
         self._music_retry_at = 0.0
+        self._gigaam_retry_at = 0.0
         self._music_enabled = False
         self._music_playing = False
         self._music_generation = 0
@@ -335,6 +340,11 @@ class AudioWorker(Worker):
             self._capture.stop()
             self._capture = None
         self._aec.close()
+        with self._remote_wake_lock:
+            for event, box in self._remote_wake_pending.values():
+                box["cancelled"] = True
+                event.set()
+            self._remote_wake_pending.clear()
         with self._detect_lock:
             self._denoise = None
             self._segmenter = None
@@ -552,10 +562,12 @@ class AudioWorker(Worker):
                     )
                 segmenter.push(clean, recording=recording)
         needs_verifier = self._wake is not None and self._wake.settings.enabled
+        now = monotonic()
         if (
-            ((self._music_enabled or self._voice_stop_enabled_locked()) and self._music is None)
-            or (needs_verifier and self._wake_verifier is None)
-        ) and monotonic() >= self._music_retry_at:
+            (self._music_enabled or self._voice_stop_enabled_locked())
+            and self._music is None
+            and now >= self._music_retry_at
+        ) or (needs_verifier and self._wake_verifier is None and now >= self._gigaam_retry_at):
             self._ensure_music_detector()
 
     def _queue_wake(self, detection: WakeDetection) -> None:
@@ -1537,6 +1549,7 @@ class AudioWorker(Worker):
             if self._capture is not None:
                 self._wake_eligible_from = self._capture.position
             self._music_retry_at = 0.0
+            self._gigaam_retry_at = 0.0
             previous, self._music = self._music, None
             self._shortcut_input = None
             self._wake_verifier = None
@@ -1547,24 +1560,78 @@ class AudioWorker(Worker):
         if params.get("mic_mode") != _PTT_ONLY_MODE:
             self._ensure_music_detector()
 
+    @method()
+    def wake_verify_result(self, params: JsonObject) -> JsonObject:
+        """Deliver a wake-word verification verdict from the shared ``stt_worker``."""
+        job_id = str(params.get("job_id", ""))
+        with self._remote_wake_lock:
+            entry = self._remote_wake_pending.get(job_id)
+            if entry is not None:
+                event, box = entry
+                box.update(params)
+                event.set()
+        return {"ok": entry is not None}
+
+    def _remote_verify(
+        self,
+        pcm: bytes,
+        phrases: Sequence[str],
+        *,
+        lookahead_sec: float,
+        mode: str,
+    ) -> Any:
+        from ayris.audio.wake_word.verification import VerifiedWake
+
+        job_id = uuid4().hex
+        event = threading.Event()
+        box: dict[str, Any] = {}
+        with self._remote_wake_lock:
+            if self._closing:
+                return None
+            self._remote_wake_pending[job_id] = (event, box)
+        try:
+            self.emit(
+                "wake_verify_request",
+                {
+                    "job_id": job_id,
+                    "pcm_b64": base64.b64encode(pcm).decode("ascii"),
+                    "phrases": list(phrases),
+                    "lookahead_sec": float(lookahead_sec),
+                    "mode": mode,
+                },
+            )
+            if not event.wait(timeout=8.0) or box.get("cancelled") or not box.get("verified"):
+                return None
+            return VerifiedWake(
+                phrase=str(box.get("phrase", "")),
+                confidence=float(box.get("confidence", 0.0)),
+                start=float(box.get("start", 0.0)),
+                end=float(box.get("end", 0.0)),
+            )
+        finally:
+            with self._remote_wake_lock:
+                self._remote_wake_pending.pop(job_id, None)
+
     def _ensure_music_detector(self) -> None:
         with self._detect_lock:
             params = dict(self.params)
             gigaam_primary = _gigaam_verifies_openwakeword(params)
-            need_music = self._music is None
-            need_gigaam = gigaam_primary and self._wake_verifier is None
-            if (
-                not (need_music or need_gigaam)
-                or self._music_loading
-                or self._closing
-                or monotonic() < self._music_retry_at
-            ):
+            now = monotonic()
+            need_music = self._music is None and now >= self._music_retry_at
+            need_gigaam = (
+                gigaam_primary and self._wake_verifier is None and now >= self._gigaam_retry_at
+            )
+            if not (need_music or need_gigaam) or self._music_loading or self._closing:
                 return
             self._music_loading = True
             revision = self._music_revision
 
         def load_gigaam() -> WakeVerifier | None:
             model = _wake_verifier_model_path(params)
+            if params.get("shared_gigaam_verifier") is True and model is not None:
+                from ayris.audio.wake_word.verification import RemoteWakeVerifier
+
+                return RemoteWakeVerifier(self._remote_verify)
             if model is None:
                 return None
             from ayris.audio.wake_word.verification import GigaAmWakeVerifier
@@ -1580,6 +1647,7 @@ class AudioWorker(Worker):
             from ayris.audio.wake_word.vosk_music import VoskMusicEngine
 
             detector: WakeWordDetector | None = None
+            fatal_music_error = False
             try:
                 if need_gigaam:
                     verifier = load_gigaam()
@@ -1599,6 +1667,20 @@ class AudioWorker(Worker):
                     self.log.warning(
                         "«Стоп» и музыкальные команды недоступны: Vosk не найден в %s",
                         get_paths().stt_models_dir,
+                    )
+                    return
+                from ayris.core.paths import native_path, native_path_problem
+
+                if native_path(model) is None:
+                    err = native_path_problem(model, what="модель распознавания")
+                    fatal_music_error = True
+                    with self._detect_lock:
+                        if revision == self._music_revision:
+                            self._music_error = err
+                    self.log.warning(
+                        "«Стоп» и музыкальные команды отключены до смены пути модели "
+                        "(повторные попытки каждые 30 с остановлены): %s",
+                        err,
                     )
                     return
                 engine = VoskMusicEngine()
@@ -1621,9 +1703,19 @@ class AudioWorker(Worker):
                 )
                 detector.start()
                 if not detector.stats.loaded:
+                    err = detector.stats.error
+                    fatal_music_error = (
+                        "cannot open a non-ASCII model path" in err or "не из латиницы" in err
+                    )
                     with self._detect_lock:
                         if revision == self._music_revision:
-                            self._music_error = detector.stats.error
+                            self._music_error = err
+                    if fatal_music_error:
+                        self.log.warning(
+                            "«Стоп» и музыкальные команды отключены до смены пути модели "
+                            "(повторные попытки каждые 30 с остановлены): %s",
+                            err,
+                        )
                     return
                 verifier = fallback_verifier = None
                 if not gigaam_primary:
@@ -1654,7 +1746,15 @@ class AudioWorker(Worker):
                 with self._detect_lock:
                     self._music_loading = False
                     stale = revision != self._music_revision
-                    self._music_retry_at = 0.0 if stale else monotonic() + 30.0
+                    if stale:
+                        self._music_retry_at = 0.0
+                        self._gigaam_retry_at = 0.0
+                    else:
+                        retry_ts = monotonic() + 30.0
+                        if need_music:
+                            self._music_retry_at = float("inf") if fatal_music_error else retry_ts
+                        if need_gigaam and self._wake_verifier is None:
+                            self._gigaam_retry_at = retry_ts
                 if stale:
                     self._ensure_music_detector()
 

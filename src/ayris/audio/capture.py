@@ -39,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from ayris.audio.aec import AecSettings, EchoCanceller
 from ayris.audio.devices import (
@@ -56,6 +56,14 @@ from ayris.audio.devices import (
 )
 from ayris.audio.ring_buffer import DEFAULT_PRE_ROLL_MS, SAMPLE_WIDTH, BufferRead, RingBuffer
 from ayris.core.errors import AudioError
+
+_np: Any
+try:
+    import numpy as _np_mod
+
+    _np = _np_mod
+except ImportError:  # pragma: no cover - optional fast path
+    _np = None
 
 __all__ = [
     "AudioCapture",
@@ -278,6 +286,21 @@ def pcm_level(pcm: bytes | bytearray | memoryview) -> AudioLevel:
     ``min`` and a generator ``sum`` were three separate passes over the same
     samples, and this runs on every captured block.
     """
+    if _np is not None:
+        samples_arr = _np.frombuffer(pcm, dtype=_np.int16)
+        count = len(samples_arr)
+        if count == 0:
+            return AudioLevel()
+        high = int(samples_arr.max())
+        low = int(samples_arr.min())
+        samples_f = samples_arr.astype(_np.float64)
+        energy = float(_np.dot(samples_f, samples_f))
+        peak = max(high, -low)
+        return AudioLevel(
+            rms=min(1.0, math.sqrt(energy / count) / _FULL_SCALE),
+            peak=min(1.0, peak / _FULL_SCALE),
+            clipped=high >= _INT16_MAX or low <= _INT16_MIN,
+        )
     samples = _to_samples(pcm)
     count = len(samples)
     if count == 0:
@@ -308,6 +331,14 @@ def rms_dbfs(pcm: bytes | bytearray | memoryview) -> float:
     computing them is wasted work, so this is energy only - one pass, no peak, no
     trough.  The returned value equals ``pcm_level(pcm).rms_db`` for any block.
     """
+    if _np is not None:
+        samples_arr = _np.frombuffer(pcm, dtype=_np.int16)
+        count = len(samples_arr)
+        if count == 0:
+            return MIN_DBFS
+        f = samples_arr.astype(_np.float64)
+        energy = float(_np.dot(f, f))
+        return _to_db(min(1.0, math.sqrt(energy / count) / _FULL_SCALE))
     samples = _to_samples(pcm)
     count = len(samples)
     if count == 0:
@@ -342,9 +373,25 @@ def apply_gain(
     """
     if gain == 1.0:
         return bytes(pcm)
-    samples = _to_samples(pcm)
     knee = _LIMITER_KNEE * _FULL_SCALE
     headroom = _INT16_MAX - knee
+    if _np is not None:
+        arr = _np.frombuffer(pcm, dtype=_np.int16)
+        if len(arr) == 0:
+            return b""
+        values = arr.astype(_np.float64) * gain
+        mag = _np.abs(values)
+        over = mag > knee
+        if over.any():
+            if limiter:
+                limited = knee + headroom * _np.tanh((mag[over] - knee) / headroom)
+            else:
+                limited = _np.minimum(mag[over], float(_INT16_MAX))
+            values[over] = _np.copysign(limited, values[over])
+        return bytes(
+            _np.clip(values.astype(_np.int32), _INT16_MIN, _INT16_MAX).astype(_np.int16).tobytes()
+        )
+    samples = _to_samples(pcm)
     for index, sample in enumerate(samples):
         value = sample * gain
         magnitude = abs(value)
@@ -367,6 +414,14 @@ def downmix(pcm: bytes | bytearray | memoryview, channels: int) -> bytes:
     """
     if channels <= 1:
         return bytes(pcm)
+    if _np is not None:
+        arr = _np.frombuffer(pcm, dtype=_np.int16)
+        frames = len(arr) // channels
+        if frames == 0:
+            return b""
+        # Exact floor division matching Python's ``sum(...) // channels``.
+        summed = arr[: frames * channels].reshape(frames, channels).sum(axis=1, dtype=_np.int32)
+        return bytes(_np.floor_divide(summed, channels).astype(_np.int16).tobytes())
     samples = _to_samples(pcm)
     frames = len(samples) // channels
     mono: array[int] = array("h", bytes(frames * SAMPLE_WIDTH))
@@ -439,12 +494,69 @@ class Resampler:
         """Resample one block."""
         if self.passthrough:
             return bytes(pcm)
-        samples = _to_samples(pcm)
-        if not samples:
-            return b""
         if self._factor > 1:
-            return _to_bytes(self._decimate(samples))
-        return _to_bytes(self._interpolate(samples))
+            if _np is not None:
+                return self._decimate_bytes(pcm)
+            return _to_bytes(self._decimate(_to_samples(pcm)))
+        if _np is not None:
+            return self._interpolate_bytes(pcm)
+        return _to_bytes(self._interpolate(_to_samples(pcm)))
+
+    def _decimate_bytes(self, pcm: bytes | bytearray | memoryview) -> bytes:
+        """Vectorised box-average decimation matching :meth:`_decimate` exactly."""
+        factor = self._factor
+        incoming = _np.frombuffer(pcm, dtype=_np.int16)
+        if self._carry:
+            buf = _np.concatenate((_np.frombuffer(self._carry, dtype=_np.int16), incoming))
+        else:
+            buf = incoming
+        count = len(buf) // factor
+        if count == 0:
+            self._carry = array("h", buf.tobytes())
+            return b""
+        summed = buf[: count * factor].reshape(count, factor).sum(axis=1, dtype=_np.int32)
+        out = _np.floor_divide(summed, factor).astype(_np.int16)
+        tail = buf[count * factor :]
+        self._carry = array("h", tail.tobytes()) if len(tail) else array("h")
+        return bytes(out.tobytes())
+
+    def _interpolate_bytes(self, pcm: bytes | bytearray | memoryview) -> bytes:
+        """Vectorised linear interpolation matching :meth:`_interpolate` exactly."""
+        incoming = _np.frombuffer(pcm, dtype=_np.int16)
+        if self._tail:
+            buf = _np.concatenate((_np.frombuffer(self._tail, dtype=_np.int16), incoming))
+        else:
+            buf = incoming
+        size = len(buf)
+        if size == 0:
+            return b""
+        ratio = self._ratio
+        phase = self._phase
+        if phase + 1.0 >= size:
+            base = min(int(phase), size - 1)
+            self._tail = array("h", buf[base:].tobytes())
+            self._phase = phase - base
+            return b""
+        # Match sequential ``phase += ratio`` accumulation bit-for-bit (and Silero's _resample).
+        phases = _np.full(int(_np.ceil((size - 1.0 - phase) / ratio)) + 2, ratio, dtype=_np.float64)
+        phases[0] = phase
+        _np.cumsum(phases, out=phases)
+        phases = phases[phases + 1.0 < size]
+        if phases.size == 0:
+            base = min(int(phase), size - 1)
+            self._tail = array("h", buf[base:].tobytes())
+            self._phase = phase - base
+            return b""
+        idx = phases.astype(_np.intp)
+        frac = phases - idx
+        first = buf[idx].astype(_np.float64)
+        second = buf[idx + 1].astype(_np.float64)
+        out = (first + (second - first) * frac).astype(_np.int16)
+        end_phase = float(phases[-1]) + ratio
+        base = min(int(end_phase), size - 1)
+        self._tail = array("h", buf[base:].tobytes())
+        self._phase = end_phase - base
+        return bytes(out.tobytes())
 
     def _decimate(self, samples: array[int]) -> array[int]:
         """Box-average an exact integer ratio."""

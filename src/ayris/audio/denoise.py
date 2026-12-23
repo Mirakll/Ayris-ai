@@ -36,6 +36,7 @@ belongs to one pipeline.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import logging
 import math
 import os
@@ -50,6 +51,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from ayris.audio.capture import MIN_DBFS, TARGET_SAMPLE_RATE, Resampler
 from ayris.audio.ring_buffer import SAMPLE_WIDTH
 from ayris.core.errors import AudioError
+
+_np: Any
+try:
+    import numpy as _np_mod
+
+    _np = _np_mod
+except ImportError:  # pragma: no cover - optional fast path
+    _np = None
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -467,7 +476,7 @@ class RnnoiseDenoiser(Denoiser):
     engine: ClassVar[DenoiseEngine] = DenoiseEngine.RNNOISE
     latency_ms: ClassVar[float] = 1000.0 * RNNOISE_FRAME_SAMPLES / RNNOISE_SAMPLE_RATE
 
-    __slots__ = ("_carry", "_down", "_lib", "_out", "_state", "_up")
+    __slots__ = ("_c_buf", "_c_type", "_carry", "_down", "_lib", "_out", "_state", "_up")
 
     def __init__(
         self,
@@ -486,6 +495,8 @@ class RnnoiseDenoiser(Denoiser):
                 ),
             )
         self._state = self._lib.rnnoise_create(None)
+        self._c_type = ctypes.c_float * RNNOISE_FRAME_SAMPLES
+        self._c_buf = self._c_type()
         self._up = Resampler(self._settings.sample_rate, RNNOISE_SAMPLE_RATE)
         self._down = Resampler(RNNOISE_SAMPLE_RATE, self._settings.sample_rate)
         self._carry = array("h")
@@ -505,18 +516,42 @@ class RnnoiseDenoiser(Denoiser):
         and not a loss, and the end of the stream is padded, not dropped.
         """
         wanted = len(pcm)
-        wide = array("h")
-        wide.frombytes(self._up.process(pcm))
-        if self._carry:
-            wide = self._carry + wide
-        usable = len(wide) - len(wide) % RNNOISE_FRAME_SAMPLES
-        self._carry = wide[usable:]
-        if usable:
-            cleaned = array("h", bytes(usable * SAMPLE_WIDTH))
-            for start in range(0, usable, RNNOISE_FRAME_SAMPLES):
-                chunk = wide[start : start + RNNOISE_FRAME_SAMPLES]
-                cleaned[start : start + RNNOISE_FRAME_SAMPLES] = self._frame(chunk)
-            self._out += self._down.process(cleaned.tobytes())
+        passthrough = self._settings.sample_rate == RNNOISE_SAMPLE_RATE
+        upsampled = pcm if passthrough else self._up.process(pcm)
+        if _np is not None:
+            incoming = _np.frombuffer(upsampled, dtype=_np.int16)
+            if self._carry:
+                wide = _np.concatenate((_np.frombuffer(self._carry, dtype=_np.int16), incoming))
+            else:
+                wide = incoming
+            usable = len(wide) - len(wide) % RNNOISE_FRAME_SAMPLES
+            self._carry = array("h", wide[usable:].tobytes()) if usable < len(wide) else array("h")
+            if usable:
+                cleaned = _np.empty(usable, dtype=_np.int16)
+                buf_view = _np.frombuffer(self._c_buf, dtype=_np.float32)
+                for start in range(0, usable, RNNOISE_FRAME_SAMPLES):
+                    end = start + RNNOISE_FRAME_SAMPLES
+                    buf_view[:] = wide[start:end]
+                    self._lib.rnnoise_process_frame(self._state, self._c_buf, self._c_buf)
+                    cleaned[start:end] = _np.clip(_np.rint(buf_view), -32768.0, 32767.0).astype(
+                        _np.int16
+                    )
+                cleaned_bytes = cleaned.tobytes()
+                self._out += cleaned_bytes if passthrough else self._down.process(cleaned_bytes)
+        else:
+            wide_arr = array("h")
+            wide_arr.frombytes(upsampled)
+            if self._carry:
+                wide_arr = self._carry + wide_arr
+            usable = len(wide_arr) - len(wide_arr) % RNNOISE_FRAME_SAMPLES
+            self._carry = wide_arr[usable:]
+            if usable:
+                cleaned_arr = array("h", bytes(usable * SAMPLE_WIDTH))
+                for start in range(0, usable, RNNOISE_FRAME_SAMPLES):
+                    chunk = wide_arr[start : start + RNNOISE_FRAME_SAMPLES]
+                    cleaned_arr[start : start + RNNOISE_FRAME_SAMPLES] = self._frame(chunk)
+                cleaned_bytes = cleaned_arr.tobytes()
+                self._out += cleaned_bytes if passthrough else self._down.process(cleaned_bytes)
         if len(self._out) < wanted:
             self._out += bytes(wanted - len(self._out))
         block = bytes(self._out[:wanted])
@@ -541,17 +576,14 @@ class RnnoiseDenoiser(Denoiser):
             self._out.clear()
 
     def _frame(self, chunk: array[int]) -> array[int]:
-        """Run one 480-sample frame through the network.
-
-        The int16 samples are widened to the float32 RNNoise wants in one C-level
-        pass (``array("f", chunk)``) and the frame buffer is filled from them with
-        a single memory copy, instead of unpacking 480 Python floats through the
-        ctypes varargs constructor — the per-sample generator was pure overhead in
-        the hottest audio loop.
-        """
-        import ctypes
-
-        buffer = (ctypes.c_float * RNNOISE_FRAME_SAMPLES).from_buffer_copy(array("f", chunk))
+        """Run one 480-sample frame through the network."""
+        if _np is not None:
+            buf_view = _np.frombuffer(self._c_buf, dtype=_np.float32)
+            buf_view[:] = _np.frombuffer(chunk, dtype=_np.int16)
+            self._lib.rnnoise_process_frame(self._state, self._c_buf, self._c_buf)
+            out = _np.clip(_np.rint(buf_view), -32768.0, 32767.0).astype(_np.int16)
+            return array("h", out.tobytes())
+        buffer = self._c_type.from_buffer_copy(array("f", chunk))
         self._lib.rnnoise_process_frame(self._state, buffer, buffer)
         return array("h", (_clip(value) for value in buffer))
 
@@ -764,19 +796,31 @@ def _bundled_libraries() -> list[Path]:
     and returns an empty list.
     """
     import importlib.util
+    import sys
 
+    found: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            base = Path(meipass)
+            for subdir in (base / _BUNDLED_PACKAGE, base):
+                for name in _LIBRARY_NAMES:
+                    candidate = subdir / name
+                    if candidate.is_file():
+                        found.append(candidate)
     try:
         spec = importlib.util.find_spec(_BUNDLED_PACKAGE)
     except (ImportError, ValueError):  # pragma: no cover - a broken install
-        return []
+        return found
     if spec is None or not spec.submodule_search_locations:
-        return []
-    return [
+        return found
+    found.extend(
         path
         for root in spec.submodule_search_locations
         for name in _LIBRARY_NAMES
         if (path := Path(root) / name).is_file()
-    ]
+    )
+    return found
 
 
 def _declare(lib: Any) -> None:

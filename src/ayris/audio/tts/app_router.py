@@ -42,9 +42,10 @@ can hand it to the pipeline as its :class:`~ayris.core.pipeline.SpeechOutput`.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ayris.audio.tts.base import TtsOptions, VoiceSpec, create_engine, engine_class
 from ayris.audio.tts.cache import PhraseCache, default_cache_dir
@@ -58,7 +59,7 @@ from ayris.utils.logger import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from ayris.audio.tts.base import TtsEngine
+    from ayris.audio.tts.base import AudioChunk, TtsEngine
     from ayris.audio.tts.player import TtsPlayer
     from ayris.core.app import AyrisApp
     from ayris.core.config import TtsConfig
@@ -144,9 +145,16 @@ def build_tts_router(app: AyrisApp, player: TtsPlayer) -> tuple[TtsRouter, Calla
     )
     # Take the local engine's cold start off the first reply. warm() loads the
     # primary local voice for the offline-first modes; preload() warms the local
-    # fallback in auto mode. Each is a no-op outside its own mode and best-effort.
-    router.warm()
-    router.preload()
+    # fallback in auto mode. When Silero is configured and worker_control is not
+    # mounted yet (``install_triggers`` runs before ``install_workers``), defer
+    # warm/preload until ``__main__.py`` mounts the supervisor so PyTorch loads
+    # in ``tts_worker`` rather than ``main``.
+    from ayris.gui.widgets.resource_monitor import active_worker_control
+
+    uses_silero = cfg.engine == "silero" or cfg.local_fallback_engine == "silero"
+    if not uses_silero or active_worker_control() is not None:
+        router.warm()
+        router.preload()
 
     def on_config(_event: ConfigChanged) -> None:
         # Live knobs move on every change. engine/voice/expressiveness decide the
@@ -301,6 +309,140 @@ def _providers(
     return cloud, local
 
 
+class _WorkerTtsEngine:
+    """Proxies Silero synthesis to ``tts_worker`` so ``main`` never imports ``torch``."""
+
+    name = "silero"
+    memory_factor = 1.0
+
+    def __init__(self, control: Any, voice: VoiceSpec, options: TtsOptions) -> None:
+        self._control = control
+        self._voice = voice
+        self._options = options
+        self._sample_rate = 48000
+        self._device = "cpu"
+        self._loaded = False
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    def load(self, voice: VoiceSpec, options: TtsOptions) -> None:
+        self._voice = voice
+        self._options = options
+        res = self._control.call(
+            "tts",
+            "load_voice",
+            {"engine": voice.engine, "voice": voice.voice_id},
+            autostart=True,
+        ).result(timeout=90.0)
+        if isinstance(res, dict):
+            self._sample_rate = int(res.get("sample_rate", 48000))
+            self._device = str(res.get("device", "cpu"))
+        self._loaded = True
+
+    def _read_and_release(self, reply: dict[str, Any]) -> AudioChunk | None:
+        from ayris.audio.tts.base import AudioChunk
+        from ayris.workers.protocol import AUDIO_PARAM, open_audio
+        from ayris.workers.protocol import AudioChunk as WireChunk
+
+        if reply.get("empty"):
+            return None
+        raw_chunk = reply.get(AUDIO_PARAM)
+        block_name = str(reply.get("block", ""))
+        if isinstance(raw_chunk, WireChunk):
+            wire = raw_chunk
+        elif isinstance(raw_chunk, dict):
+            wire = WireChunk(
+                block=str(raw_chunk.get("block", block_name)),
+                nbytes=int(raw_chunk.get("nbytes", 0)),
+                sample_rate=int(raw_chunk.get("sample_rate", self._sample_rate)),
+                channels=int(raw_chunk.get("channels", 1)),
+            )
+        else:
+            return None
+        try:
+            with open_audio(wire) as view:
+                pcm = bytes(view)
+        finally:
+            if block_name:
+                with contextlib.suppress(Exception):
+                    self._control.call("tts", "release", {"block": block_name}, autostart=False)
+        return AudioChunk(pcm=pcm, sample_rate=wire.sample_rate, channels=wire.channels)
+
+    def synthesize_stream(
+        self,
+        text: str,
+        voice: VoiceSpec | None = None,
+        speed: float | None = None,
+        pitch: float | None = None,
+    ) -> Any:
+        opts = self._options
+        active_voice = voice or self._voice
+        params: dict[str, Any] = {
+            "text": text,
+            "engine": active_voice.engine,
+            "voice": active_voice.voice_id,
+            "speed": opts.speed if speed is None else speed,
+            "pitch": opts.pitch if pitch is None else pitch,
+        }
+        reply = self._control.call("tts", "synthesize_stream", params, autostart=True).result(
+            timeout=90.0
+        )
+        if not isinstance(reply, dict):
+            return
+        token = str(reply.get("stream", ""))
+        finished = not token
+        try:
+            chunk = self._read_and_release(reply)
+            if chunk is not None:
+                yield chunk
+            while token:
+                nxt = self._control.call(
+                    "tts", "next_chunk", {"stream": token}, autostart=False
+                ).result(timeout=90.0)
+                if not isinstance(nxt, dict):
+                    finished = True
+                    break
+                c = self._read_and_release(nxt)
+                if c is not None:
+                    yield c
+                token = str(nxt.get("stream", ""))
+                if not token:
+                    finished = True
+        finally:
+            if not finished:
+                self.cancel()
+
+    def synthesize(
+        self,
+        text: str,
+        voice: VoiceSpec | None = None,
+        speed: float | None = None,
+        pitch: float | None = None,
+    ) -> Any:
+        from ayris.audio.tts.base import concat_chunks
+
+        return concat_chunks(list(self.synthesize_stream(text, voice, speed, pitch)))
+
+    def cancel(self) -> None:
+        with contextlib.suppress(Exception):
+            self._control.call("tts", "cancel", {}, autostart=False)
+
+    def unload(self) -> None:
+        self._loaded = False
+        with contextlib.suppress(Exception):
+            self._control.call("tts", "cancel", {}, autostart=False)
+
+
 def _local_provider(
     engine_name: str,
     voice_id: str,
@@ -317,9 +459,32 @@ def _local_provider(
     """
 
     def provide() -> TtsEngine:
-        engine = create_engine(engine_name)
+        import time as _time
+
         voice = _resolve_local_voice(engine_name, voice_id)
-        engine.load(voice, TtsOptions(noise_scale=noise_scale, threads=threads, gpu=gpu))
+        options = TtsOptions(noise_scale=noise_scale, threads=threads, gpu=gpu)
+        if engine_name == "silero":
+            try:
+                from ayris.gui.widgets.resource_monitor import active_worker_control
+
+                ctl: Any = active_worker_control()
+                if ctl is not None:
+                    # Workers register on a background startup thread; wait briefly
+                    # so Silero always runs in tts_worker instead of loading torch in main.
+                    deadline = _time.monotonic() + 20.0
+                    while _time.monotonic() < deadline:
+                        if any(s.kind == "tts" for s in ctl.status()):
+                            proxy = _WorkerTtsEngine(ctl, voice, options)
+                            proxy.load(voice, options)
+                            return proxy  # type: ignore[return-value]
+                        _time.sleep(0.2)
+            except Exception:
+                _log.warning(
+                    "tts: не удалось подключить tts_worker для Silero, откат в main",
+                    exc_info=True,
+                )
+        engine = create_engine(engine_name)
+        engine.load(voice, options)
         return engine
 
     return provide

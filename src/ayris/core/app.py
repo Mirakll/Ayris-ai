@@ -26,6 +26,7 @@ drains it inside the Qt event loop.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import faulthandler
 import os
@@ -100,6 +101,7 @@ MAIN_WINDOW_PROPERTY: Final = "AyrisMainWindow"
 
 #: Where faulthandler writes a native crash dump, inside the logs directory.
 FAULT_LOG_NAME: Final = "crash.log"
+FAULT_LOG_MAX_BYTES: Final = 5 * 1024 * 1024
 
 #: Lock file used where there is no Windows mutex, i.e. the test suite.
 LOCK_FILE_NAME: Final = "ayris.lock"
@@ -777,7 +779,12 @@ class AyrisApp:
         model would end the process with nothing in the log at all.
         """
         try:
-            handle = (paths.logs_dir / FAULT_LOG_NAME).open("a", encoding="utf-8")
+            fault_path = paths.logs_dir / FAULT_LOG_NAME
+            if fault_path.is_file() and fault_path.stat().st_size > FAULT_LOG_MAX_BYTES:
+                backup = fault_path.with_suffix(".log.old")
+                with contextlib.suppress(OSError):
+                    fault_path.replace(backup)
+            handle = fault_path.open("a", encoding="utf-8")
             faulthandler.enable(file=handle, all_threads=True)
         except (OSError, RuntimeError, ValueError):
             _log.warning("faulthandler не включён, аварийные дампы писаться не будут")

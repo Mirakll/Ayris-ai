@@ -1365,6 +1365,9 @@ class WorkerManager:
         if event.kind == "log":
             self._forward_log(name, event.payload)
             return
+        if event.kind == "wake_verify_request" and name == "audio":
+            self._bridge_wake_verify(event.payload)
+            return
         if event.kind == "start_failed":
             with handle.lock:
                 if generation is not None and handle.generation != generation:
@@ -1388,6 +1391,35 @@ class WorkerManager:
                     return
             translated = replace(translated, scope=event.scope)
             self._bus.publish(translated)
+
+    def _bridge_wake_verify(self, payload: JsonObject) -> None:
+        """Forward a wake-verification request from ``audio`` to the shared ``stt`` GigaAM."""
+        job_id = str(payload.get("job_id", ""))
+        if not job_id:
+            return
+
+        def run() -> None:
+            result: JsonObject = {"job_id": job_id, "verified": False}
+            try:
+                reply = self.call(
+                    "stt",
+                    "verify_wake",
+                    {
+                        "pcm_b64": payload.get("pcm_b64", ""),
+                        "phrases": payload.get("phrases", []),
+                        "lookahead_sec": payload.get("lookahead_sec", 0.6),
+                        "mode": payload.get("mode", "window"),
+                    },
+                    autostart=True,
+                ).result(timeout=7.0)
+                if isinstance(reply, dict):
+                    result = {**reply, "job_id": job_id}
+            except Exception as exc:
+                _log.debug("shared wake verify failed for job %s: %s", job_id, exc)
+            with contextlib.suppress(Exception):
+                self.call("audio", "wake_verify_result", result, autostart=False)
+
+        threading.Thread(target=run, name="ayris-wake-bridge", daemon=True).start()
 
     def _forward_log(self, worker: str, payload: JsonObject) -> None:
         """Re-emit a worker's log record in this process.

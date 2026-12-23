@@ -575,12 +575,18 @@ class EchoCanceller:
             if source.stopping_at is not None and start + 0.01 > source.stopping_at + 1e-7:
                 return None, "output_stopping"
             base = 0 if name == "tts" else 2
+            while source.spans and source.spans[0].end < start - 0.02:
+                source.spans.popleft()
+            if not source.spans:
+                # Fast path when this render source (e.g. YMPlayer while muted/idle)
+                # has no buffered spans: avoid allocating a 160-element list per frame.
+                if source.ended_at is not None and start >= source.ended_at - 1e-7:
+                    continue
+                return None, source.unknown_reason if source.unknown else "reference_missing"
             covered = [
                 source.ended_at is not None and start + i / 16000 >= source.ended_at - 1e-7
                 for i in range(160)
             ]
-            while source.spans and source.spans[0].end < start - 0.02:
-                source.spans.popleft()
             for span in source.spans:
                 if span.start >= start + 0.01 or span.end <= start or span.end <= span.start:
                     continue

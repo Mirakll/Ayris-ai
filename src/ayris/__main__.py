@@ -351,6 +351,15 @@ def _run_application(options: CliOptions) -> int:
             app.processEvents()
         worker_manager = install_workers(ayris)
         set_active_worker_control(worker_manager)
+        from ayris.audio.tts.app_router import active_tts_router
+
+        tts_router = active_tts_router()
+        if tts_router is not None:
+            threading.Thread(
+                target=lambda r=tts_router: (r.warm(), r.preload()),
+                name="ayris-tts-warm",
+                daemon=True,
+            ).start()
         ayris.add_component(
             Component(
                 name="worker_control",

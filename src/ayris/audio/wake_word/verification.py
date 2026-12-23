@@ -210,6 +210,56 @@ class GigaAmWakeVerifier:
         return first
 
 
+class RemoteWakeVerifier:
+    """Делегирует проверку имени единственной копии GigaAM в ``stt_worker``."""
+
+    sample_rate = 16000
+    lookahead_sec = GigaAmWakeVerifier.lookahead_sec
+    barge_partial_lookahead_sec = GigaAmWakeVerifier.barge_partial_lookahead_sec
+    command_context_sec = GigaAmWakeVerifier.command_context_sec
+    delayed_word_lookahead_sec = GigaAmWakeVerifier.delayed_word_lookahead_sec
+
+    def __init__(self, submit_fn: Any) -> None:
+        self._submit = submit_fn
+
+    def phrases(self, configured: Sequence[WakePhrase]) -> tuple[str, ...]:
+        return _configured_phrases(configured)
+
+    def continuation_sec(self, detection: WakeDetection) -> float:
+        if detection.word_end_lag > 0:
+            return self.delayed_word_lookahead_sec
+        return self.lookahead_sec
+
+    def verify(self, pcm: bytes, phrases: Sequence[str]) -> VerifiedWake | None:
+        return self.verify_window(pcm, phrases, lookahead_sec=self.lookahead_sec)
+
+    def verify_window(
+        self, pcm: bytes, phrases: Sequence[str], *, lookahead_sec: float
+    ) -> VerifiedWake | None:
+        if not pcm or not phrases:
+            return None
+        res = self._submit(pcm, phrases, lookahead_sec=lookahead_sec, mode="window")
+        return res if isinstance(res, VerifiedWake) else None
+
+    def verify_command_context(self, pcm: bytes, phrases: Sequence[str]) -> VerifiedWake | None:
+        if not pcm or not phrases:
+            return None
+        res = self._submit(
+            pcm, phrases, lookahead_sec=self.command_context_sec, mode="command_context"
+        )
+        return res if isinstance(res, VerifiedWake) else None
+
+    def verify_barge_command_context(
+        self, pcm: bytes, phrases: Sequence[str]
+    ) -> VerifiedWake | None:
+        if not pcm or not phrases:
+            return None
+        res = self._submit(
+            pcm, phrases, lookahead_sec=self.command_context_sec, mode="barge_command_context"
+        )
+        return res if isinstance(res, VerifiedWake) else None
+
+
 class VoskWakeVerifier:
     """Общая неизменяемая модель, отдельный unrestricted decoder на каждый вызов.
 

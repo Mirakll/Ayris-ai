@@ -334,6 +334,10 @@ def _audio_spec(settings: Settings) -> WorkerSpec:
             # Engine extras (e.g. model_path for the Vosk KWS fallback) ride along
             # verbatim; the audio worker feeds them into ModelSpec.options.
             "wake_options": dict(wake.options),
+            "shared_gigaam_verifier": (
+                settings.voice.stt.offline_engine == "gigaam"
+                and settings.voice.stt.active_mode != "online"
+            ),
             "music_model": settings.voice.stt.offline_model,
             "output_device": settings.voice.tts.output_device,
             "tts_volume": settings.voice.tts.volume,
@@ -612,19 +616,17 @@ def _always(settings: Settings) -> bool:
     return True
 
 
-def _never(settings: Settings) -> bool:
-    """Never planned as a process.
+def _tts_needed(settings: Settings) -> bool:
+    """Run Silero (PyTorch) in its own worker process so ``main`` stays torch-free.
 
-    Speech synthesis runs in the GUI process through the in-process
-    :func:`~ayris.audio.tts.app_router.active_tts_router`, which owns the local
-    and cloud slots itself. The TTS worker holds no client and nothing ever calls
-    its ``synthesize``/``synthesize_stream``/``load_voice``/``next_chunk``, so a
-    planned one would only start on every launch and sit idle, costing a process
-    and tens of megabytes. The type stays registered — the model manager and
-    onboarding treat ``"tts"`` as a *category of models*, not a running process.
+    Piper and cloud voices remain lightweight in-process providers.
     """
-    del settings
-    return False
+    from ayris.audio.tts.cloud_base import is_cloud_engine
+
+    tts = settings.voice.tts
+    return tts.engine == "silero" or (
+        is_cloud_engine(tts.engine) and tts.local_fallback_engine == "silero"
+    )
 
 
 WORKER_TYPES: Final[tuple[WorkerType, ...]] = (
@@ -649,10 +651,9 @@ WORKER_TYPES: Final[tuple[WorkerType, ...]] = (
         kind=WorkerKind.TTS,
         entrypoint=_ENTRYPOINTS[WorkerKind.TTS],
         build=_tts_spec,
-        # Synthesis happens in the GUI process (active_tts_router), so this worker
-        # would only idle. Never planned; see _never. is_preferred is left in
-        # place but is never consulted, since is_needed short-circuits first.
-        is_needed=_never,
+        # Silero (PyTorch) runs out-of-process so main never imports torch and
+        # idle unload reclaims ~700 MB; Piper/cloud stay in-process.
+        is_needed=_tts_needed,
         is_preferred=_tts_preferred,
     ),
     WorkerType(

@@ -165,13 +165,9 @@ class ObsidianBridgeSignals(QObject):
 
 def _collect_system_resources(window: Any = None) -> dict[str, Any]:
     """Gather real process tree, worker, and host system resource telemetry."""
-    import os
+    from ayris.utils.telemetry import collect_telemetry_with_tree, sample_process
 
-    import psutil
-
-    from ayris.utils.telemetry import collect_telemetry
-
-    snap = collect_telemetry()
+    snap, main_pid, main_mem_mb, main_cpu_pct, child_metrics = collect_telemetry_with_tree()
 
     settings = None
     if window is not None:
@@ -185,24 +181,6 @@ def _collect_system_resources(window: Any = None) -> dict[str, Any]:
             cfg_path = get_paths().config_file
             if cfg_path.exists():
                 settings = load_settings(cfg_path)[0]
-
-    main_pid = os.getpid()
-    main_mem_mb = 0
-    main_cpu_pct = 0.0
-    with contextlib.suppress(Exception):
-        p = psutil.Process(main_pid)
-        procs = [p]
-        with contextlib.suppress(Exception):
-            procs.extend(p.children(recursive=True))
-        total_rss = 0
-        total_cpu = 0.0
-        for proc in procs:
-            with contextlib.suppress(Exception):
-                total_rss += proc.memory_info().rss
-                total_cpu += proc.cpu_percent(None)
-        cores = psutil.cpu_count() or 1
-        main_mem_mb = int(total_rss / (1024 * 1024))
-        main_cpu_pct = round(min(100.0, total_cpu / cores), 1)
 
     cpu_suffix = f" · {main_cpu_pct:.0f}%" if main_cpu_pct > 0 else ""
     rows: list[dict[str, Any]] = [
@@ -231,14 +209,10 @@ def _collect_system_resources(window: Any = None) -> dict[str, Any]:
     def _sample_proc(pid: int | None) -> tuple[int, float]:
         if not pid:
             return 0, 0.0
-        try:
-            p = psutil.Process(pid)
-            cores = max(1, psutil.cpu_count() or 1)
-            mem = int(p.memory_info().rss / (1024 * 1024))
-            cpu = round(float(p.cpu_percent(None)) / cores, 1)
-            return mem, cpu
-        except Exception:
-            return 0, 0.0
+        cached = child_metrics.get(pid)
+        if cached is not None:
+            return cached
+        return sample_process(pid)
 
     # 1. Захват звука (audio)
     audio_w = worker_map.get("audio")
@@ -323,7 +297,15 @@ def _collect_system_resources(window: Any = None) -> dict[str, Any]:
     tts_engine = getattr(tts_mode, "engine", "piper") if tts_mode else "piper"
     tts_w = worker_map.get("tts")
 
-    if tts_engine in ("yandex", "elevenlabs"):
+    tts_is_cloud = False
+    try:
+        from ayris.audio.tts.cloud_base import is_cloud_engine
+
+        tts_is_cloud = is_cloud_engine(tts_engine)
+    except Exception:
+        tts_is_cloud = tts_engine in ("yandex", "elevenlabs", "google", "azure", "openai")
+
+    if tts_is_cloud:
         rows.append(
             {
                 "key": "tts",
@@ -375,7 +357,15 @@ def _collect_system_resources(window: Any = None) -> dict[str, Any]:
 
         is_cloud_llm = is_cloud_provider(ai_provider)
     except Exception:
-        is_cloud_llm = ai_provider in ("gemini", "openai", "yandex", "custom")
+        is_cloud_llm = ai_provider in (
+            "gemini",
+            "openai",
+            "yandex",
+            "custom",
+            "anthropic",
+            "openrouter",
+            "deepseek",
+        )
 
     if is_cloud_llm:
         rows.append(

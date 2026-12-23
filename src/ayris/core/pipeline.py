@@ -261,6 +261,31 @@ _BARGE_STT_MAX_GAIN: Final = 4.0
 _BARGE_STT_TARGET_RMS: Final = 0.04
 _BARGE_STT_MAX_PEAK: Final = 0.8
 
+#: Strictly conservative matcher for pure greetings/small-talk so agent mode
+#: does not send ~37 KB of tool schemas (~9 000 tokens) for «привет»/«как дела».
+_CASUAL_CHAT_RE: Final = re.compile(
+    r"^(?:"
+    r"привет(?:ик(?:и)?|ыки|ули|ы)?|хай|хеллоу|хей|здаров[ао]?|здорово|здравствуй(?:те)?|"
+    r"добр(?:ое утро|ый день|ый вечер|ой ночи)|спокойной ночи|сладких снов|"
+    r"как (?:дела|ты|жизнь|настроение|сама|оно|твои дела|прош[её]л (?:твой )?день)|"
+    r"что делаешь|чем занимаешься|кто ты|как тебя зовут|ты кто|ты тут|ты здесь|"
+    r"спасибо(?: большое)?|благодарю|сяб|спс|молодец|умничка|умница|"
+    r"класс(?:но)?|круто|супер|отлично|понятно|ясно|ок(?:ей)?|хорошо|ладно|"
+    r"пока|до встречи|до свидания|удачи|скучно|расскажи шутку|пошути|"
+    r"как сам[а]?|что нового|анекдот"
+    r")(?:[,\s]+(?:айрис|аирис|ирис|бро|подруга|милая|родная))?[\s!?.,…)]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_casual_chat(text: str) -> bool:
+    """Return True only for short, unambiguous greetings or small-talk."""
+    stripped = text.strip()
+    if not stripped or len(stripped) > 48:
+        return False
+    return _CASUAL_CHAT_RE.match(stripped) is not None
+
+
 #: How many finished traces DevTools can look back over. A trace is a few hundred
 #: bytes and the tab shows a table, not a log.
 MAX_TRACES: Final = 100
@@ -3479,6 +3504,9 @@ class Pipeline:
         trace = session.trace
         client = self._llm
         if not session.dry_run and self._agent_enabled():
+            if _is_casual_chat(session.text):
+                self._llm_casual_chat(session)
+                return
             self._run_agent(session)
             return
         cards = list(self._catalog()) if self._catalog is not None else []
@@ -3533,6 +3561,43 @@ class Pipeline:
         if self._gateway is None:
             return False
         return is_cloud_provider(settings.ai.provider) and self._llm.configured
+
+    def _llm_casual_chat(self, session: _Session) -> None:
+        """Answer pure greetings/small-talk without sending the full agent tool catalog."""
+        settings = self._settings
+        assert settings is not None
+        trace = session.trace
+        trace.intent = trace.intent or _SOURCE_LLM
+        trace.match_source = _SOURCE_LLM
+        messages = self._chat_prompt(session, settings)
+        with trace.stage(Stage.LLM):
+            try:
+                response = self._llm.complete(
+                    messages,
+                    (),
+                    temperature=settings.ai.temperature,
+                    max_tokens=settings.ai.max_tokens,
+                    cancel=lambda: session.cancelled,
+                )
+                self._check(session)
+                trace.mark("model_response")
+            except (LlmError, _Stop):
+                raise
+            except Exception as exc:
+                raise LlmError(f"llm request failed: {exc!r}") from exc
+        raw_answer = response.text.strip()
+        answer = command_answer(session.text, AgentOutcome(raw_answer, (), "answered"))
+        if not answer:
+            self._fail(session, NOT_MATCHED_MESSAGE, outcome=ExecutionResult.UNMATCHED)
+            raise _Stop(ExecutionResult.UNMATCHED)
+        rejected_claim = answer != raw_answer
+        outcome = ExecutionResult.ERROR if rejected_claim else ExecutionResult.OK
+        if rejected_claim:
+            trace.error = "model claimed an action without a tool call"
+        self._respond(session, answer, failed=rejected_claim)
+        self._remember(session, answer)
+        self._done(session, outcome)
+        raise _Stop(outcome)
 
     def _run_agent(self, session: _Session) -> None:
         """Agent turn: the model drives built-in actions over several steps.

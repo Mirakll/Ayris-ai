@@ -868,12 +868,11 @@ class TestRegistry:
         assert stt.autostart is False
         assert "экономии" in stt.reason
 
-    def test_tts_is_never_planned_because_synthesis_is_in_process(self):
-        """Speech synthesis runs in the GUI process through the in-process
-        TtsRouter, so no TTS worker is ever planned — not for a local engine, not
-        for a cloud one, and not in either eco state. The «tts» type stays
-        registered as a model category; it is just never a running process."""
-        for engine in ("piper", "silero", "yandex"):
+    def test_tts_is_only_planned_for_silero_out_of_process(self):
+        """Piper and cloud voices run in-process without a TTS worker; Silero
+        (PyTorch) runs in ``tts_worker`` so the GUI process never imports torch
+        and idle unload reclaims ~700 MB."""
+        for engine in ("piper", "yandex"):
             for eco in (False, True):
                 plan = plan_workers(
                     settings_with(
@@ -887,8 +886,18 @@ class TestRegistry:
                 assert plan.by_kind(WorkerKind.TTS) is None, (engine, eco)
                 names = [planned.spec.name for planned in plan]
                 assert "tts" not in names, (engine, eco)
-        # The worker type is still registered — the model manager and onboarding
-        # treat «tts» as a category of models, not a process to start.
+        for eco in (False, True):
+            plan = plan_workers(
+                settings_with(
+                    {
+                        "performance": {"eco_mode": eco},
+                        "voice": {"tts": {"engine": "silero"}},
+                    }
+                ),
+                include_unavailable=True,
+            )
+            tts = plan.by_kind(WorkerKind.TTS)
+            assert tts is not None and tts.needed is True, eco
         assert worker_type(WorkerKind.TTS) is not None
 
     def test_no_llm_worker_when_nothing_asks_a_model(self):

@@ -1210,7 +1210,7 @@
   // Цикл с ограничением FPS + заморозка
   let last = performance.now();
   let rafId = null;
-  let targetFps = 0;      // 0 = без ограничения
+  let targetFps = 0;      // 0 = без ограничения (плавные 60+ FPS как в оригинале)
   let animations = true;
 
   function frame(now) {

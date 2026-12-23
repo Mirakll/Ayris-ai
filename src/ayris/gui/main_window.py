@@ -37,6 +37,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QCloseEvent,
     QGuiApplication,
+    QHideEvent,
     QKeyEvent,
     QMouseEvent,
     QMoveEvent,
@@ -356,6 +357,7 @@ class MainWindow(QMainWindow):
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.setInterval(2000)
         self._telemetry_timer.timeout.connect(self._update_telemetry)
+        self._ym_listener_attached = False
 
         self.setWindowTitle(__app_name__)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
@@ -613,6 +615,9 @@ class MainWindow(QMainWindow):
         self._state_timer.stop()
         if hasattr(self, "_telemetry_timer"):
             self._telemetry_timer.stop()
+        obsidian_shutdown = getattr(self._obsidian_view, "shutdown", None)
+        if callable(obsidian_shutdown):
+            obsidian_shutdown()
         for page in self._pages.values():
             page.flush_pending()
         self._save_window_state()
@@ -650,6 +655,15 @@ class MainWindow(QMainWindow):
             self.set_fullscreen(True)
         if self._use_modern:
             self._apply_dwm_corners()
+        if self._obsidian_view is not None and not self.isMinimized():
+            if not self._telemetry_timer.isActive():
+                self._telemetry_timer.start()
+            self._update_telemetry()
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        if hasattr(self, "_telemetry_timer") and self._telemetry_timer.isActive():
+            self._telemetry_timer.stop()
+        super().hideEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -665,7 +679,15 @@ class MainWindow(QMainWindow):
             )
             self._resize_frame.setVisible(not (state & non_windowed))
             if state & Qt.WindowState.WindowMinimized:
+                if hasattr(self, "_telemetry_timer") and self._telemetry_timer.isActive():
+                    self._telemetry_timer.stop()
                 return
+            if (
+                self._obsidian_view is not None
+                and self.isVisible()
+                and not self._telemetry_timer.isActive()
+            ):
+                self._telemetry_timer.start()
             is_fullscreen = bool(state & Qt.WindowState.WindowFullScreen)
             if is_fullscreen != self._fullscreen:
                 self._apply_fullscreen_chrome(is_fullscreen)
@@ -756,14 +778,9 @@ class MainWindow(QMainWindow):
                 )
                 self._container.addWidget(self._obsidian_view)
                 self._container.setCurrentWidget(self._obsidian_view)
-                self._telemetry_timer.start()
-                self._update_telemetry()
-                try:
-                    from ayris.actions.media.ym_player import get_ym_player
-
-                    get_ym_player().add_listener(self._on_ym_status_update)
-                except Exception:
-                    pass
+                if self.isVisible() and not self.isMinimized():
+                    self._telemetry_timer.start()
+                    self._update_telemetry()
             except Exception:
                 _log.exception(
                     "Не удалось запустить ObsidianView, используется классический интерфейс"
@@ -1218,7 +1235,7 @@ class MainWindow(QMainWindow):
             )
 
     def _update_telemetry(self) -> None:
-        if self._obsidian_view is None:
+        if self._obsidian_view is None or not self.isVisible() or self.isMinimized():
             return
         try:
             from ayris.utils.telemetry import collect_telemetry
@@ -1235,21 +1252,25 @@ class MainWindow(QMainWindow):
             )
 
             try:
-                from ayris.actions.media.ym_player import get_ym_player
-
-                ym = get_ym_player()
-                if ym.has_current_track:
-                    st = ym.get_status()
-                    self._obsidian_view.set_media(
-                        title=st["title"],
-                        artist=st["artist"],
-                        pos_s=float(st["position_s"]),
-                        dur_s=float(st["duration_s"]),
-                        playing=bool(st["playing"]),
-                        has_media=bool(st["has_media"]),
-                        cover_url=str(st.get("cover_url", "")),
-                    )
-                    return
+                ym_mod = sys.modules.get("ayris.actions.media.ym_player")
+                if ym_mod is not None:
+                    ym = ym_mod.peek_ym_player()
+                    if ym is not None:
+                        if not self._ym_listener_attached:
+                            ym.add_listener(self._on_ym_status_update)
+                            self._ym_listener_attached = True
+                        if ym.has_current_track:
+                            st = ym.get_status()
+                            self._obsidian_view.set_media(
+                                title=st["title"],
+                                artist=st["artist"],
+                                pos_s=float(st["position_s"]),
+                                dur_s=float(st["duration_s"]),
+                                playing=bool(st["playing"]),
+                                has_media=bool(st["has_media"]),
+                                cover_url=str(st.get("cover_url", "")),
+                            )
+                            return
             except Exception:
                 pass
 

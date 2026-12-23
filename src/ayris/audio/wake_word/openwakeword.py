@@ -128,6 +128,19 @@ class OpenWakeWordEngine(WakeWordEngine):
                 _np.ulong = int  # type: ignore[attr-defined]
         except ImportError:
             pass
+        import importlib.util
+        import sys
+        import types
+
+        # openwakeword/__init__.py eagerly imports custom_verifier_model (which
+        # drags in 140 MB of scipy + sklearn only for offline verifier training).
+        # Stub that unused submodule when scipy/sklearn are absent or unbundled.
+        if "openwakeword.custom_verifier_model" not in sys.modules and (
+            importlib.util.find_spec("scipy") is None or importlib.util.find_spec("sklearn") is None
+        ):
+            stub = types.ModuleType("openwakeword.custom_verifier_model")
+            stub.train_custom_verifier = None  # type: ignore[attr-defined]
+            sys.modules["openwakeword.custom_verifier_model"] = stub
         module = self._import("openwakeword.model")
         self._numpy = self._import("numpy")
 

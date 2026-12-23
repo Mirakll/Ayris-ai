@@ -48,6 +48,7 @@ means recognition is slower than speech, and the user is going to notice.
 
 from __future__ import annotations
 
+import base64
 import gc
 import threading
 from dataclasses import replace
@@ -289,6 +290,50 @@ class SttWorker(Worker):
 
         self._record(result, elapsed_ms, request_id)
         return result.to_params()
+
+    @method()
+    def verify_wake(self, params: JsonObject) -> JsonObject:
+        """Verify a wake-word candidate using the already-loaded GigaAM engine."""
+        from ayris.audio.wake_word.verification import GigaAmWakeVerifier
+
+        pcm_b64 = str(params.get("pcm_b64", ""))
+        raw_phrases = params.get("phrases")
+        phrases = [str(p) for p in raw_phrases] if isinstance(raw_phrases, list) else []
+        if not pcm_b64 or not phrases:
+            return {"verified": False}
+        try:
+            pcm = base64.b64decode(pcm_b64.encode("ascii"))
+        except Exception:
+            return {"verified": False}
+        mode = str(params.get("mode", "window"))
+        lookahead_sec = _as_float(params.get("lookahead_sec"), GigaAmWakeVerifier.lookahead_sec)
+        engine_name = str(params.get("engine", "")) or self._configured_engine()
+        if engine_name != "gigaam":
+            return {"verified": False}
+        self.context.check_cancelled()
+        engine = self._ensure_loaded(
+            engine_name,
+            str(params.get("model", "")) or self._configured_model(),
+        )
+        self.context.check_cancelled()
+        with self._lock:
+            verifier = GigaAmWakeVerifier(engine)
+            if mode == "barge_command_context":
+                confirmed = verifier.verify_barge_command_context(pcm, phrases)
+            elif mode == "command_context":
+                confirmed = verifier.verify_command_context(pcm, phrases)
+            else:
+                confirmed = verifier.verify_window(pcm, phrases, lookahead_sec=lookahead_sec)
+            self._last_used = monotonic()
+        if confirmed is None:
+            return {"verified": False}
+        return {
+            "verified": True,
+            "phrase": confirmed.phrase,
+            "confidence": confirmed.confidence,
+            "start": confirmed.start,
+            "end": confirmed.end,
+        }
 
     def _transcribe_cloud(self, audio: AudioBuffer) -> TranscriptResult:
         provider = str(self.params.get("online_provider") or "yandex")

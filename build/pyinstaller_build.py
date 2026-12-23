@@ -51,8 +51,6 @@ COLLECT_ALL_PACKAGES: tuple[str, ...] = (
     "piper",
     "llama_cpp",
     "torch",
-    "scipy",
-    "sklearn",
     "yandex_music",
     "winrt",
     "tzdata",
@@ -131,6 +129,8 @@ EXCLUDE_MODULES: tuple[str, ...] = (
     "paddle",
     "paddleocr",
     "matplotlib",
+    "scipy",
+    "sklearn",
 )
 
 
@@ -343,6 +343,11 @@ def prune_dist(dist_dir: Path) -> int:
     for rel_dir in (
         "torch/include",
         "torch/testing",
+        "torch/_inductor",
+        "torch/_dynamo",
+        "torch/distributed",
+        "torch/onnx",
+        "torch/ao",
         "PySide6/metatypes",
         "PySide6/typesystems",
         "PySide6/glue",
@@ -374,6 +379,15 @@ def prune_dist(dist_dir: Path) -> int:
             "shiboken6.exe",
         ):
             _drop_path(pyside / exe_name)
+        # Keep the 6 minimal QML/Quick DLLs required by Qt6WebEngineCore/Widgets.
+        _webengine_keep = {
+            "Qt6Qml.dll",
+            "Qt6QmlMeta.dll",
+            "Qt6QmlModels.dll",
+            "Qt6QmlWorkerScript.dll",
+            "Qt6Quick.dll",
+            "Qt6QuickWidgets.dll",
+        }
         for pattern in (
             "Qt6Designer*",
             "QtDesigner*",
@@ -381,6 +395,12 @@ def prune_dist(dist_dir: Path) -> int:
             "Qt3D*",
             "Qt6Quick3D*",
             "QtQuick3D*",
+            "Qt6Quick*",
+            "QtQuick*",
+            "Qt6Qml*",
+            "QtQml*",
+            "Qt6Pdf*",
+            "QtPdf*",
             "Qt6Charts*",
             "QtCharts*",
             "Qt6DataVisualization*",
@@ -389,6 +409,8 @@ def prune_dist(dist_dir: Path) -> int:
             "QtGraphs*",
         ):
             for item in pyside.glob(pattern):
+                if item.name in _webengine_keep:
+                    continue
                 _drop_path(item)
 
         # Keep only Russian and English translations/WebEngine locales

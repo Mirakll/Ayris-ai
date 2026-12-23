@@ -26,8 +26,10 @@ _log = logging.getLogger(__name__)
 _SMOKE_SCRIPT = """
 (() => {
   if (!window.ayrisAPI || !window.setHomeHero) return 'waiting for Obsidian';
-  const icosa = document.querySelector('#hero-icosa iframe');
-  if (typeof icosa?.contentWindow?.setMode !== 'function') return 'waiting for icosahedron';
+  if (typeof window._icosaAPI?.setMode !== 'function') {
+    const icosa = document.querySelector('#hero-icosa iframe');
+    if (typeof icosa?.contentWindow?.setMode !== 'function') return 'waiting for icosahedron';
+  }
   window.setHomeHero('sphere');
   const sphere = document.querySelector('#hero-sphere iframe');
   if (typeof sphere?.contentWindow?.setMode !== 'function') return 'waiting for sphere';
@@ -377,10 +379,28 @@ class ObsidianView(QWidget):
         elif action == "close":
             self._window.close()
         elif action == "exit":
+            shutdown = getattr(self, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
             self._window.exit()
             QCoreApplication.quit()
         elif action == "start-drag" and not self._window.isFullScreen():
             self._window._start_system_move()
+
+    def shutdown(self) -> None:
+        """Stop WebEngine renderer/page cleanly before quitting so no orphans remain."""
+        if getattr(self, "_shutting_down", False):
+            return
+        self._shutting_down = True
+        self._ready = False
+        with contextlib.suppress(Exception):
+            self._view.stop()
+        with contextlib.suppress(Exception):
+            self._view.setUrl(QUrl("about:blank"))
+        with contextlib.suppress(Exception):
+            self._page.deleteLater()
+        with contextlib.suppress(Exception):
+            self._view.deleteLater()
 
     # -- Public API called by MainWindow ------------------------------------
 

@@ -10,10 +10,10 @@ Unicode true
   !define APP_NAME "Ayris"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.1"
+  !define APP_VERSION "0.1.2"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.1.0"
+  !define PRODUCT_VERSION "0.1.2.0"
 !endif
 !ifndef COMPANY
   !define COMPANY "Ayris contributors"
