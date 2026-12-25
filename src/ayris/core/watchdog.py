@@ -24,6 +24,7 @@ Supervisor воркеров (:class:`ayris.workers.manager.WorkerManager`) ст�
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import json
 import logging
 import os
@@ -292,6 +293,19 @@ def _request_qt_shutdown(qapp: QApplication, grace: float) -> None:
         qapp.quit()
 
 
+def _dump_hang_traceback(paths: AppPaths, reason: str) -> None:
+    """Dump all Python thread tracebacks when the GUI loop stalls."""
+    try:
+        target = paths.logs_dir / "hang_traceback.log"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} | {reason} ===\n")
+            faulthandler.dump_traceback(file=fh, all_threads=True)
+            fh.flush()
+    except Exception:
+        _log.exception("watchdog: не удалось сохранить traceback зависания")
+
+
 def install_watchdog(
     app: AyrisApp,
     manager: WorkerManager,
@@ -309,8 +323,14 @@ def install_watchdog(
     """
     from ayris.core.app import Component, LifecycleStage
 
+    dumped_for_stall = False
+
     def on_recover(verdict: WatchdogVerdict) -> None:
+        nonlocal dumped_for_stall
         if verdict.subsystem in ("", "gui"):
+            if verdict.subsystem == "gui" and not dumped_for_stall:
+                dumped_for_stall = True
+                _dump_hang_traceback(app.paths, verdict.reason)
             # Зависший из другого потока цикл интерфейса не расшевелить — это
             # забота пути завершения, а не мягкого восстановления.
             return
@@ -318,6 +338,7 @@ def install_watchdog(
             manager.restart(verdict.subsystem, reason="watchdog: подвис")
 
     def on_shutdown(verdict: WatchdogVerdict) -> None:
+        _dump_hang_traceback(app.paths, verdict.reason)
         record_shutdown_reason(app.paths, verdict.reason)
         if request_shutdown is not None:
             request_shutdown(verdict)

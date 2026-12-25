@@ -293,7 +293,27 @@ def _win_function(library: str, function: str) -> Any | None:
 
 
 def _window_title(handle: int) -> str:
-    """Title of a window, or ``""`` when it has none or cannot be read."""
+    """Title of a window, or ``""`` when it has none or cannot be read.
+
+    Uses ``SendMessageTimeoutW`` instead of ``GetWindowTextW`` so probing a
+    foreground window belonging to the Qt UI thread (or a hung external app)
+    can never deadlock against a lock the UI thread is waiting on.
+    """
+    send_timeout = _win_function("user32", "SendMessageTimeoutW")
+    if send_timeout is not None:
+        buf_len = 512
+        buffer = ctypes.create_unicode_buffer(buf_len)
+        result = ctypes.c_size_t(0)
+        ok = send_timeout(
+            ctypes.c_void_p(handle),
+            _WM_GETTEXT,
+            ctypes.c_size_t(buf_len),
+            buffer,
+            _SMTO_ABORTIFHUNG,
+            50,
+            ctypes.byref(result),
+        )
+        return str(buffer.value) if ok else ""
     get_length = _win_function("user32", "GetWindowTextLengthW")
     get_text = _win_function("user32", "GetWindowTextW")
     if get_length is None or get_text is None:
@@ -347,6 +367,8 @@ def _process_name(pid: int) -> str:
 #: ``PROCESS_QUERY_LIMITED_INFORMATION`` — the least right that answers the name.
 _PROCESS_QUERY_LIMITED_INFORMATION: Final = 0x1000
 _MAX_PATH: Final = 260
+_WM_GETTEXT: Final = 0x000D
+_SMTO_ABORTIFHUNG: Final = 0x0002
 
 
 def _probe_active_window() -> WindowInfo | None:
@@ -911,9 +933,11 @@ class DialogContext:
         timer on, an expiry that nobody looks at has no consequences, and doing
         it on read means a snapshot can be trusted without a second age check.
         """
+        # Probe the foreground window outside ``_lock`` so WinAPI never runs
+        # while the Qt thread could be waiting on ``cancel()``.
+        window = self._window()
         with self._lock:
             now = self._now()
-            window = self._window()
             identity = window.identity if window is not None else None
             if identity != self._window_identity:
                 self._objects = tuple(

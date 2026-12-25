@@ -199,6 +199,9 @@ class ObsidianView(QWidget):
         signals.pick_color_requested.connect(self._window._on_pick_color)
         signals.pick_gguf_requested.connect(self._window._on_pick_gguf)
         signals.pick_folder_requested.connect(self._window._on_pick_folder)
+        signals.import_profile_requested.connect(self._window._on_import_profile)
+        signals.export_profile_requested.connect(self._window._on_export_profile)
+        signals.clear_chat_requested.connect(self.clear_chat)
 
         self._view.loadStarted.connect(self._on_load_started)
         self._view.loadFinished.connect(self._on_load_finished)
@@ -508,6 +511,12 @@ class ObsidianView(QWidget):
             }
         )
         self._run_js(f"window.ayrisAPI && window.ayrisAPI.setMedia({payload});")
+
+    def set_window_paused(self, paused: bool) -> None:
+        flag = "true" if paused else "false"
+        self._run_js(
+            f"if (typeof window._setWindowPaused === 'function') window._setWindowPaused({flag});"
+        )
 
     def set_level(
         self,

@@ -66,6 +66,7 @@ from ayris.audio.capture import (
     CaptureState,
     Resampler,
     apply_gain,
+    pcm_level,
 )
 from ayris.audio.denoise import DenoiseMode, DenoiseSettings, DenoiseStream
 from ayris.audio.devices import AudioBackend, AudioDevice, DeviceChange, SoundDeviceBackend
@@ -139,6 +140,10 @@ _MAX_CACHED_SEGMENTS: Final = 32
 _MAX_CACHED_AUDIO_SEC: Final = 130
 _MAX_PENDING_WAKE_VERIFICATIONS: Final = 1
 _BARGE_OPENWAKEWORD_GAIN: Final = 32.0
+_SHORTCUT_TARGET_RMS: Final = 0.08
+_SHORTCUT_MIN_RMS: Final = 0.002
+_SHORTCUT_MAX_GAIN: Final = 4.0
+_SHORTCUT_AEC_MAX_GAIN: Final = 8.0
 _WAKE_TEST_LEASE_SEC: Final = 8.0
 
 
@@ -197,6 +202,7 @@ class AudioWorker(Worker):
         self._music: WakeWordDetector | None = None
         # Last contiguous shortcut frame: position, AEC route, drops and errors.
         self._shortcut_input: tuple[int, int | None, int, int] | None = None
+        self._shortcut_gain = 1.0
         self._wake_verifier: WakeVerifier | None = None
         self._wake_fallback_verifier: WakeVerifier | None = None
         self._wake_jobs: deque[_WakeVerification] = deque()
@@ -1124,6 +1130,7 @@ class AudioWorker(Worker):
 
     def _reset_shortcuts_locked(self) -> None:
         self._shortcut_input = None
+        self._shortcut_gain = 1.0
         if self._music is not None:
             self._music.reset()
 
@@ -1156,7 +1163,28 @@ class AudioWorker(Worker):
         if previous is not None and previous != (first, route, stats.dropped, stats.errors):
             detector.reset()
         self._shortcut_input = (first + len(pcm) // 2, route, stats.dropped, stats.errors)
-        detector.push(pcm)
+        detector.push(self._boost_shortcut_pcm(pcm, after_aec=self._tts_active))
+
+    def _boost_shortcut_pcm(self, pcm: bytes, *, after_aec: bool) -> bytes:
+        """Apply speech-gated soft-limited AGC to the Vosk shortcut stream.
+
+        Lifts quiet far-field speech (music commands and «стоп») into Vosk's
+        preferred loudness range without clipping close-up speech or amplifying
+        room silence.  Leaves the raw capture, wake-word and STT buffers intact.
+        """
+        level = pcm_level(pcm)
+        max_gain = _SHORTCUT_AEC_MAX_GAIN if after_aec else _SHORTCUT_MAX_GAIN
+        if level.rms < _SHORTCUT_MIN_RMS:
+            desired = 1.0
+        else:
+            desired = min(max_gain, max(1.0, _SHORTCUT_TARGET_RMS / level.rms))
+        current = self._shortcut_gain
+        coeff = 0.35 if desired < current else 0.08
+        gain = current + (desired - current) * coeff
+        self._shortcut_gain = gain
+        if abs(gain - 1.0) < 0.05:
+            return pcm
+        return apply_gain(pcm, gain, limiter=True)
 
     def _on_music(self, detection: WakeDetection, *, revision: int | None = None) -> None:
         with self._detect_lock:
@@ -1669,9 +1697,10 @@ class AudioWorker(Worker):
                         get_paths().stt_models_dir,
                     )
                     return
-                from ayris.core.paths import native_path, native_path_problem
+                from ayris.core.paths import ensure_native_dir, native_path_problem
 
-                if native_path(model) is None:
+                opened_model = ensure_native_dir(model)
+                if opened_model is None:
                     err = native_path_problem(model, what="модель распознавания")
                     fatal_music_error = True
                     with self._detect_lock:
@@ -1683,6 +1712,12 @@ class AudioWorker(Worker):
                         err,
                     )
                     return
+                if opened_model != str(model):
+                    self.log.info(
+                        "Vosk: используется ASCII-ссылка %s для %s",
+                        opened_model,
+                        model,
+                    )
                 engine = VoskMusicEngine()
                 detector = WakeWordDetector(
                     WakeWordSettings(
@@ -1692,7 +1727,7 @@ class AudioWorker(Worker):
                             WakePhrase(text=p, sensitivity=0.5) for p in sorted(MUSIC_PHRASES)
                         ),
                         source_rate=int(_as_float(params.get("sample_rate"), TARGET_SAMPLE_RATE)),
-                        options={"model_path": str(model)},
+                        options={"model_path": opened_model},
                     ),
                     callbacks=WakeWordCallbacks(
                         on_detected=lambda detection: self._on_music(detection, revision=revision),

@@ -1402,6 +1402,7 @@ class Pipeline:
                 self._music_active
                 and self._session is not None
                 and self._session.trace.source == SOURCE_FOLLOWUP
+                and self.state is PipelineState.LISTENING
             ):
                 self._cancel_locked(reason="music started", publish=False)
             self._sync_input_locked()
@@ -2015,6 +2016,8 @@ class Pipeline:
         self._start_transcription(session)
 
     def _on_voice_stop(self, event: VoiceStopDetected) -> None:
+        pending_job: Callable[[], None] | None = None
+        publish_cancel = False
         with self._lock:
             if (
                 not self._subscriptions
@@ -2024,73 +2027,87 @@ class Pipeline:
                 or not 0.8 <= event.confidence <= 1.0
             ):
                 return
-            pause_music = self._music_playing and not self._interruptible_work_locked()
-            self._stop_voice_locked()
+            pause_music = self._music_playing
+            self._stop_voice_locked(publish=False)
+            publish_cancel = True
             if pause_music:
-                self._bus.publish(
+                pending_job = self._prepare_music_shortcut_locked(
                     MusicCommandDetected(
                         phrase=STOP_WORD,
                         confidence=event.confidence,
                         generation=self._music_generation,
-                    )
+                    ),
+                    ignore_acoustic_block=True,
                 )
+        if publish_cancel:
+            self._bus.publish(CancelRequested(reason=VOICE_STOP_REASON, scope=RequestScope()))
+        if pending_job is not None:
+            pending_job()
 
-    def _stop_voice_locked(self) -> None:
+    def _stop_voice_locked(self, *, publish: bool = True) -> None:
         generation = self._music_generation
         self._speech_active = False
         self._speech_start_event = None
         self._speech_tainted = False
         self._cancel_locked(reason=VOICE_STOP_REASON, publish=False)
         self._sync_input_locked(force=generation == self._music_generation)
-        self._bus.publish(CancelRequested(reason=VOICE_STOP_REASON, scope=RequestScope()))
+        if publish:
+            self._bus.publish(CancelRequested(reason=VOICE_STOP_REASON, scope=RequestScope()))
 
     def _on_music_command(self, event: MusicCommandDetected) -> None:
         """Execute one verified shortcut, without STT, TTS or follow-up listening."""
         with self._lock:
-            if self._state is not None and not self._state.mic_enabled:
-                return
-            reason = ""
-            if not self._music_active:
-                reason = "inactive"
-            elif self._session is not None:
-                reason = "dialogue"
-            elif self._music_busy:
-                reason = "busy"
-            elif self._acoustic_blocked():
-                reason = "own_audio"
-            elif not 0.8 <= event.confidence <= 1.0:
-                reason = "confidence"
-            elif event.generation != self._music_generation:
-                reason = "stale"
-            if reason:
-                _log.info(
-                    "music_command: rejected phrase=%r score=%.4f generation=%d reason=%s",
-                    event.phrase,
-                    event.confidence,
-                    event.generation,
-                    reason,
-                )
-                return
-            self._music_busy = True
-            if self._latest_trace is not None:
-                self._latest_trace.lifetime.cancel()
-            self._request_generation += 1
-            trace = PipelineTrace(
-                session_id=uuid.uuid4().hex[:12],
-                source="music_shortcut",
-                request_generation=self._request_generation,
-            )
-            self._latest_trace = trace
-            trace.mark("music_command_detected", at_ns=event.monotonic_ns, lane="audio")
-            trace.mark("action_enqueued", attempt=1)
-            self._measurement_traces.append(trace)
-            del self._measurement_traces[:-MAX_TRACES]
+            job = self._prepare_music_shortcut_locked(event, ignore_acoustic_block=False)
+        if job is not None:
+            job()
+
+    def _prepare_music_shortcut_locked(
+        self, event: MusicCommandDetected, *, ignore_acoustic_block: bool
+    ) -> Callable[[], None] | None:
+        if self._state is not None and not self._state.mic_enabled:
+            return None
+        reason = ""
+        if not self._music_active:
+            reason = "inactive"
+        elif self._session is not None:
+            reason = "dialogue"
+        elif self._music_busy:
+            reason = "busy"
+        elif not ignore_acoustic_block and self._acoustic_blocked():
+            reason = "own_audio"
+        elif not 0.8 <= event.confidence <= 1.0:
+            reason = "confidence"
+        elif event.generation != self._music_generation:
+            reason = "stale"
+        if reason:
             _log.info(
-                "music_command: accepted phrase=%r score=%.4f generation=%d",
+                "music_command: rejected phrase=%r score=%.4f generation=%d reason=%s",
                 event.phrase,
                 event.confidence,
                 event.generation,
+                reason,
             )
+            return None
+        self._music_busy = True
+        if self._latest_trace is not None:
+            self._latest_trace.lifetime.cancel()
+        self._request_generation += 1
+        trace = PipelineTrace(
+            session_id=uuid.uuid4().hex[:12],
+            source="music_shortcut",
+            request_generation=self._request_generation,
+        )
+        self._latest_trace = trace
+        trace.mark("music_command_detected", at_ns=event.monotonic_ns, lane="audio")
+        trace.mark("action_enqueued", attempt=1)
+        self._measurement_traces.append(trace)
+        del self._measurement_traces[:-MAX_TRACES]
+        _log.info(
+            "music_command: accepted phrase=%r score=%.4f generation=%d",
+            event.phrase,
+            event.confidence,
+            event.generation,
+        )
 
         def run() -> None:
             try:
@@ -2099,7 +2116,7 @@ class Pipeline:
                         self._session is not None
                         or not self._music_active
                         or trace.lifetime.cancelled
-                        or self._acoustic_blocked()
+                        or (not ignore_acoustic_block and self._acoustic_blocked())
                         or event.generation != self._music_generation
                     ):
                         _log.info(
@@ -2133,14 +2150,17 @@ class Pipeline:
                 with self._lock:
                     self._music_busy = False
 
-        try:
-            self._runner(run)
-        except Exception:
-            trace.outcome = ExecutionResult.ERROR
-            trace.finish()
-            with self._lock:
-                self._music_busy = False
-            raise
+        def launch() -> None:
+            try:
+                self._runner(run)
+            except Exception:
+                trace.outcome = ExecutionResult.ERROR
+                trace.finish()
+                with self._lock:
+                    self._music_busy = False
+                raise
+
+        return launch
 
     def _run_music_shortcut(self, event: MusicCommandDetected, trace: PipelineTrace) -> ActionReply:
         """Фоновая команда тоже проверяет цель и проходит общий реестр."""
@@ -2162,7 +2182,7 @@ class Pipeline:
             found = fast.match(event.phrase) if fast is not None else None
             if fast is None or found is None:
                 return ActionReply(ok=False, spoken="Не вижу подходящего плеера.")
-            plan = fast.plan(found, snapshot, trace.session_id)
+            plan = fast.plan(found, snapshot, trace.session_id, music_active=self._music_active)
             if not plan.action or plan.pending is not None or plan.target is None:
                 return ActionReply(ok=False, spoken="Назови плеер в обращении к Айрис.")
             name, params, target = plan.action, plan.params, plan.target
@@ -2749,8 +2769,23 @@ class Pipeline:
         }:
             # Обращение уже подтверждено worker. «Пауза» намеренно проходит
             # обычный разбор новой команды и может управлять музыкой.
+            stop_all = normalize(session.text).text == STOP_WORD
             trace.intent = "speech.stop"
             self._done(session, ExecutionResult.OK)
+            if stop_all:
+                pending_job: Callable[[], None] | None = None
+                with self._lock:
+                    if self._music_playing:
+                        pending_job = self._prepare_music_shortcut_locked(
+                            MusicCommandDetected(
+                                phrase=STOP_WORD,
+                                confidence=1.0,
+                                generation=self._music_generation,
+                            ),
+                            ignore_acoustic_block=True,
+                        )
+                if pending_job is not None:
+                    pending_job()
             raise _Stop(ExecutionResult.OK)
         if not session.text and session.from_text:
             self._respond(session, "Я здесь, слушаю.")
@@ -2797,10 +2832,24 @@ class Pipeline:
         self._ask_llm(session)
 
     def _cancel_transcribed_stop(self, session: _Session) -> Never:
+        pending_job: Callable[[], None] | None = None
         with self._lock:
             self._check(session)
             session.trace.intent = "speech.stop"
-            self._stop_voice_locked()
+            pause_music = self._music_playing
+            self._stop_voice_locked(publish=False)
+            if pause_music:
+                pending_job = self._prepare_music_shortcut_locked(
+                    MusicCommandDetected(
+                        phrase=STOP_WORD,
+                        confidence=1.0,
+                        generation=self._music_generation,
+                    ),
+                    ignore_acoustic_block=True,
+                )
+        self._bus.publish(CancelRequested(reason=VOICE_STOP_REASON, scope=RequestScope()))
+        if pending_job is not None:
+            pending_job()
         raise _Stop(ExecutionResult.CANCELLED)
 
     def _plan(self, session: _Session) -> _Plan:
@@ -2862,7 +2911,8 @@ class Pipeline:
             if found is not None:
                 snapshot = context.snapshot() if context is not None else ContextSnapshot()
                 return self._accept_fast_plan(
-                    session, fast.plan(found, snapshot, session.session_id)
+                    session,
+                    fast.plan(found, snapshot, session.session_id, music_active=self._music_active),
                 )
         return _Plan(
             speak="Не вижу воспроизведения, которое можно остановить.",

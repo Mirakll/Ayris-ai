@@ -19,6 +19,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from PySide6.QtCore import (
@@ -450,6 +451,8 @@ class MainWindow(QMainWindow):
         is_speech: bool = False,
         vad_db: float | None = None,
     ) -> None:
+        if not self.isVisible() or self.isMinimized():
+            return
         rms = max(0.0, min(1.0, level))
         self._showcase.set_level(rms)
         if self._obsidian_view is not None:
@@ -656,11 +659,14 @@ class MainWindow(QMainWindow):
         if self._use_modern:
             self._apply_dwm_corners()
         if self._obsidian_view is not None and not self.isMinimized():
+            self._obsidian_view.set_window_paused(False)
             if not self._telemetry_timer.isActive():
                 self._telemetry_timer.start()
             self._update_telemetry()
 
     def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        if self._obsidian_view is not None:
+            self._obsidian_view.set_window_paused(True)
         if hasattr(self, "_telemetry_timer") and self._telemetry_timer.isActive():
             self._telemetry_timer.stop()
         super().hideEvent(event)
@@ -679,15 +685,15 @@ class MainWindow(QMainWindow):
             )
             self._resize_frame.setVisible(not (state & non_windowed))
             if state & Qt.WindowState.WindowMinimized:
+                if self._obsidian_view is not None:
+                    self._obsidian_view.set_window_paused(True)
                 if hasattr(self, "_telemetry_timer") and self._telemetry_timer.isActive():
                     self._telemetry_timer.stop()
                 return
-            if (
-                self._obsidian_view is not None
-                and self.isVisible()
-                and not self._telemetry_timer.isActive()
-            ):
-                self._telemetry_timer.start()
+            if self._obsidian_view is not None and self.isVisible():
+                self._obsidian_view.set_window_paused(False)
+                if not self._telemetry_timer.isActive():
+                    self._telemetry_timer.start()
             is_fullscreen = bool(state & Qt.WindowState.WindowFullScreen)
             if is_fullscreen != self._fullscreen:
                 self._apply_fullscreen_chrome(is_fullscreen)
@@ -1192,7 +1198,67 @@ class MainWindow(QMainWindow):
             self._manager.apply({"ai.model_path": str(p), "ai.model": p.name})
 
     def _on_pick_folder(self, target: str) -> None:
-        from PySide6.QtWidgets import QFileDialog
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        if target in ("root", "models"):
+            pm = getattr(self, "_profile_manager", None)
+            if pm is None:
+                return
+            from ayris.core.paths import APP_DIR_NAME, native_path, native_path_problem
+
+            current = pm.paths.root
+            dlg_title = (
+                "Выберите папку для данных и моделей Ayris"
+                if target == "models"
+                else "Выберите папку для данных Ayris"
+            )
+            chosen = QFileDialog.getExistingDirectory(self, dlg_title, str(current.parent))
+            if not chosen:
+                return
+            dest = (Path(chosen).expanduser() / APP_DIR_NAME).resolve()
+            if dest == current:
+                if self._obsidian_view is not None:
+                    self._obsidian_view.run_js("window.say?.('Это уже текущая папка данных');")
+                return
+            if native_path(dest) is None:
+                QMessageBox.warning(
+                    self,
+                    "Недопустимый путь",
+                    native_path_problem(dest, what="модели и данные"),
+                    QMessageBox.StandardButton.Ok,
+                    QMessageBox.StandardButton.NoButton,
+                )
+                return
+            reply = QMessageBox.question(
+                self,
+                "Перенести папку данных и моделей?",
+                f"Данные и модели Ayris будут скопированы в:\n{dest}\n\n"
+                "После копирования перезапустите Ayris; старая папка останется резервной.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            import threading
+
+            if self._obsidian_view is not None:
+                self._obsidian_view.run_js("window.say?.('Копирование данных и моделей…');")
+
+            def _copy_root() -> None:
+                try:
+                    pm.stage_root_change(dest)
+                    if self._obsidian_view is not None:
+                        self._obsidian_view.run_js(
+                            "window.say?.('Данные скопированы. Перезапустите Ayris.');"
+                            "window.loadProfilesData?.();"
+                        )
+                except Exception as exc:
+                    if self._obsidian_view is not None:
+                        msg = json.dumps(f"Ошибка переноса данных: {exc}")
+                        self._obsidian_view.run_js(f"window.say?.({msg}, 'warn');")
+
+            threading.Thread(target=_copy_root, name="ayris-stage-root", daemon=True).start()
+            return
 
         chosen = QFileDialog.getExistingDirectory(self, "Выберите папку")
         if chosen and target == "actions.files.allowed_dirs":
@@ -1200,6 +1266,81 @@ class MainWindow(QMainWindow):
             if chosen not in dirs:
                 dirs.append(chosen)
                 self._manager.apply({"actions.files.allowed_dirs": dirs})
+
+    def _on_import_profile(self) -> None:
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        pm = getattr(self, "_profile_manager", None)
+        if pm is None:
+            return
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Импортировать профиль из архива",
+            str(pm.backups_dir),
+            "Архивы профиля (*.zip);;Все файлы (*)",
+        )
+        if not chosen:
+            return
+        try:
+            from ayris.core.portable_profile import ConflictPolicy
+
+            pm.import_bundle(
+                Path(chosen), policy=ConflictPolicy.RENAME, backup=True, apply_config=False
+            )
+            self._reload_profiles()
+            if self._obsidian_view is not None:
+                self._obsidian_view.run_js(
+                    "window.say?.('Профиль успешно импортирован');" "window.loadProfilesData?.();"
+                )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Ошибка импорта профиля",
+                str(exc),
+                QMessageBox.StandardButton.Ok,
+                QMessageBox.StandardButton.NoButton,
+            )
+
+    def _on_export_profile(self) -> None:
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        pm = getattr(self, "_profile_manager", None)
+        if pm is None or pm.active is None:
+            return
+        default_name = f"{pm.active.name}.zip"
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспортировать профиль",
+            str(pm.backups_dir / default_name),
+            "Архивы профиля (*.zip);;Все файлы (*)",
+        )
+        if not chosen:
+            return
+        try:
+            from ayris.core.portable_profile import export_bundle
+
+            dest = Path(chosen)
+            if dest.suffix.lower() != ".zip":
+                dest = dest.with_suffix(".zip")
+            export_bundle(
+                pm.repositories,
+                dest,
+                profile=pm.active,
+                settings=self._manager.settings,
+                paths=pm.paths,
+            )
+            if self._obsidian_view is not None:
+                self._obsidian_view.run_js(
+                    f"window.say?.({json.dumps(f'Профиль экспортирован: {dest.name}')});"
+                )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Ошибка экспорта профиля",
+                str(exc),
+                QMessageBox.StandardButton.Ok,
+                QMessageBox.StandardButton.NoButton,
+            )
 
     def _on_profile_chosen(self, profile: object) -> None:
         if isinstance(profile, Profile) and self._switch_profile is not None:
@@ -1261,6 +1402,7 @@ class MainWindow(QMainWindow):
                             self._ym_listener_attached = True
                         if ym.has_current_track:
                             st = ym.get_status()
+                            self._last_media_empty = False
                             self._obsidian_view.set_media(
                                 title=st["title"],
                                 artist=st["artist"],
@@ -1276,14 +1418,16 @@ class MainWindow(QMainWindow):
 
             # In this app session, the widget only reflects music started via Ayris (YMPlayer).
             # External OS sounds / other applications are not captured here.
-            self._obsidian_view.set_media(
-                title="",
-                artist="",
-                pos_s=0.0,
-                dur_s=0.0,
-                playing=False,
-                has_media=False,
-            )
+            if not getattr(self, "_last_media_empty", False):
+                self._last_media_empty = True
+                self._obsidian_view.set_media(
+                    title="",
+                    artist="",
+                    pos_s=0.0,
+                    dur_s=0.0,
+                    playing=False,
+                    has_media=False,
+                )
         except Exception:
             _log.debug("Telemetry/media update failed", exc_info=True)
 

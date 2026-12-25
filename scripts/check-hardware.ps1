@@ -28,7 +28,7 @@
     тихий гудок в колонках.
 
     Запуск (одной строкой в PowerShell):
-      powershell -ExecutionPolicy Bypass -File "E:\мистер бит ест рис\scripts\check-hardware.ps1"
+      powershell -ExecutionPolicy Bypass -File "E:\мистер бит ест рис\app\scripts\check-hardware.ps1"
 
     Ключи:
       -Only mic         только микрофон (без скачивания моделей, быстро)

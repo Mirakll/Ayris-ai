@@ -13,7 +13,7 @@
     обычным Remove-Item, в реестр и в PATH ничего не пишется.
 
     Запуск (одной строкой в PowerShell):
-      powershell -ExecutionPolicy Bypass -File "E:\мистер бит ест рис\scripts\check-keys.ps1"
+      powershell -ExecutionPolicy Bypass -File "E:\мистер бит ест рис\app\scripts\check-keys.ps1"
 
     Ключи:
       -Providers yandex,openai   проверить не всех, а перечисленных

@@ -142,6 +142,101 @@ def _get_command_cards(window: MainWindow | None) -> tuple[Any, ...]:
         return ()
 
 
+_WEATHER_CACHE_LOCK = threading.Lock()
+_WEATHER_CACHE: dict[str, Any] = {"city": "", "expires": 0.0, "payload": None}
+
+_RU_CITY_COORDS: dict[str, tuple[float, float]] = {
+    "москва": (55.7522, 37.6156),
+    "санкт-петербург": (59.9386, 30.3141),
+    "питер": (59.9386, 30.3141),
+    "спб": (59.9386, 30.3141),
+    "новосибирск": (55.0415, 82.9346),
+    "екатеринбург": (56.8519, 60.6122),
+    "казань": (55.7887, 49.1221),
+    "нижний новгород": (56.3287, 44.0020),
+    "челябинск": (55.1540, 61.4291),
+    "самара": (53.2001, 50.1500),
+    "омск": (54.9924, 73.3686),
+    "ростов-на-дону": (47.2313, 39.7233),
+    "уфа": (54.7431, 55.9678),
+    "красноярск": (56.0184, 92.8672),
+    "воронеж": (51.6720, 39.1843),
+    "пермь": (58.0105, 56.2502),
+    "волгоград": (48.7194, 44.5018),
+    "краснодар": (45.0448, 38.9760),
+    "сочи": (43.5992, 39.7257),
+}
+
+
+def _metno_symbol_to_wmo(symbol: str) -> tuple[int, str]:
+    s = symbol.lower().split("_", 1)[0]
+    if "thunder" in s:
+        return 95, "гроза"
+    if "sleet" in s:
+        return 66, "мокрый снег"
+    if "lightsnow" in s:
+        return 71, "слабый снег"
+    if "heavysnow" in s:
+        return 75, "сильный снег"
+    if "snow" in s:
+        return 73, "снег"
+    if "lightrain" in s:
+        return 61, "небольшой дождь"
+    if "heavyrain" in s:
+        return 65, "сильный дождь"
+    if "rain" in s:
+        return 63, "дождь"
+    if "fog" in s:
+        return 45, "туман"
+    if s == "cloudy":
+        return 3, "пасмурно"
+    if "partlycloudy" in s or s == "fair":
+        return 2, "облачно"
+    return 0, "ясно"
+
+
+def _fetch_metno_weather(city: str, timeout_s: float) -> dict[str, Any] | None:
+    """Fallback weather provider using api.met.no over HTTPS (no API key)."""
+    coords = _RU_CITY_COORDS.get(city.strip().lower())
+    if coords is None:
+        return None
+    lat, lon = coords
+    try:
+        import httpx
+
+        resp = httpx.get(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+            params={"lat": lat, "lon": lon},
+            headers={"User-Agent": "AyrisAssistant/1.0"},
+            timeout=timeout_s,
+        )
+        resp.raise_for_status()
+        series = resp.json().get("properties", {}).get("timeseries") or []
+        if not series:
+            return None
+        entry = series[0].get("data", {})
+        temp_raw = entry.get("instant", {}).get("details", {}).get("air_temperature")
+        if not isinstance(temp_raw, int | float) or isinstance(temp_raw, bool):
+            return None
+        temp_c = round(float(temp_raw))
+        sym = str(entry.get("next_1_hours", {}).get("summary", {}).get("symbol_code") or "")
+        if not sym:
+            sym = str(entry.get("next_6_hours", {}).get("summary", {}).get("symbol_code") or "")
+        code, cond_ru = _metno_symbol_to_wmo(sym)
+        temp_str = f"+{temp_c}" if temp_c > 0 else str(temp_c)
+        return {
+            "status": "ok",
+            "city": city,
+            "temperature_c": temp_c,
+            "condition_ru": cond_ru,
+            "code": code,
+            "summary": f"{city}: {temp_str}°, {cond_ru} (met.no)",
+        }
+    except Exception as exc:
+        _log.debug("met.no weather fallback failed: %s", exc)
+        return None
+
+
 class ObsidianBridgeSignals(QObject):
     """Bridge signals to run actions on the Qt GUI thread."""
 
@@ -156,10 +251,11 @@ class ObsidianBridgeSignals(QObject):
     pick_model_requested = Signal()
     wake_reset_requested = Signal()
     wake_mark_false_requested = Signal()
-    wake_restart_requested = Signal()
     pick_color_requested = Signal()
     pick_gguf_requested = Signal()
     pick_folder_requested = Signal(str)
+    import_profile_requested = Signal()
+    export_profile_requested = Signal()
     clear_chat_requested = Signal()
 
 
@@ -582,16 +678,182 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 from ayris.core.paths import get_paths
 
                 app_paths = get_paths()
+                pm = _get_pm(window)
+                backups_dir = pm.backups_dir if pm is not None else app_paths.root / "backups"
                 self._send_json(
                     {
                         "root": str(app_paths.root),
+                        "settings": str(app_paths.root),
                         "logs": str(app_paths.logs_dir),
                         "models": str(app_paths.models_dir),
+                        "stt": str(app_paths.stt_models_dir),
+                        "tts": str(app_paths.tts_models_dir),
+                        "wake": str(app_paths.wake_models_dir),
+                        "llm": str(app_paths.llm_models_dir),
+                        "backups": str(backups_dir),
+                        "drafts": str(app_paths.command_drafts_dir),
                         "cache": str(app_paths.cache_dir),
                     }
                 )
             except Exception as e:
                 self._send_json({"error": str(e)}, status=500)
+            return
+
+        if path == "/api/privacy/overview":
+            try:
+                from ayris.core.paths import get_paths
+                from ayris.core.secrets import KNOWN_SLOTS, get_secrets, profile_credential_refs
+                from ayris.gui.widgets.data_inventory import (
+                    _dir_size,
+                )
+                from ayris.gui.widgets.data_inventory import (
+                    human_size as inv_human_size,
+                )
+
+                p = get_paths()
+                pm = _get_pm(window)
+                backups_dir = pm.backups_dir if pm is not None else p.root / "backups"
+                settings_size = p.config_file.stat().st_size if p.config_file.is_file() else 0
+                db_size = p.database_file.stat().st_size if p.database_file.is_file() else 0
+                raw_sizes: dict[str, int] = {
+                    "settings": settings_size,
+                    "db": db_size,
+                    "stt": _dir_size(p.stt_models_dir),
+                    "tts": _dir_size(p.tts_models_dir),
+                    "wake": _dir_size(p.wake_models_dir),
+                    "llm": _dir_size(p.llm_models_dir),
+                    "logs": _dir_size(p.logs_dir),
+                    "backups": _dir_size(backups_dir),
+                    "drafts": _dir_size(p.command_drafts_dir),
+                }
+                total_bytes = sum(raw_sizes.values())
+                sizes_str = {k: inv_human_size(v) for k, v in raw_sizes.items()}
+                sizes_str["total"] = inv_human_size(total_bytes)
+
+                counts: dict[str, int] = {}
+                if pm is not None:
+                    repos = pm.repositories
+                    with contextlib.suppress(Exception):
+                        counts["commands"] = repos.commands.count()
+                    with contextlib.suppress(Exception):
+                        counts["history"] = repos.history.count()
+                    with contextlib.suppress(Exception):
+                        counts["audit"] = repos.audit.count_filtered()
+                    with contextlib.suppress(Exception):
+                        counts["clipboard_history"] = repos.clipboard.count()
+                    with contextlib.suppress(Exception):
+                        counts["timers"] = len(repos.timers.list_all())
+                    with contextlib.suppress(Exception):
+                        counts["variables"] = len(repos.variables.list_all())
+                    with contextlib.suppress(Exception):
+                        counts["command_versions"] = int(
+                            repos._db.query_value("SELECT COUNT(*) FROM command_versions", (), 0)
+                        )
+                    with contextlib.suppress(Exception):
+                        counts["models"] = len(repos.models.list_all())
+
+                saved_secrets: list[dict[str, str]] = []
+                with contextlib.suppress(Exception):
+                    sec = get_secrets()
+                    refs = (
+                        profile_credential_refs(window._manager.settings)
+                        if window is not None and hasattr(window, "_manager")
+                        else None
+                    )
+                    for sec_st in sec.statuses(refs):
+                        if sec_st.stored:
+                            slot = KNOWN_SLOTS.get(sec_st.ref)
+                            saved_secrets.append(
+                                {
+                                    "ref": sec_st.ref,
+                                    "title": slot.title if slot is not None else sec_st.ref,
+                                }
+                            )
+
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "sizes": sizes_str,
+                        "raw_sizes": raw_sizes,
+                        "total_bytes": total_bytes,
+                        "counts": counts,
+                        "secrets": saved_secrets,
+                    }
+                )
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/privacy/audit":
+            try:
+                from datetime import UTC, datetime, timedelta
+                from urllib.parse import parse_qs
+
+                raw_qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+                qs = parse_qs(raw_qs)
+                period = (qs.get("period", ["all"])[0] or "all").strip().lower()
+                result_f = (qs.get("result", [""])[0] or "").strip().lower()
+                admin_f = (qs.get("admin", ["all"])[0] or "all").strip().lower()
+                search = (qs.get("search", [""])[0] or "").strip()
+                try:
+                    limit = max(1, min(500, int(qs.get("limit", ["200"])[0])))
+                except ValueError:
+                    limit = 200
+
+                since = None
+                now = datetime.now(UTC)
+                if period == "day":
+                    since = now - timedelta(days=1)
+                elif period == "week":
+                    since = now - timedelta(days=7)
+                elif period == "month":
+                    since = now - timedelta(days=30)
+
+                req_admin: bool | None = None
+                if admin_f == "yes":
+                    req_admin = True
+                elif admin_f == "no":
+                    req_admin = False
+
+                pm = _get_pm(window)
+                if pm is None:
+                    self._send_json({"status": "ok", "records": [], "total": 0})
+                    return
+
+                res_filter: str | None = result_f or None
+                entries = pm.repositories.audit.query(
+                    since=since,
+                    command=search,
+                    result=res_filter,
+                    require_admin=req_admin,
+                    limit=limit,
+                )
+                total = pm.repositories.audit.count_filtered(
+                    since=since,
+                    command=search,
+                    result=res_filter,
+                    require_admin=req_admin,
+                )
+                records = [
+                    {
+                        "id": a.id,
+                        "ts": a.ts.isoformat() if a.ts is not None else "",
+                        "command_name": a.command_name,
+                        "result": a.result.value if hasattr(a.result, "value") else str(a.result),
+                        "require_admin": bool(a.require_admin),
+                        "elevated": bool(a.elevated),
+                        "confirmed": bool(a.confirmed),
+                        "params": (
+                            json.dumps(a.params, ensure_ascii=False)
+                            if isinstance(a.params, dict) and a.params
+                            else ""
+                        ),
+                    }
+                    for a in entries
+                ]
+                self._send_json({"status": "ok", "records": records, "total": total})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
             return
 
         if path == "/api/system/resources":
@@ -600,6 +862,88 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json(data)
             except Exception as e:
                 self._send_json({"error": str(e)}, status=500)
+            return
+
+        if path == "/api/system/weather":
+            import time as _time
+
+            try:
+                city = "Москва"
+                ttl_s = 600.0
+                timeout_s = 6.0
+                offline = False
+                if window is not None and hasattr(window, "_manager"):
+                    with contextlib.suppress(Exception):
+                        inst = window._manager.settings.actions.instant
+                        city = str(getattr(inst, "city", "Москва") or "Москва").strip() or "Москва"
+                        ttl_s = max(60.0, float(getattr(inst, "weather_ttl_min", 10)) * 60.0)
+                        timeout_s = max(2.0, min(15.0, float(getattr(inst, "timeout_s", 6.0))))
+                        offline = bool(getattr(inst, "offline", False))
+
+                now_ts = _time.monotonic()
+                with _WEATHER_CACHE_LOCK:
+                    if (
+                        _WEATHER_CACHE["payload"] is not None
+                        and _WEATHER_CACHE["city"] == city
+                        and now_ts < float(_WEATHER_CACHE["expires"])
+                    ):
+                        self._send_json(dict(_WEATHER_CACHE["payload"]))
+                        return
+
+                if offline:
+                    self._send_json({"status": "offline", "city": city})
+                    return
+
+                from ayris.actions.system.providers.base import HttpFetcher
+                from ayris.actions.system.providers.weather import WeatherProvider
+
+                payload: dict[str, Any] | None = None
+                primary_err: Exception | None = None
+                try:
+                    fetcher = HttpFetcher(timeout_s=timeout_s, retries=1)
+                    ans = WeatherProvider(fetcher).fetch(city)
+                    d = ans.data if isinstance(ans.data, dict) else {}
+                    temp_raw = d.get("temperature_c")
+                    temp_c = (
+                        round(float(temp_raw))
+                        if isinstance(temp_raw, int | float) and not isinstance(temp_raw, bool)
+                        else None
+                    )
+                    cond_ru = str(d.get("condition_ru") or "").strip()
+                    raw_place = d.get("place")
+                    place_info = raw_place if isinstance(raw_place, dict) else {}
+                    city_name = str(place_info.get("spoken") or place_info.get("name") or city)
+                    payload = {
+                        "status": "ok",
+                        "city": city_name,
+                        "temperature_c": temp_c,
+                        "condition_ru": cond_ru,
+                        "code": d.get("code"),
+                        "summary": ans.message_ru,
+                    }
+                except Exception as exc:
+                    primary_err = exc
+                    _log.debug("Primary Open-Meteo weather failed (%s), trying met.no", exc)
+
+                if payload is None:
+                    payload = _fetch_metno_weather(city, timeout_s)
+
+                if payload is None:
+                    with _WEATHER_CACHE_LOCK:
+                        cached_payload = _WEATHER_CACHE["payload"]
+                        if isinstance(cached_payload, dict) and _WEATHER_CACHE["city"] == city:
+                            self._send_json(dict(cached_payload))
+                            return
+                    raise primary_err or RuntimeError("Weather providers unavailable")
+
+                with _WEATHER_CACHE_LOCK:
+                    _WEATHER_CACHE["city"] = city
+                    _WEATHER_CACHE["expires"] = _time.monotonic() + ttl_s
+                    _WEATHER_CACHE["payload"] = payload
+                self._send_json(payload)
+            except Exception as e:
+                _log.debug("Weather API fetch failed: %s", e)
+                self._send_json({"status": "error", "error": str(e)})
             return
 
         if path == "/api/status":
@@ -1144,22 +1488,63 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/commands/list":
             pm = _get_pm(window)
             if pm is None or pm.active is None or pm.active.id is None:
-                self._send_json({"commands": []})
+                self._send_json({"commands": [], "folders": []})
                 return
             try:
-                cmds = pm.repositories.commands.list_for_profile(pm.active.id)
+                from ayris.core.models import TriggerType
+
+                pid = pm.active.id
+                cmds = pm.repositories.commands.list_for_profile(pid)
+                folders_raw = pm.repositories.folders.list_for_profile(pid)
+                all_triggers = pm.repositories.triggers.list_for_profile(pid, enabled_only=False)
+
+                trig_count: dict[int, int] = {}
+                key_owners: dict[tuple[str, str], set[int]] = {}
+                cmd_keys: dict[int, list[tuple[str, str]]] = {}
+                for t in all_triggers:
+                    trig_count[t.command_id] = trig_count.get(t.command_id, 0) + 1
+                    payload = t.payload if isinstance(t.payload, dict) else {}
+                    t_type = t.type.value if hasattr(t.type, "value") else str(t.type)
+                    norm = ""
+                    if t.type == TriggerType.HOTKEY:
+                        norm = (
+                            str(payload.get("combo", "") or payload.get("key", "")).strip().lower()
+                        )
+                    elif t.type == TriggerType.VOICE:
+                        norm = (
+                            str(payload.get("phrase", "") or payload.get("text", ""))
+                            .strip()
+                            .lower()
+                        )
+                    if norm:
+                        k = (t_type, norm)
+                        key_owners.setdefault(k, set()).add(t.command_id)
+                        cmd_keys.setdefault(t.command_id, []).append(k)
+
                 data = [
                     {
                         "id": c.id,
                         "name": c.name,
+                        "description": getattr(c, "description", "") or "",
                         "is_enabled": bool(c.enabled),
                         "folder_id": c.folder_id,
+                        "tags": list(getattr(c, "tags", ()) or ()),
+                        "trigger_count": trig_count.get(c.id or -1, 0),
+                        "action_count": len(getattr(c, "steps", ()) or ()),
+                        "has_conflict": any(
+                            len(key_owners.get(k, ())) > 1 for k in cmd_keys.get(c.id or -1, ())
+                        ),
                     }
                     for c in cmds
                 ]
-                self._send_json({"commands": data})
+                folders_data = [
+                    {"id": f.id, "name": f.name, "parent_id": f.parent_id}
+                    for f in folders_raw
+                    if f.id is not None
+                ]
+                self._send_json({"commands": data, "folders": folders_data})
             except Exception as e:
-                self._send_json({"commands": [], "error": str(e)}, status=500)
+                self._send_json({"commands": [], "folders": [], "error": str(e)}, status=500)
             return
 
         if path == "/api/commands/get":
@@ -1508,7 +1893,7 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                     pipeline = getattr(window, "_pipeline", None)
                     if pipeline is not None and hasattr(pipeline, "reload"):
                         pipeline.reload()
-                    restarted = 4
+                        restarted = 1
                 if window is not None and hasattr(window, "_manager"):
                     window._manager.acknowledge_restart(scope)
                 self._send_json({"status": "ok", "restarted": restarted})
@@ -1839,14 +2224,19 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 from ayris.core.paths import get_paths
 
                 p = get_paths()
+                pm = _get_pm(window)
+                backups_dir = pm.backups_dir if pm is not None else p.root / "backups"
                 folder_map: dict[str, Path] = {
                     "root": p.root,
+                    "settings": p.root,
                     "profile": p.root,
                     "data": p.root,
                     "logs": p.logs_dir,
                     "models": p.models_dir,
                     "cache": p.cache_dir,
                     "sounds": p.sounds_dir,
+                    "backups": backups_dir,
+                    "drafts": p.command_drafts_dir,
                     "stt": p.stt_models_dir,
                     "tts": p.tts_models_dir,
                     "llm": p.llm_models_dir,
@@ -1996,25 +2386,37 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/privacy/clear-history":
             pm = _get_pm(window)
+            removed_n = 0
             if pm is not None:
                 try:
-                    pm.repositories.history.clear()
+                    removed_n = int(pm.repositories.history.clear())
                 except Exception as e:
                     _log.warning("Failed clearing history repo: %s", e)
-            if window is not None and getattr(window, "_obsidian_view", None) is not None:
-                window._obsidian_view.clear_chat()
             signals.clear_chat_requested.emit()
-            self._send_json({"status": "ok", "message": "История очищена"})
+            self._send_json(
+                {
+                    "status": "ok",
+                    "removed": removed_n,
+                    "message": f"История очищена (удалено записей: {removed_n})",
+                }
+            )
             return
 
         if path == "/api/privacy/clear-clipboard":
             pm = _get_pm(window)
+            removed_n = 0
             if pm is not None:
                 try:
-                    pm.repositories.clipboard.clear(keep_pinned=False)
+                    removed_n = int(pm.repositories.clipboard.clear(keep_pinned=False))
                 except Exception as e:
                     _log.warning("Failed clearing clipboard repo: %s", e)
-            self._send_json({"status": "ok", "message": "История буфера обмена очищена"})
+            self._send_json(
+                {
+                    "status": "ok",
+                    "removed": removed_n,
+                    "message": f"Буфер обмена очищен (удалено записей: {removed_n})",
+                }
+            )
             return
 
         if path == "/api/privacy/clear-cache":
@@ -2064,7 +2466,25 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if path == "/api/privacy/reset-profile":
-            if window is not None and hasattr(window, "_manager"):
+            pm = _get_pm(window)
+            if pm is not None:
+                try:
+                    pm.backup(reason="reset")
+                    cleanup_report = pm.repositories.maintenance.clear_all()
+                    signals.clear_chat_requested.emit()
+                    self._send_json(
+                        {
+                            "status": "ok",
+                            "removed": int(cleanup_report.total),
+                            "message": (
+                                "Профиль очищен (резервная копия создана, "
+                                f"удалено записей: {cleanup_report.total})"
+                            ),
+                        }
+                    )
+                except Exception as e:
+                    self._send_json({"status": "error", "error": str(e)}, status=500)
+            elif window is not None and hasattr(window, "_manager"):
                 from ayris.core.config import Settings
 
                 def_settings = Settings()
@@ -2077,27 +2497,85 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if path == "/api/privacy/export-audit":
+            import csv
+            import io
+            from datetime import UTC, datetime, timedelta
+
             fmt = str(body.get("format", "json")).lower()
+            period = str(body.get("period", "all")).strip().lower()
+            result_f = str(body.get("result", "")).strip().lower()
+            admin_f = str(body.get("admin", "all")).strip().lower()
+            search = str(body.get("search", "")).strip()
+
+            since = None
+            now = datetime.now(UTC)
+            if period == "day":
+                since = now - timedelta(days=1)
+            elif period == "week":
+                since = now - timedelta(days=7)
+            elif period == "month":
+                since = now - timedelta(days=30)
+            req_admin: bool | None = (
+                True if admin_f == "yes" else (False if admin_f == "no" else None)
+            )
+
             pm = _get_pm(window)
             records = []
             if pm is not None:
                 try:
+                    entries = pm.repositories.audit.query(
+                        since=since,
+                        command=search,
+                        result=result_f or None,
+                        require_admin=req_admin,
+                        limit=500,
+                    )
                     records = [
                         {
                             "id": a.id,
+                            "ts": a.ts.isoformat() if a.ts is not None else "",
                             "command_name": a.command_name,
-                            "result": str(a.result),
-                            "ts": str(a.ts),
+                            "result": (
+                                a.result.value if hasattr(a.result, "value") else str(a.result)
+                            ),
+                            "require_admin": bool(a.require_admin),
+                            "elevated": bool(a.elevated),
+                            "confirmed": bool(a.confirmed),
+                            "params": (
+                                json.dumps(a.params, ensure_ascii=False)
+                                if isinstance(a.params, dict) and a.params
+                                else ""
+                            ),
                         }
-                        for a in pm.repositories.audit.query(limit=500)
+                        for a in entries
                     ]
                 except Exception as e:
                     _log.warning("Audit query failed: %s", e)
+            csv_text = ""
+            if fmt == "csv":
+                buf = io.StringIO()
+                writer = csv.DictWriter(
+                    buf,
+                    fieldnames=[
+                        "id",
+                        "ts",
+                        "command_name",
+                        "result",
+                        "require_admin",
+                        "elevated",
+                        "confirmed",
+                        "params",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerows(records)
+                csv_text = buf.getvalue()
             self._send_json(
                 {
                     "status": "ok",
                     "format": fmt,
                     "records": records,
+                    "csv": csv_text,
                     "count": len(records),
                 }
             )
@@ -2110,9 +2588,102 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 srv = active_devtools_services()
                 if srv and hasattr(srv, "clear_logs"):
                     srv.clear_logs()
-            except Exception:
-                pass
-            self._send_json({"status": "ok"})
+                self._send_json({"status": "ok"})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/devtools/workers/pause":
+            from ayris.gui.widgets.resource_monitor import active_worker_control
+
+            ctrl = active_worker_control()
+            if ctrl is None:
+                self._send_json(
+                    {"status": "error", "error": "Диспетчер воркеров недоступен"}, status=503
+                )
+                return
+            stop_fn = getattr(ctrl, "stop", None)
+            if not callable(stop_fn):
+                self._send_json(
+                    {"status": "error", "error": "Остановка воркеров не поддерживается"}, status=501
+                )
+                return
+            stopped = 0
+            try:
+                for w in ctrl.status():
+                    if getattr(w, "alive", False):
+                        with contextlib.suppress(Exception):
+                            stop_fn(w.name)
+                            stopped += 1
+                self._send_json({"status": "ok", "stopped": stopped})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/devtools/workers/resume":
+            from ayris.gui.widgets.resource_monitor import active_worker_control
+
+            ctrl = active_worker_control()
+            if ctrl is None:
+                self._send_json(
+                    {"status": "error", "error": "Диспетчер воркеров недоступен"}, status=503
+                )
+                return
+            start_fn = getattr(ctrl, "start", None)
+            if not callable(start_fn):
+                self._send_json(
+                    {"status": "error", "error": "Запуск воркеров не поддерживается"}, status=501
+                )
+                return
+            started = 0
+            try:
+                for w in ctrl.status():
+                    if not getattr(w, "alive", False):
+                        with contextlib.suppress(Exception):
+                            start_fn(w.name)
+                            started += 1
+                self._send_json({"status": "ok", "started": started})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/devtools/run":
+            text = str(body.get("text", "")).strip()
+            dry_run = bool(body.get("dry_run", False))
+            if not text:
+                self._send_json({"status": "error", "error": "Введите текст команды"}, status=400)
+                return
+            if not dry_run:
+                signals.command_requested.emit(text, "")
+                self._send_json({"status": "ok", "dry_run": False, "text": text})
+                return
+            try:
+                from ayris.gui.tabs.devtools import active_devtools_services
+
+                dt_services = active_devtools_services()
+                pipeline = dt_services.pipeline if dt_services is not None else None
+                if pipeline is None:
+                    self._send_json(
+                        {"status": "error", "error": "Пайплайн недоступен для сухого прогона"},
+                        status=503,
+                    )
+                    return
+                res_obj = pipeline.run_text(text, execute=False)
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "dry_run": True,
+                        "result": str(
+                            res_obj.outcome.value
+                            if hasattr(res_obj.outcome, "value")
+                            else res_obj.outcome
+                        ),
+                        "intent": str(getattr(res_obj, "intent", "") or ""),
+                        "reply": str(getattr(res_obj, "reply", "") or ""),
+                    }
+                )
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
             return
 
         if path == "/api/set-mode":
@@ -2401,7 +2972,7 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if path == "/api/profiles/restore-backup":
-            filename = str(body.get("filename", "")).strip()
+            filename = Path(str(body.get("filename", "")).strip()).name
             pm = _get_pm(window)
             if pm is None or not filename:
                 self._send_json(
@@ -2427,7 +2998,7 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if path == "/api/profiles/delete-backup":
-            filename = str(body.get("filename", "")).strip()
+            filename = Path(str(body.get("filename", "")).strip()).name
             pm = _get_pm(window)
             if pm is None or not filename:
                 self._send_json(
@@ -2442,7 +3013,40 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"status": "error", "error": str(e)}, status=500)
             return
 
+        if path == "/api/profiles/import":
+            archive_raw = str(body.get("path", "")).strip()
+            if not archive_raw:
+                signals.import_profile_requested.emit()
+                self._send_json({"status": "ok", "dialog": True})
+                return
+            pm = _get_pm(window)
+            if pm is None:
+                self._send_json(
+                    {"status": "error", "error": "Менеджер профилей недоступен"}, status=503
+                )
+                return
+            archive = Path(archive_raw)
+            if not archive.is_file():
+                self._send_json({"status": "error", "error": "Файл архива не найден"}, status=404)
+                return
+            try:
+                from ayris.core.portable_profile import ConflictPolicy
+
+                import_report = pm.import_bundle(
+                    archive, policy=ConflictPolicy.RENAME, backup=True, apply_config=False
+                )
+                self._send_json(
+                    {"status": "ok", "imported": getattr(import_report, "imported_commands", 0)}
+                )
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
         if path == "/api/profiles/export":
+            if body.get("native"):
+                signals.export_profile_requested.emit()
+                self._send_json({"status": "ok", "dialog": True})
+                return
             pm = _get_pm(window)
             if pm is None:
                 self._send_json(
@@ -2872,6 +3476,78 @@ class _ObsidianHandler(http.server.SimpleHTTPRequestHandler):
                 new_cmd = Command(profile_id=pm.active.id, name=cmd_name)
                 cmd = pm.repositories.commands.create(new_cmd)
                 self._send_json({"status": "ok", "id": cmd.id, "name": cmd.name})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/commands/create-folder":
+            folder_name = str(body.get("name", "")).strip()
+            if not folder_name:
+                self._send_json({"status": "error", "error": "Введите название папки"}, status=400)
+                return
+            pm = _get_pm(window)
+            if pm is None or pm.active is None or pm.active.id is None:
+                self._send_json(
+                    {"status": "error", "error": "Активный профиль не найден"}, status=503
+                )
+                return
+            try:
+                from ayris.core.models import CommandFolder
+
+                folder = pm.repositories.folders.create(
+                    CommandFolder(profile_id=pm.active.id, name=folder_name)
+                )
+                self._send_json({"status": "ok", "id": folder.id, "name": folder.name})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, status=500)
+            return
+
+        if path == "/api/commands/import":
+            pm = _get_pm(window)
+            if pm is None or pm.active is None or pm.active.id is None:
+                self._send_json(
+                    {"status": "error", "error": "Активный профиль не найден"}, status=503
+                )
+                return
+            raw_items: list[dict[str, Any]] = []
+            if isinstance(body.get("commands"), list):
+                raw_items = [x for x in body["commands"] if isinstance(x, dict)]
+            elif isinstance(body.get("command"), dict):
+                raw_items = [body["command"]]
+            elif body.get("name"):
+                raw_items = [body]
+            if not raw_items:
+                self._send_json({"status": "error", "error": "Файл не содержит команд"}, status=400)
+                return
+            try:
+                from ayris.core.events import CommandsChanged
+                from ayris.core.models import Command
+
+                imported = 0
+                for item in raw_items:
+                    cname = str(item.get("name", "")).strip()
+                    if not cname:
+                        continue
+                    tags_raw = item.get("tags")
+                    tags_tup = (
+                        tuple(str(t).strip() for t in tags_raw if str(t).strip())
+                        if isinstance(tags_raw, list)
+                        else ()
+                    )
+                    pm.repositories.commands.create(
+                        Command(
+                            profile_id=pm.active.id,
+                            name=cname,
+                            description=str(item.get("description", "") or ""),
+                            enabled=bool(item.get("enabled", True)),
+                            tags=tags_tup,
+                        )
+                    )
+                    imported += 1
+                bus = getattr(window, "_bus", None)
+                if bus is not None and imported:
+                    bus.publish(CommandsChanged())
+                self._send_json({"status": "ok", "imported": imported})
             except Exception as e:
                 self._send_json({"status": "error", "error": str(e)}, status=500)
             return

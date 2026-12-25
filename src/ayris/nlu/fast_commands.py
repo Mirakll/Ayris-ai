@@ -236,10 +236,15 @@ class FastCommands:
                 "Не вижу доступного устройства вывода звука.",
             )
         if kind in _MEDIA:
+            targets = self.provider.targets("player", kind, snapshot)
+            if music_active and len(targets) > 1:
+                builtin = tuple(item for item in targets if item.source == "builtin:ym")
+                if len(builtin) == 1:
+                    targets = builtin
             return self._choose(
                 _MEDIA[kind],
                 {},
-                self.provider.targets("player", kind, snapshot),
+                targets,
                 match,
                 snapshot,
                 request_id,

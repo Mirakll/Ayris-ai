@@ -65,6 +65,7 @@ __all__ = [
     "RootSource",
     "clear_configured_root",
     "default_root",
+    "ensure_native_dir",
     "executable_dir",
     "get_paths",
     "init_paths",
@@ -537,3 +538,61 @@ def native_path_problem(path: Path | str, *, what: str) -> str:
         f"а библиотека их не понимает.\n{path}\n"
         "Перенесите папку туда, где в пути только латинские буквы и цифры."
     )
+
+
+def ensure_native_dir(path: Path | str) -> str | None:
+    """Return an ASCII path for directory *path*, creating an NTFS junction if needed.
+
+    Windows C libraries that open narrow strings (such as Vosk/Kaldi) fail when
+    a profile sits under a Cyrillic directory like ``E:\\мистер бит ест рис``
+    and the volume has 8.3 short names disabled.  A same-volume directory
+    junction under ``<drive>:\\.ayris-native\\<hash>`` requires no administrator
+    rights, copies zero bytes, and lets the C library open the folder transparently.
+    """
+    direct = native_path(path)
+    if direct is not None:
+        return direct
+    if sys.platform != "win32":
+        return None
+    target = Path(path)
+    if not target.is_dir():
+        return None
+    try:
+        import hashlib
+        import subprocess
+
+        resolved = target.resolve()
+        drive = resolved.drive
+        if not drive or not is_ascii_path(drive):
+            return None
+        digest = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:12]
+        link_root = Path(f"{drive}\\.ayris-native")
+        link = link_root / digest
+        if not is_ascii_path(str(link)):
+            return None
+        if link.exists() or link.is_symlink():
+            try:
+                if link.is_dir() and link.samefile(resolved):
+                    return str(link)
+            except OSError:
+                pass
+            subprocess.run(
+                ["cmd", "/c", "rmdir", str(link)],
+                check=False,
+                capture_output=True,
+                timeout=5,
+                creationflags=0x08000000,
+            )
+        link_root.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(resolved)],
+            check=False,
+            capture_output=True,
+            timeout=5,
+            creationflags=0x08000000,
+        )
+        if res.returncode == 0 and link.is_dir():
+            return str(link)
+    except Exception:
+        return None
+    return None

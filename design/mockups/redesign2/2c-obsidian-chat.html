@@ -70,6 +70,7 @@ html.runtime-env body.full .app, html.runtime-env .app.full, body.runtime.full .
 .grain{position:absolute;inset:0;z-index:1;opacity:.05;mix-blend-mode:overlay;pointer-events:none;
   background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>")}
 @keyframes spin{to{transform:rotate(360deg)}}
+html.app-paused .metal .sheen{animation-play-state:paused!important}
 /* ——— раскладка: левый рельс + главная ——— */
 .shell{position:relative;z-index:2;height:100%;display:flex}
 .rail{flex:0 0 76px;display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px 0;
@@ -186,7 +187,9 @@ body.full .restore-glyph{display:block}
   background:linear-gradient(180deg,rgba(10,8,16,.4),rgba(12,9,20,.62));
   transform:translateY(100%);opacity:0;pointer-events:none;transition:transform .42s cubic-bezier(.2,.85,.2,1),opacity .3s}
 .chat.open{transform:translateY(0);opacity:1;pointer-events:auto}
-.chat-top{display:flex;flex-direction:column;align-items:flex-start;gap:13px;padding:20px 24px 0;flex:0 0 auto}
+.chat-top{display:flex;flex-direction:row;align-items:flex-start;justify-content:space-between;gap:16px;padding:14px 18px 0 24px;flex:0 0 auto}
+.ct-left{display:flex;flex-direction:column;align-items:flex-start;gap:13px;padding-top:6px}
+.chat-top .wbtns{margin-left:auto;padding-top:0}
 .ct-ctrls{display:flex;gap:9px}
 .ct-btn{width:36px;height:36px;border-radius:11px;color:var(--t2);display:grid;place-items:center;border:1px solid var(--line);transition:.16s;flex:0 0 auto}
 .ct-btn:hover{background:rgba(255,255,255,.07);color:var(--t1)}
@@ -1727,14 +1730,14 @@ pre, code, .selectable, .selectable * {
       <button class="ni" data-settings="updates" title="Модели и обновления"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 3 7.5v9L12 21l9-4.5v-9z"/><path d="M3 7.5 12 12l9-4.5M12 12v9"/></svg><span class="lbl">Модели и обновления</span></button>
       <button class="ni" data-open="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2l-.4-2.6h-4l-.4 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12a7 7 0 0 0 .1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2l.4 2.6h4l.4-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6A7 7 0 0 0 19 12z"/></svg><span class="lbl">Настройки</span></button>
       <div class="sp"></div>
-      <div class="av">АБ</div>
+      <div class="av" id="sidebar-avatar">П</div>
     </aside>
     <section class="main">
       <div class="top">
         <span class="brand">AYRIS</span>
         <span class="clk" id="clock">14:32</span>
-        <div class="chips">
-          <span class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19"/></svg><b>+18°</b>&nbsp;Ясно</span>
+        <div class="chips" id="weather-chips">
+          <span class="chip" id="weather-chip" title="Погода (Open-Meteo)" style="display:none;"><span id="weather-icon" aria-hidden="true" style="display:inline-flex;"></span><b id="weather-temp">—</b>&nbsp;<span id="weather-cond"></span></span>
         </div>
         <div class="modeseg" id="nlu" role="tablist" aria-label="Режим ответа ассистента" title="Режим ответа">
           <button data-m="Команды" role="tab" aria-selected="false" title="Выполнять только команды">Команды</button>
@@ -1787,11 +1790,18 @@ pre, code, .selectable, .selectable * {
       </div>
       <div class="chat" id="chat" inert>
         <div class="chat-top">
-          <div class="ct-brand">AYRIS</div>
-          <div class="ct-ctrls">
-            <button class="ct-btn" id="chatBack" title="Назад" aria-label="Назад на главную"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
-            <button class="ct-btn" id="chatHist" title="История диалогов" aria-label="История диалогов" aria-controls="chatHistory" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-            <button class="ct-btn" id="chatNew" title="Новый чат" aria-label="Новый чат"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button>
+          <div class="ct-left">
+            <div class="ct-brand">AYRIS</div>
+            <div class="ct-ctrls">
+              <button class="ct-btn" id="chatBack" title="Назад" aria-label="Назад на главную"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+              <button class="ct-btn" id="chatHist" title="История диалогов" aria-label="История диалогов" aria-controls="chatHistory" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+              <button class="ct-btn" id="chatNew" title="Новый чат" aria-label="Новый чат"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button>
+            </div>
+          </div>
+          <div class="wbtns">
+            <button id="c-win-min" title="Свернуть" aria-label="Свернуть окно"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/></svg></button>
+            <button id="c-win-full" title="Во весь экран (F11)" aria-label="Полноэкранный режим" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path class="expand-glyph" d="M8 3H4v4M16 3h4v4M8 21H4v-4M16 21h4v-4"/><path class="restore-glyph" d="M4 8h5V3m11 5h-5V3M4 16h5v5m11-5h-5v5"/></svg></button>
+            <button class="x" id="c-win-close" title="Закрыть" aria-label="Закрыть окно"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
           </div>
         </div>
         <div class="chat-wrap" id="chatWrap">
@@ -1802,6 +1812,7 @@ pre, code, .selectable, .selectable * {
           <div class="chat-input" id="chatInput">
             <button class="mode" id="mode" title="Режим команды или кода" aria-label="Режим команды или кода" aria-pressed="false">&lt;/&gt;</button>
             <input id="cmd" placeholder="Сообщение для Айрис…" aria-label="Поле ввода сообщения" />
+            <input type="file" id="chat-attach-input" accept=".txt,.md,.json,.py,.js,.ts,.toml,.yaml,.yml,.csv,.log,.ini,.cfg,.html,.css" style="display:none;" />
             <button class="attach" id="attach" title="Прикрепить файл" aria-label="Прикрепить файл"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 11.5 12.5 20a5 5 0 0 1-7-7l9-9a3.3 3.3 0 1 1 4.7 4.7l-9 9a1.7 1.7 0 1 1-2.4-2.4l8.1-8.1"/></svg></button>
             <button class="mic" id="mic" title="Голосовой ввод" aria-label="Голосовой ввод" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4"/></svg></button>
             <button class="send" id="send" title="Отправить" aria-label="Отправить"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V5M6 11l6-6 6 6"/></svg></button>
@@ -1862,10 +1873,10 @@ pre, code, .selectable, .selectable * {
               <div class="ctl"><div class="sel" id="sel-theme" data-path="general.theme"><button class="sel-btn"><span>Тёмная фиолетовая</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="dark_purple" class="sel-on">Тёмная фиолетовая</button><button data-val="dark">Тёмная</button><button data-val="system">Системная</button></div></div></div></div>
           </div>
           <div class="sgroup"><div class="gh">Запуск и закрытие</div>
-            <div class="srow"><div class="lbl"><div class="t">Запускать вместе с Windows</div><div class="d">Добавляет Ayris в автозагрузку текущего пользователя.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-            <div class="srow"><div class="lbl"><div class="t">Стартовать свёрнутым</div><div class="d">При запуске окно не показывается — Ayris ждёт в трее.</div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button></div></div>
-            <div class="srow"><div class="lbl"><div class="t">Кнопка «свернуть» — в трей</div><div class="d">Свёрнутое окно убирается в трей, а не на панель задач.</div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button></div></div>
-            <div class="srow"><div class="lbl"><div class="t">Кнопка «закрыть» — в трей</div><div class="d">Закрытие окна прячет Ayris в трей вместо выхода из программы.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Запускать вместе с Windows</div><div class="d">Добавляет Ayris в автозагрузку текущего пользователя.</div></div><div class="ctl"><button class="sw" data-path="general.autostart" aria-pressed="false"><i></i></button></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Стартовать свёрнутым</div><div class="d">При запуске окно не показывается — Ayris ждёт в трее.</div></div><div class="ctl"><button class="sw" data-path="general.start_minimized" aria-pressed="false"><i></i></button></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Кнопка «свернуть» — в трей</div><div class="d">Свёрнутое окно убирается в трей, а не на панель задач.</div></div><div class="ctl"><button class="sw" data-path="general.minimize_to_tray" aria-pressed="true"><i></i></button></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Кнопка «закрыть» — в трей</div><div class="d">Закрытие окна прячет Ayris в трей вместо выхода из программы.</div></div><div class="ctl"><button class="sw" data-path="general.close_to_tray" aria-pressed="true"><i></i></button></div></div>
           </div>
           <div class="sgroup"><div class="gh">Первый запуск</div>
             <div class="srow"><div class="lbl"><div class="t">Заставка при запуске</div><div class="d">Показывать логотип во время запуска Айрис.</div></div><div class="ctl"><button class="sw" data-path="general.show_splash" aria-label="Заставка при запуске" aria-pressed="false"><i></i></button></div></div>
@@ -1873,19 +1884,19 @@ pre, code, .selectable, .selectable * {
           </div>
           <div class="notice warn" id="general-restart-notice" style="display:none;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>Часть изменений применится после перезапуска воркера.<button class="btn sm" id="btn-restart-general">Перезапустить</button></div>
           <div class="sgroup"><div class="gh">Производительность</div>
-            <div class="srow"><div class="lbl"><div class="t">Приоритет помощника</div><div class="d">Приоритет главного процесса. Применяется сразу.</div></div>
-              <div class="ctl"><div class="sel"><button class="sel-btn"><span>Обычный</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Обычный</button><button>Выше обычного</button><button>Высокий</button></div></div></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Приоритет помощника</div><div class="d">Приоритет главного процесса. Применяется после перезапуска.</div></div>
+              <div class="ctl"><div class="sel" data-path="performance.process_priority"><button class="sel-btn"><span>Обычный</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="normal" class="sel-on">Обычный</button><button data-val="above_normal">Выше обычного</button><button data-val="high">Высокий</button></div></div></div></div>
             <div class="srow"><div class="lbl"><div class="t">Приоритет захвата звука</div><div class="d">Ниже «Высокого» возможны пропуски звука. «Реальное время» — с осторожностью.</div></div>
-              <div class="ctl"><div class="sel"><button class="sel-btn"><span>Высокий</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button>Обычный</button><button>Выше обычного</button><button class="sel-on">Высокий</button><button>Реальное время</button></div></div></div></div>
+              <div class="ctl"><div class="sel" data-path="performance.audio_priority"><button class="sel-btn"><span>Высокий</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="normal">Обычный</button><button data-val="above_normal">Выше обычного</button><button data-val="high" class="sel-on">Высокий</button><button data-val="realtime">Реальное время</button></div></div></div></div>
             <div class="srow"><div class="lbl"><div class="t">Лимит памяти для моделей</div><div class="d">Мягкий предел, выше которого локальные модели не загружаются.</div></div>
-              <div class="ctl"><div class="sel"><button class="sel-btn"><span>4 ГБ</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button>Без ограничения</button><button>2 ГБ</button><button class="sel-on">4 ГБ</button><button>8 ГБ</button><button>16 ГБ</button></div></div></div></div>
-            <div class="srow"><div class="lbl"><div class="t">Потоки распознавания</div><div class="d">Больше — быстрее на длинных фразах. Требует перезапуска воркера.</div></div><div class="ctl"><div class="slider"><input type="range" min="1" max="4" value="2"><span class="sval">2</span></div></div></div>
-            <div class="srow"><div class="lbl"><div class="t">Потоки синтеза</div><div class="d">Параллельная озвучка нескольких ответов.</div></div><div class="ctl"><div class="slider"><input type="range" min="1" max="2" value="1"><span class="sval">1</span></div></div></div>
-            <div class="srow"><div class="lbl"><div class="t">Потоки языковой модели</div><div class="d">Параллельные запросы к модели.</div></div><div class="ctl"><div class="slider"><input type="range" min="1" max="2" value="1"><span class="sval">1</span></div></div></div>
-            <div class="srow"><div class="lbl"><div class="t">Потоки макросов</div><div class="d">Сколько макросов выполняется одновременно.</div></div><div class="ctl"><div class="slider"><input type="range" min="1" max="16" value="4"><span class="sval">4</span></div></div></div>
+              <div class="ctl"><div class="sel" data-path="performance.ram_limit_mb"><button class="sel-btn"><span>4 ГБ</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="0">Без ограничения</button><button data-val="2048">2 ГБ</button><button data-val="4096" class="sel-on">4 ГБ</button><button data-val="8192">8 ГБ</button><button data-val="16384">16 ГБ</button></div></div></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Потоки распознавания</div><div class="d">Больше — быстрее на длинных фразах. Требует перезапуска воркера.</div></div><div class="ctl"><div class="slider"><input type="range" data-path="performance.stt_threads" min="1" max="4" value="2"><span class="sval">2</span></div></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Потоки синтеза</div><div class="d">Параллельная озвучка нескольких ответов.</div></div><div class="ctl"><div class="slider"><input type="range" data-path="performance.tts_threads" min="1" max="2" value="1"><span class="sval">1</span></div></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Потоки языковой модели</div><div class="d">Параллельные запросы к локальной модели.</div></div><div class="ctl"><div class="slider"><input type="range" data-path="performance.llm_threads" min="1" max="16" value="1"><span class="sval">1</span></div></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Потоки макросов</div><div class="d">Сколько макросов выполняется одновременно.</div></div><div class="ctl"><div class="slider"><input type="range" data-path="performance.macro_threads" min="1" max="16" value="4"><span class="sval">4</span></div></div></div>
           </div>
           <div class="sgroup"><div class="gh">Экономный режим</div>
-            <div class="srow"><div class="lbl"><div class="t">Экономить память</div><div class="d">Не держать в памяти локальные модели, которые сейчас не на основном пути. Они поднимутся при первом обращении — первый вызов будет с задержкой.</div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button></div></div>
+            <div class="srow"><div class="lbl"><div class="t">Экономить память</div><div class="d">Не держать в памяти локальные модели, которые сейчас не на основном пути. Они поднимутся при первом обращении — первый вызов будет с задержкой.</div></div><div class="ctl"><button class="sw" data-path="performance.eco_mode" aria-pressed="false"><i></i></button></div></div>
           </div>
           <div class="sgroup"><div class="gh">Ресурсы · текущее потребление</div>
             <div class="restab" id="resources-table-container">
@@ -1896,6 +1907,9 @@ pre, code, .selectable, .selectable * {
               <div class="rr"><span class="nm">Языковая модель</span><span class="vv">…</span></div>
             </div>
             <div class="srow"><div class="lbl"><div class="t">Всего</div></div><div class="ctl"><span class="badge2" id="resources-total-badge">≈ —</span></div></div>
+          </div>
+          <div class="sgroup"><div class="gh">Сброс настроек</div>
+            <div class="srow"><div class="lbl"><div class="t">Сбросить все настройки</div><div class="d">Вернёт все параметры приложения к значениям по умолчанию. Команды и профили сохранятся.</div></div><div class="ctl"><button class="btn danger" id="btn-reset-defaults">Сбросить по умолчанию</button></div></div>
           </div></section>
             <section class="spage" id="sp-voice">
 <div class="sptitle">Голос</div>
@@ -1905,7 +1919,7 @@ pre, code, .selectable, .selectable * {
   <div class="srow"><div class="lbl"><div class="t">Разрешить облачное распознавание</div><div class="d">В режимах «Авто» и «Только облако» провайдер получает запись команды, в том числе после перебивания. Имя для перебивания проверяется локально.</div></div><div class="ctl"><button class="sw" data-path="voice.stt.cloud_enabled" aria-label="Разрешить облачное распознавание" aria-pressed="false"><i></i></button></div></div>
   <div class="srow"><div class="lbl"><div class="t">Режим</div><div class="d">В режиме «Авто» локальная модель распознаёт фразу, если облако вернуло ошибку или пустой текст.</div></div><div class="ctl"><div class="sel" data-path="voice.stt.mode"><button class="sel-btn"><span>Авто: облако с откатом на офлайн</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="offline">Только офлайн</button><button data-val="online">Только облако</button><button data-val="auto" class="sel-on">Авто: облако с откатом на офлайн</button></div></div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Локальный движок</div><div class="d">Движок распознавания для офлайн-режима. GigaAM точнее на русском.</div></div><div class="ctl"><div class="sel" data-path="voice.stt.offline_engine"><button class="sel-btn"><span>GigaAM (локально)</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="gigaam" class="sel-on">GigaAM (локально)</button><button data-val="vosk">Vosk (локально)</button><button data-val="whisper">Whisper.cpp (локально)</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Модель</div><div class="d">Файл модели в папке моделей. Модели скачиваются в менеджере моделей.</div></div><div class="ctl"><div class="sel" data-path="voice.stt.offline_model"><button class="sel-btn"><span>GigaAM v3 RNNT</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">GigaAM v3 RNNT</button><button>GigaAM v2 CTC</button><button>vosk-model-small-ru-0.22 (нет в каталоге)</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Модель</div><div class="d">Файл модели в папке моделей. Модели скачиваются в менеджере моделей.</div></div><div class="ctl"><div class="sel" id="stt-model-sel" data-path="voice.stt.offline_model"><button class="sel-btn"><span>GigaAM v3 CTC</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu" id="stt-model-menu"><button data-val="gigaam-v3-ctc" class="sel-on">GigaAM v3 CTC</button><button data-val="gigaam-v3-rnnt">GigaAM v3 RNNT</button><button data-val="vosk-model-small-ru-0.22">Vosk Small RU 0.22</button></div></div></div></div>
   <div class="notice warn" id="stt-missing-model-notice" style="display:none;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>Модель для выбранного движка не скачана.<button class="btn sm" data-action="open-updates">Менеджер моделей</button></div>
   <div class="srow"><div class="lbl"><div class="t">Облачный провайдер</div><div class="d">Сервис распознавания для онлайн-режима.</div></div><div class="ctl"><div class="sel" data-path="voice.stt.online_provider"><button class="sel-btn"><span>Яндекс SpeechKit</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="yandex" class="sel-on">Яндекс SpeechKit</button><button data-val="google">Google Cloud Speech-to-Text</button><button data-val="azure">Azure Speech</button><button data-val="openai">OpenAI-совместимый (Whisper)</button></div></div></div></div>
   <div class="srow col" data-voice-field="stt-openai"><div class="lbl"><div class="t">Адрес сервиса</div><div class="d">Полный URL метода транскрипции OpenAI-совместимого API. Пусто — адрес OpenAI по умолчанию. Показывается для провайдера «OpenAI-совместимый».</div></div><div class="ctl"><input class="ti full" data-path="voice.stt.online_endpoint" placeholder="https://api.openai.com/v1/audio/transcriptions"></div></div>
@@ -1921,7 +1935,7 @@ pre, code, .selectable, .selectable * {
 </div>
 <div class="sgroup"><div class="gh">Синтез речи (TTS)</div>
   <div class="srow"><div class="lbl"><div class="t">Движок</div><div class="d">Чем озвучивать ответы. Piper — быстрый локальный голос.</div></div><div class="ctl"><div class="sel" data-path="voice.tts.engine"><button class="sel-btn"><span>Piper (локально)</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="piper" class="sel-on">Piper (локально)</button><button data-val="silero">Silero (локально)</button><button data-val="xtts">Coqui XTTS (локально)</button><button data-val="elevenlabs">ElevenLabs</button><button data-val="yandex">Яндекс SpeechKit</button><button data-val="google">Google Cloud TTS</button><button data-val="azure">Azure Speech</button><button data-val="openai">OpenAI-совместимый (OpenRouter…)</button></div></div></div></div>
-  <div class="srow" data-voice-field="tts-voice"><div class="lbl"><div class="t">Голос</div><div class="d">Голос выбранного движка. Свои модели можно загрузить ниже.</div></div><div class="ctl"><div class="sel" data-path="voice.tts.voice"><button class="sel-btn"><span>ru · Денис (Piper)</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">ru · Денис (Piper)</button><button>ru · Ирина (Piper)</button><button>ru · Руслан (Piper)</button></div></div></div></div>
+  <div class="srow" data-voice-field="tts-voice"><div class="lbl"><div class="t">Голос</div><div class="d">Голос выбранного движка. Свои модели можно загрузить ниже.</div></div><div class="ctl"><div class="sel" id="tts-voice-sel" data-path="voice.tts.voice"><button class="sel-btn"><span>ru · Ирина (Piper)</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu" id="tts-voice-menu"><button data-val="ru_RU-irina-medium" class="sel-on">ru · Ирина (Piper)</button><button data-val="ru_RU-denis-medium">ru · Денис (Piper)</button><button data-val="ru_RU-ruslan-medium">ru · Руслан (Piper)</button><button data-val="baya">baya (Silero)</button><button data-val="kseniya">kseniya (Silero)</button><button data-val="aidar">aidar (Silero)</button><button data-val="eugene">eugene (Silero)</button></div></div></div></div>
   <div class="srow col" data-voice-field="tts-yandex"><div class="lbl"><div class="t">Голос SpeechKit</div><div class="d">Идентификатор голоса, например alena или jane.</div></div><div class="ctl"><input class="ti full" data-path="voice.tts.yandex_voice" placeholder="alena" aria-label="Голос SpeechKit"></div></div>
   <div class="srow col" data-voice-field="tts-yandex"><div class="lbl"><div class="t">Каталог SpeechKit</div><div class="d">Для IAM-токена. У API-ключа уже есть каталог.</div></div><div class="ctl"><input class="ti full" data-path="voice.tts.yandex_folder_id" aria-label="Каталог SpeechKit для синтеза"></div></div>
   <div class="srow" data-voice-field="tts-cloud"><div class="lbl"><div class="t">Локальный резерв</div><div class="d">Движок озвучки при сбое облака.</div></div><div class="ctl"><div class="sel" data-path="voice.tts.local_fallback_engine"><button class="sel-btn"><span>Piper</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="piper" class="sel-on">Piper</button><button data-val="silero">Silero</button><button data-val="xtts">Coqui XTTS</button></div></div></div></div>
@@ -1957,7 +1971,7 @@ pre, code, .selectable, .selectable * {
   <div class="notice warn" id="wake-restart-notice" style="display:none;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>Изменения слова активации применятся после перезапуска воркера.<button class="btn sm" id="btn-restart-wake">Перезапустить</button></div>
 </div>
 <div class="sgroup"><div class="gh">Аудио</div>
-  <div class="srow"><div class="lbl"><div class="t">Устройство записи</div><div class="d">Микрофон для распознавания. «Обновить» перечитывает оба списка устройств.</div></div><div class="ctl"><div class="sel" id="audio-input-sel" data-path="voice.audio_input.device"><button class="sel-btn"><span>Системное по умолчанию</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Системное по умолчанию</button><button>Микрофон (Realtek Audio)</button><button>USB-микрофон (Fifine)</button><button>3 (недоступно)</button></div></div><button class="btn" id="btn-refresh-devices" aria-label="Обновить список аудиоустройств">Обновить</button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Устройство записи</div><div class="d">Микрофон для распознавания. «Обновить» перечитывает оба списка устройств.</div></div><div class="ctl"><div class="sel" id="audio-input-sel" data-path="voice.audio_input.device"><button class="sel-btn"><span>Системное по умолчанию</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="" class="sel-on">Системное по умолчанию</button></div></div><button class="btn" id="btn-refresh-devices" aria-label="Обновить список аудиоустройств">Обновить</button></div></div>
   <div class="notice info" id="audio-device-missing-notice" style="display:none;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>Выбранное устройство сейчас недоступно — подключите его или выберите другое.</div>
   <div class="srow">
     <div class="lbl">
@@ -1993,7 +2007,7 @@ pre, code, .selectable, .selectable * {
 <div class="sptitle">Команды</div>
 <div class="spsub">Библиотека макросов профиля: поиск, фильтры по статусу и тегам, папки. По «Редактировать» (или «＋ Команда») команда открывается в полноэкранном редакторе — обзор с триггерами, действия (ноды или список), переменные, звуки и история версий.</div>
 
-<div class="sgroup"><div class="gh">Библиотека <span class="badge2">5</span></div>
+<div class="sgroup"><div class="gh">Библиотека <span class="badge2" id="commands-count-badge">0</span></div>
   <div class="srow col">
     <input class="ti full" id="input-search-commands" placeholder="Поиск команд">
     <div class="sbtns">
@@ -2001,39 +2015,28 @@ pre, code, .selectable, .selectable * {
       <button class="btn" id="btn-edit-command">Редактировать</button>
       <button class="btn" id="btn-create-folder">＋ Папка</button>
       <button class="btn" id="btn-import-command">Импорт…</button>
+      <input type="file" id="input-import-command-file" accept=".json,.ayris" style="display:none;">
     </div>
   </div>
   <div class="srow"><div class="lbl"><div class="t">Фильтры</div><div class="d">Отбор команд по статусу и тегу.</div></div>
     <div class="ctl">
-      <div class="sel"><button class="sel-btn"><span>Все</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Все</button><button>Включённые</button><button>Выключенные</button></div></div>
-      <div class="sel"><button class="sel-btn"><span>Все теги</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Все теги</button><button>работа</button><button>дом</button><button>медиа</button></div></div>
+      <div class="sel" id="sel-cmd-status"><button class="sel-btn"><span>Все</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="all" class="sel-on">Все</button><button data-val="enabled">Включённые</button><button data-val="disabled">Выключенные</button></div></div>
+      <div class="sel" id="sel-cmd-tag"><button class="sel-btn"><span>Все теги</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu" id="sel-cmd-tag-menu"><button data-val="" class="sel-on">Все теги</button></div></div>
     </div>
   </div>
-  <div class="srow"><div class="lbl"><div class="t">Только с конфликтами</div><div class="d">Показывать лишь команды, чьи триггеры пересекаются с другими.</div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Статус операций</div><div class="d">Итог массовых действий, импорта и экспорта. Обычно скрыт, появляется после операции.</div></div><div class="ctl"><span class="badge2 ok">Готово: включено команд — 2 из 2.</span></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Только с конфликтами</div><div class="d">Показывать лишь команды, чьи триггеры пересекаются с другими.</div></div><div class="ctl"><button class="sw" id="sw-cmd-conflicts" aria-pressed="false"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Статус операций</div><div class="d">Итог массовых действий, импорта и экспорта.</div></div><div class="ctl"><span class="badge2 ok" id="commands-status-badge">Загрузка команд…</span></div></div>
 </div>
 
 <div id="commands-list-container">
-<div class="sgroup"><div class="gh">Продуктивность <span class="badge2">2</span></div>
-  <div class="srow"><div class="lbl"><div class="t">Открыть YouTube и найти</div><div class="d">Фраза «открой ютуб и найди…» · 1 триггер · 4 действия</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button><button class="btn sm" data-action="edit-command" data-cmd="Открыть YouTube">Редактировать</button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Заметки со встречи</div><div class="d">Хоткей <span class="kbd">Alt</span> <span class="kbd">Y</span> · 2 триггера · 6 действий</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button><button class="btn sm" data-action="edit-command" data-cmd="Заметки со встречи">Редактировать</button></div></div>
-</div>
-
-<div class="sgroup"><div class="gh">Фокус <span class="badge2">2</span></div>
-  <div class="srow"><div class="lbl"><div class="t">Режим фокуса</div><div class="d">Хоткей <span class="kbd">Ctrl</span> <span class="kbd">Alt</span> <span class="kbd">F</span> · 1 триггер · 5 действий</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button><button class="btn sm" data-action="edit-command" data-cmd="Режим фокуса">Редактировать</button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Заблокировать экран</div><div class="d">Хоткей <span class="kbd">Win</span> <span class="kbd">L</span> · 1 действие <span class="badge2 warn">конфликт триггера</span></div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button><button class="btn sm" data-action="edit-command" data-cmd="Заблокировать экран">Редактировать</button></div></div>
-</div>
-
-<div class="sgroup"><div class="gh">Без группы <span class="badge2">1</span></div>
-  <div class="srow"><div class="lbl"><div class="t">Поздороваться</div><div class="d">Фраза «привет, айрис» · 1 триггер · 2 действия</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button><button class="btn sm" data-action="edit-command" data-cmd="Поздороваться">Редактировать</button></div></div>
-</div>
+  <div class="sgroup"><div class="gh">Команды</div><div class="srow"><div class="lbl"><div class="t" style="color:var(--t4)">Загрузка команд…</div></div></div></div>
 </div>
 
 <div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>Правый клик по команде, папке или нескольким выделенным строкам открывает меню: переименовать, дублировать, включить/выключить, назначить тег, экспортировать и удалить. Строки перетаскиваются между папками, папка сворачивается шевроном.</div>
 
 <div class="sgroup"><div class="gh">Редактор команды</div>
   <div class="srow col"><div class="lbl"><div class="t">Полноэкранный редактор</div><div class="d">«＋ Команда» или «Редактировать» разворачивает команду в редакторе на весь экран. Вкладки: «Обзор» (имя, описание, теги, права администратора, приоритет, кулдаун и триггеры — фраза, клавиша, событие, расписание), «Действия», «Переменные», «Звуки» и «История» версий. Ноды текут слева направо, задержки стоят на связях, двойной клик по ноде ставит точку останова.</div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Вид вкладки «Действия»</div><div class="d">Каким по умолчанию открывать действия команды — нодовым холстом или списком блоков. Переключатель живёт в самом редакторе.</div></div><div class="ctl"><div class="seg" id="seg-command-view"><button class="active">Список</button><button>Ноды</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Вид вкладки «Действия»</div><div class="d">Каким по умолчанию открывать действия команды — нодовым холстом или списком блоков. Переключатель живёт в самом редакторе.</div></div><div class="ctl"><div class="seg" id="seg-command-view"><button data-view="list" class="active">Список</button><button data-view="nodes">Ноды</button></div></div></div>
 </div>
 </section>
             <section class="spage" id="sp-ai">
@@ -2042,9 +2045,9 @@ pre, code, .selectable, .selectable * {
 
 <div class="sgroup"><div class="gh">Режим распознавания</div>
   <div class="srow col"><div class="lbl"><div class="t">Как Айрис понимает фразы</div><div class="d">От режима зависит, участвует ли языковая модель.</div></div><div class="ctl"><div class="seg" id="ai-mode-seg"><button data-mode="commands">Только команды</button><button data-mode="hybrid" class="active">Гибрид</button><button data-mode="ai">Только ИИ</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Только команды</div><div class="d">Айрис выполняет только заготовленные команды и честно сообщает, когда фразу не удалось сопоставить. Модель не используется.</div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Гибрид</div><div class="d">Сначала подбирается команда из библиотеки; если ничего не совпало, фраза уходит модели.</div></div><div class="ctl"><span class="badge2 ok" id="ai-mode-status-badge">выбрано</span></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Только ИИ</div><div class="d">Любая фраза уходит модели; ответ озвучивается.</div></div></div>
+  <div class="srow" data-mode-row="commands"><div class="lbl"><div class="t">Только команды</div><div class="d">Айрис выполняет только заготовленные команды и честно сообщает, когда фразу не удалось сопоставить. Модель не используется.</div></div><div class="ctl"><span class="badge2 ok" style="display:none;">выбрано</span></div></div>
+  <div class="srow" data-mode-row="hybrid"><div class="lbl"><div class="t">Гибрид</div><div class="d">Сначала подбирается команда из библиотеки; если ничего не совпало, фраза уходит модели.</div></div><div class="ctl"><span class="badge2 ok" id="ai-mode-status-badge">выбрано</span></div></div>
+  <div class="srow" data-mode-row="ai"><div class="lbl"><div class="t">Только ИИ</div><div class="d">Любая фраза уходит модели; ответ озвучивается.</div></div><div class="ctl"><span class="badge2 ok" style="display:none;">выбрано</span></div></div>
   <div class="notice warn"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>В этом режиме заготовленные команды не срабатывают напрямую — всё решает модель.</div>
 </div>
 
@@ -2072,14 +2075,14 @@ pre, code, .selectable, .selectable * {
 
 <div class="sgroup"><div class="gh">Рекомендованные модели</div>
   <div class="srow col"><div class="lbl"><div class="t">Оценка по вашей памяти</div><div class="d">Ollama тянет модель по имени; для llama.cpp GGUF скачивается в менеджер моделей.</div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Llama 3.2 1B</div><div class="d">≈808 МБ · Самая лёгкая: понимает команды даже на слабом ноутбуке.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok">влезет</span><button class="btn sm" data-action="download-model" data-model="llama3.2:1b">Загрузить</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Qwen2.5 1.5B Instruct</div><div class="d">≈1.1 ГБ · Крепкий разбор команд при минимальных требованиях.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok">влезет</span><button class="btn sm" data-action="download-model" data-model="qwen2.5:1.5b">Загрузить</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Gemma 2 2B</div><div class="d">≈1.7 ГБ · Живой разговор на скромной машине.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok">влезет</span><button class="btn sm" data-action="download-model" data-model="gemma2:2b">Загрузить</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Qwen2.5 3B Instruct</div><div class="d">≈1.9 ГБ · Хороший баланс: разговор и точные команды.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok">влезет</span><button class="btn sm" data-action="download-model" data-model="qwen2.5:3b">Загрузить</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Llama 3.2 3B</div><div class="d">≈2.0 ГБ · Внятный собеседник среднего размера.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok">влезет</span><button class="btn sm" data-action="download-model" data-model="llama3.2:3b">Загрузить</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Phi-3 Mini 3.8B</div><div class="d">≈2.3 ГБ · Сильная логика при компактном размере.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok">влезет</span><button class="btn sm" data-action="download-model" data-model="phi3:mini">Загрузить</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Qwen2.5 7B Instruct</div><div class="d">≈4.6 ГБ · Разговор ближе к облачному — для крепкого железа. · впритык</div></div><div class="ctl"><div class="sbtns"><span class="badge2">впритык</span><button class="btn sm" data-action="download-model" data-model="qwen2.5:7b">Загрузить</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Gemma 2 9B</div><div class="d">≈5.6 ГБ · Самая умная из списка — нужен игровой ПК.</div></div><div class="ctl"><div class="sbtns"><span class="badge2">не влезет</span><button class="btn sm" data-action="download-model" data-model="gemma2:9b">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Llama 3.2 1B</div><div class="d">≈808 МБ · Самая лёгкая: понимает команды даже на слабом ноутбуке.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok" data-ram-mb="1500">проверка…</span><button class="btn sm" data-action="download-model" data-model="llama3.2:1b">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Qwen2.5 1.5B Instruct</div><div class="d">≈1.1 ГБ · Крепкий разбор команд при минимальных требованиях.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok" data-ram-mb="2000">проверка…</span><button class="btn sm" data-action="download-model" data-model="qwen2.5:1.5b">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Gemma 2 2B</div><div class="d">≈1.7 ГБ · Живой разговор на скромной машине.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok" data-ram-mb="2800">проверка…</span><button class="btn sm" data-action="download-model" data-model="gemma2:2b">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Qwen2.5 3B Instruct</div><div class="d">≈1.9 ГБ · Хороший баланс: разговор и точные команды.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok" data-ram-mb="3200">проверка…</span><button class="btn sm" data-action="download-model" data-model="qwen2.5:3b">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Llama 3.2 3B</div><div class="d">≈2.0 ГБ · Внятный собеседник среднего размера.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok" data-ram-mb="3400">проверка…</span><button class="btn sm" data-action="download-model" data-model="llama3.2:3b">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Phi-3 Mini 3.8B</div><div class="d">≈2.3 ГБ · Сильная логика при компактном размере.</div></div><div class="ctl"><div class="sbtns"><span class="badge2 ok" data-ram-mb="4000">проверка…</span><button class="btn sm" data-action="download-model" data-model="phi3:mini">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Qwen2.5 7B Instruct</div><div class="d">≈4.6 ГБ · Разговор ближе к облачному — для крепкого железа.</div></div><div class="ctl"><div class="sbtns"><span class="badge2" data-ram-mb="7500">проверка…</span><button class="btn sm" data-action="download-model" data-model="qwen2.5:7b">Загрузить</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Gemma 2 9B</div><div class="d">≈5.6 ГБ · Самая умная из списка — нужен игровой ПК.</div></div><div class="ctl"><div class="sbtns"><span class="badge2" data-ram-mb="9500">проверка…</span><button class="btn sm" data-action="download-model" data-model="gemma2:9b">Загрузить</button></div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Свой файл .gguf (llama.cpp)</div><div class="d">Путь к файлу минует каталог — встроенный движок грузит модель напрямую.</div></div><div class="ctl"><div class="sbtns"><button class="btn" id="btn-pick-gguf">Выбрать файл .gguf…</button><span class="badge2" id="gguf-status">Файл модели не выбран — скачайте или укажите .gguf.</span></div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Статус каталога</div><div class="d">Сообщения о загрузке моделей.</div></div><div class="ctl"><span class="badge2" id="ai-catalog-status">Загрузка доступна только для Ollama и llama.cpp.</span></div></div>
 </div>
@@ -2111,8 +2114,7 @@ pre, code, .selectable, .selectable * {
   <div class="srow col"><div class="lbl"><div class="t">Белый список папок</div><div class="d">Читать, писать и удалять файлы Айрис может только внутри этих папок. Пусто — файловые действия отключены. Относится и к агенту, и к обычным командам.</div></div></div>
   <div class="srow"><div class="lbl"><div class="t" id="safe-file-consent-label">Корзина и перемещение без подтверждения</div><div class="d">Только в разрешённых папках и без замены существующих файлов. Удаление навсегда требует подтверждения. Разрешение сохраняется после перезапуска.</div></div><div class="ctl"><button class="sw" id="ai-file-consent-toggle" data-path="actions.files.allow_safe_without_confirmation" aria-labelledby="safe-file-consent-label" aria-pressed="false"><i></i></button></div></div>
   <div id="ai-allowed-dirs-container">
-    <div class="srow"><div class="lbl"><div class="t">C:\Users\Артём\Documents</div></div><div class="ctl"><button class="btn sm" data-action="remove-dir" data-dir="C:\Users\Артём\Documents">Удалить</button></div></div>
-    <div class="srow"><div class="lbl"><div class="t">C:\Users\Артём\Downloads</div></div><div class="ctl"><button class="btn sm" data-action="remove-dir" data-dir="C:\Users\Артём\Downloads">Удалить</button></div></div>
+    <div class="srow"><div class="lbl"><div class="t" style="color:var(--t4)">Загрузка списка папок…</div></div></div>
   </div>
   <div class="srow"><div class="lbl"><div class="t">Добавить папку</div><div class="d">Нативный выбор папки, доступной файловым действиям.</div></div><div class="ctl"><button class="btn primary" id="btn-add-whitelist-dir">Добавить папку…</button></div></div>
 </div>
@@ -2140,23 +2142,17 @@ pre, code, .selectable, .selectable * {
 <div class="spsub">Системные сочетания ассистента и горячие клавиши команд. Назначайте и меняйте комбинации, разрешайте конфликты и включайте перехват клавиш для полноэкранных игр.</div>
 
 <div class="sgroup"><div class="gh">Системные горячие клавиши</div>
-  <div class="hkrow"><span class="hk-nm">Push-to-Talk</span><span class="hk-ks"><span class="kbd">Ctrl</span><span class="kbd">Shift</span><span class="kbd">Space</span></span><button class="btn sm" data-action="edit-hotkey" data-key="ptt">Изменить</button></div>
-  <div class="hkrow"><span class="hk-nm">Режим Wake Word</span><span class="hk-ks"><span class="kbd">Ctrl</span><span class="kbd">Shift</span><span class="kbd">A</span></span><button class="btn sm" data-action="edit-hotkey" data-key="wake">Изменить</button></div>
-  <div class="hkrow"><span class="hk-nm">Оверлей</span><span class="hk-ks"><span class="kbd">Ctrl</span><span class="kbd">Shift</span><span class="kbd">O</span></span><button class="btn sm" data-action="edit-hotkey" data-key="overlay">Изменить</button></div>
-  <div class="hkrow"><span class="hk-nm">Mute микрофона</span><span class="hk-ks"><span class="kbd">Ctrl</span><span class="kbd">Shift</span><span class="kbd">M</span></span><button class="btn sm" data-action="edit-hotkey" data-key="mute">Изменить</button></div>
-  <div class="hkrow"><span class="hk-nm">Отмена действия</span><span class="hk-ks"><span class="kbd">Esc</span></span><button class="btn sm" data-action="edit-hotkey" data-key="cancel">Изменить</button></div>
+  <div id="hk-system-list"><div class="hkrow"><span class="hk-nm" style="color:var(--t4)">Загрузка горячих клавиш…</span></div></div>
   <div class="hkrow"><span class="hk-nm">Сбросить системные к значениям по умолчанию</span><span class="hk-ks"><button class="btn danger sm" id="btn-reset-system-hotkeys">Сбросить все системные</button></span></div>
 </div>
 
 <div class="sgroup"><div class="gh">Горячие клавиши команд</div>
-  <div class="hkrow"><span class="hk-nm">Открыть YouTube</span><span class="hk-ks"><span class="kbd">Alt</span><span class="kbd">Y</span></span><button class="btn sm" data-action="edit-cmd-hotkey" data-cmd="Открыть YouTube">Изменить</button><button class="btn sm" data-action="clear-cmd-hotkey" data-cmd="Открыть YouTube">Очистить</button></div>
-  <div class="hkrow"><span class="hk-nm">Заблокировать компьютер</span><span class="hk-ks"><span class="kbd">Win</span><span class="kbd">L</span></span><button class="btn sm" data-action="edit-cmd-hotkey" data-cmd="Заблокировать компьютер">Изменить</button><button class="btn sm" data-action="clear-cmd-hotkey" data-cmd="Заблокировать компьютер">Очистить</button></div>
-  <div class="hkrow"><span class="hk-nm">Снимок экрана</span><span class="hk-ks"><button class="btn sm" data-action="assign-cmd-hotkey" data-cmd="Снимок экрана">Назначить</button></span></div>
+  <div id="hk-commands-list"><div class="hkrow"><span class="hk-nm" style="color:var(--t4)">Загрузка команд…</span></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Работа в играх</div>
   <div class="srow"><div class="lbl"><div class="t">Работа в играх через Interception</div><div class="d">Перехватывать клавиши драйвером Interception, чтобы хоткеи срабатывали в полноэкранных играх, которые прячут обычные горячие клавиши Windows.</div></div><div class="ctl"><button class="sw" id="sw-interception-toggle" aria-pressed="false"><i></i></button></div></div>
-  <div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>Нужен драйвер Interception. Пока он не установлен, перехват в играх недоступен, а глобальные сочетания могут не срабатывать поверх полноэкранных окон.<button class="btn sm" id="btn-download-interception">Скачать драйвер Interception</button></div>
+  <div class="notice info" id="notice-interception" style="display:none;"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span id="interception-notice-text" style="flex:1">Нужен драйвер Interception. Пока он не установлен, перехват в играх недоступен, а глобальные сочетания могут не срабатывать поверх полноэкранных окон.</span><button class="btn sm" id="btn-download-interception">Скачать драйвер Interception</button></div>
 </div>
 </section>
             <section class="spage" id="sp-overlay">
@@ -2169,69 +2165,69 @@ pre, code, .selectable, .selectable * {
 </div>
 
 <div class="sgroup"><div class="gh">Запуск</div>
-  <div class="srow"><div class="lbl"><div class="t">Показывать окно при запуске</div><div class="d">Открывать панель Ayris при старте. Выключено — программа ждёт в трее.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_on_startup" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Показывать окно при запуске</div><div class="d">Открывать панель Ayris при старте. Выключено — программа ждёт в трее.</div></div><div class="ctl"><button class="sw" data-path="overlay.enabled" aria-pressed="true"><i></i></button></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Аватар</div>
   <div class="srow col"><div class="lbl"><div class="t">Предпросмотр</div><div class="d">Предпросмотр отражает правки сразу — переключите состояние кнопками.</div></div><div class="ctl"><div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>Живой предпросмотр аватара обновляется из несохранённых правок.</div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Состояние предпросмотра</div><div class="d">Как аватар выглядит в каждом из пяти состояний.</div></div><div class="ctl"><div class="seg" id="seg-state-preview"><button data-state="idle" class="active">Покой</button><button data-state="listening">Слушаю</button><button data-state="thinking">Думаю</button><button data-state="speaking">Говорю</button><button data-state="error">Ошибка</button></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Замер отрисовки</div><div class="d">Кадры, время кадра, число точек и движок. Прочерк — у WebGL-сферы метрик нет.</div></div><div class="ctl"><span class="sval">60 к/с · 16.6 мс/кадр · 600 точек · Canvas</span></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Замер отрисовки</div><div class="d">Текущая частота кадров и время кадра в окне.</div></div><div class="ctl"><span class="sval" id="overlay-perf-readout">— к/с · — мс/кадр · WebGL</span></div></div>
   <div class="srow"><div class="lbl"><div class="t">Аватар</div><div class="d">Что показывать в панели — нейросферу или икосаэдр. Ниже — настройки выбранной фигуры.</div></div><div class="ctl"><div class="seg" id="seg-avatar-choice"><button class="active" data-val="sphere">Сфера</button><button data-val="icosa">Икосаэдр</button></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Сфера</div>
   <div class="srow col"><div class="lbl"><div class="t">Настройки сферы</div><div class="d">Форма и движение нейросферы.</div></div><div class="ctl"><div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>Действуют, когда аватар — Сфера.</div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Количество точек</div><div class="d">Плотность сетки сферы. Больше — красивее, но дороже в отрисовке.</div></div><div class="ctl"><div class="slider"><input type="range" min="100" max="3000" value="600" data-path="overlay.sphere_points" data-unit=" точек"><span class="sval">600 точек</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Скорость вращения</div><div class="d">Как быстро сфера вращается вокруг оси.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.sphere_rotation_speed" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Пульсация в «Слушаю»</div><div class="d">Насколько сильно сфера дышит, пока слушает вас.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.sphere_pulse_speed" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Волны в «Говорю»</div><div class="d">Интенсивность волн по поверхности во время ответа.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.sphere_wave_intensity" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Скорость вращения</div><div class="d">Как быстро сфера вращается вокруг оси.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.rotation_speed" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Пульсация в «Слушаю»</div><div class="d">Насколько сильно сфера дышит, пока слушает вас.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.pulse_amplitude" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Волны в «Говорю»</div><div class="d">Интенсивность волн по поверхности во время ответа.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.wave_intensity" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Икосаэдр</div>
   <div class="srow col"><div class="lbl"><div class="t">Настройки икосаэдра</div><div class="d">Облик и движение каркасной фигуры.</div></div><div class="ctl"><div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>Действуют, когда аватар — Икосаэдр.</div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Облик фигуры</div><div class="d">Цвет и заливка икосаэдра: «Текущий» — глубокий и контрастный, «Прежний» — светлее и целиком залит светом.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>Текущий — глубокий, насыщенный</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Текущий — глубокий, насыщенный</button><button>Прежний — ярче и залит светом</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Непрозрачность фигуры</div><div class="d">Насколько плотный икосаэдр. Меньше — прозрачнее и воздушнее.</div></div><div class="ctl"><div class="slider"><input type="range" min="10" max="100" value="55" data-unit=" %"><span class="sval">55 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Прокрутка в «Спокойствии»</div><div class="d">Скорость медленного вращения фигуры в покое.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Слушает»: повороты по горизонтали</div><div class="d">Частота переворотов всей фигуры вокруг вертикальной оси, пока слушает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Слушает»: повороты по вертикали</div><div class="d">Частота переворотов всей фигуры вокруг горизонтальной оси, пока слушает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Думает»: повороты по горизонтали</div><div class="d">Частота переворотов всей фигуры вокруг вертикальной оси, пока думает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Думает»: повороты по вертикали</div><div class="d">Частота переворотов всей фигуры вокруг горизонтальной оси, пока думает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Спокойствие»: проворот граней</div><div class="d">Скорость проворота граней-«шапок» в покое (0 — выключено).</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="0" data-unit=" %"><span class="sval">0 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Слушает»: проворот граней</div><div class="d">Скорость проворота граней-«шапок», пока слушает (0 — выключено).</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="0" data-unit=" %"><span class="sval">0 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Думает»: проворот граней</div><div class="d">Скорость проворота граней-«шапок», пока думает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">«Говорит»: проворот граней</div><div class="d">Скорость проворота граней-«шапок» во время ответа.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Эффект стыковки граней</div><div class="d">Как «шапки» встают на место: кольца, искры, волны или их сочетания.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>1 — кольца</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">1 — кольца</button><button>2 — искры</button><button>3 — кольца и искры</button><button>4 — волны от шва</button><button>5 — кольца и волны</button><button>6 — искры и волны</button><button>7 — всё вместе</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Облик фигуры</div><div class="d">Цвет и заливка икосаэдра: «Текущий» — глубокий и контрастный, «Прежний» — светлее и целиком залит светом.</div></div><div class="ctl"><div class="sel" data-path="overlay.icosa_palette"><button class="sel-btn"><span>Текущий — глубокий, насыщенный</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="violet" class="sel-on">Текущий — глубокий, насыщенный</button><button data-val="legacy">Прежний — ярче и залит светом</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Непрозрачность фигуры</div><div class="d">Насколько плотный икосаэдр. Меньше — прозрачнее и воздушнее.</div></div><div class="ctl"><div class="slider"><input type="range" min="10" max="100" value="55" data-path="overlay.icosa_opacity" data-factor="100" data-unit=" %"><span class="sval">55 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Прокрутка в «Спокойствии»</div><div class="d">Скорость медленного вращения фигуры в покое.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.icosa_calm_spin" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Слушает»: повороты по горизонтали</div><div class="d">Частота переворотов всей фигуры вокруг вертикальной оси, пока слушает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.icosa_listen_rot_h" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Слушает»: повороты по вертикали</div><div class="d">Частота переворотов всей фигуры вокруг горизонтальной оси, пока слушает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.icosa_listen_rot_v" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Думает»: повороты по горизонтали</div><div class="d">Частота переворотов всей фигуры вокруг вертикальной оси, пока думает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.icosa_think_rot_h" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Думает»: повороты по вертикали</div><div class="d">Частота переворотов всей фигуры вокруг горизонтальной оси, пока думает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.icosa_think_rot_v" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Спокойствие»: проворот граней</div><div class="d">Скорость проворота граней-«шапок» в покое (0 — выключено).</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="0" data-path="overlay.icosa_calm_twist" data-factor="100" data-unit=" %"><span class="sval">0 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Слушает»: проворот граней</div><div class="d">Скорость проворота граней-«шапок», пока слушает (0 — выключено).</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="0" data-path="overlay.icosa_listen_twist" data-factor="100" data-unit=" %"><span class="sval">0 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Думает»: проворот граней</div><div class="d">Скорость проворота граней-«шапок», пока думает.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.icosa_think_twist" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">«Говорит»: проворот граней</div><div class="d">Скорость проворота граней-«шапок» во время ответа.</div></div><div class="ctl"><div class="slider"><input type="range" min="0" max="300" value="100" data-path="overlay.icosa_speak_twist" data-factor="100" data-unit=" %"><span class="sval">100 %</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Эффект стыковки граней</div><div class="d">Как «шапки» встают на место: кольца, искры, волны или их сочетания.</div></div><div class="ctl"><div class="sel" data-path="overlay.icosa_dock_variant"><button class="sel-btn"><span>1 — кольца</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="1" class="sel-on">1 — кольца</button><button data-val="2">2 — искры</button><button data-val="3">3 — кольца и искры</button><button data-val="4">4 — волны от шва</button><button data-val="5">5 — кольца и волны</button><button data-val="6">6 — искры и волны</button><button data-val="7">7 — всё вместе</button></div></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Экономия анимаций</div>
-  <div class="srow"><div class="lbl"><div class="t">Анимации сферы</div><div class="d">Общий выключатель. Выключено — сфера замирает и не тратит кадры.</div></div><div class="ctl"><button class="sw" data-path="overlay.particles_enabled" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Вращение</div><div class="d">Медленный поворот сферы вокруг оси.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Пульсация</div><div class="d">Дыхание сферы в состоянии «Слушаю».</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Волны</div><div class="d">Волны по поверхности в состоянии «Говорю».</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Вспышка при ошибке</div><div class="d">Резкая вспышка сферы, когда что-то пошло не так.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Частота кадров</div><div class="d">Потолок кадров в секунду для сферы. «Авто» — по частоте дисплея.</div></div><div class="ctl"><div class="sel" data-path="overlay.fps_limit"><button class="sel-btn"><span>60</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="30">30</button><button data-val="60" class="sel-on">60</button><button data-val="0">Авто</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Замирать при скрытии окна</div><div class="d">Не рисовать сферу, пока окно свёрнуто или спрятано в трей.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Анимации сферы</div><div class="d">Общий выключатель. Выключено — сфера замирает и не тратит кадры.</div></div><div class="ctl"><button class="sw" data-path="overlay.animations" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Вращение</div><div class="d">Медленный поворот сферы вокруг оси.</div></div><div class="ctl"><button class="sw" data-path="overlay.rotation" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Пульсация</div><div class="d">Дыхание сферы в состоянии «Слушаю».</div></div><div class="ctl"><button class="sw" data-path="overlay.pulsation" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Волны</div><div class="d">Волны по поверхности в состоянии «Говорю».</div></div><div class="ctl"><button class="sw" data-path="overlay.waves" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Вспышка при ошибке</div><div class="d">Резкая вспышка сферы, когда что-то пошло не так.</div></div><div class="ctl"><button class="sw" data-path="overlay.error_flash" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Частота кадров</div><div class="d">Потолок кадров в секунду для сферы.</div></div><div class="ctl"><div class="sel" data-path="overlay.target_fps"><button class="sel-btn"><span>60</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="15">15</button><button data-val="30">30</button><button data-val="60" class="sel-on">60</button><button data-val="120">120</button><button data-val="144">144</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Замирать при скрытии окна</div><div class="d">Не рисовать сферу, пока окно свёрнуто или спрятано в трей.</div></div><div class="ctl"><button class="sw" data-path="overlay.stop_when_hidden" aria-pressed="true"><i></i></button></div></div>
   <div class="srow col"><div class="lbl"><div class="t">Пресеты</div><div class="d">Выставляют связанные параметры сферы разом, минуя задержку сохранения.</div></div><div class="ctl"><div class="sbtns" id="seg-presets"><button class="btn" data-preset="pretty">Красиво</button><button class="btn" data-preset="balanced">Сбалансированно</button><button class="btn" data-preset="eco">Экономно</button></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Диалог</div>
-  <div class="srow"><div class="lbl"><div class="t">Показывать лог диалога</div><div class="d">Столбец реплик под сферой. Выключено — остаётся только сфера.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Строк в логе</div><div class="d">Сколько последних реплик держать в столбце диалога.</div></div><div class="ctl"><div class="slider"><input type="range" min="1" max="50" value="6" data-unit=" строк"><span class="sval">6 строк</span></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Показывать распознанную речь</div><div class="d">Добавлять в лог то, что вы сказали.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Показывать ответы</div><div class="d">Добавлять в лог ответы Ayris.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Показывать ошибки</div><div class="d">Добавлять в лог сбои действий и макросов.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Показывать лог диалога</div><div class="d">Столбец реплик под сферой. Выключено — остаётся только сфера.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_log" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Строк в логе</div><div class="d">Сколько последних реплик держать в столбце диалога.</div></div><div class="ctl"><div class="slider"><input type="range" min="1" max="50" value="6" data-path="overlay.log_lines" data-unit=" строк"><span class="sval">6 строк</span></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Показывать распознанную речь</div><div class="d">Добавлять в лог то, что вы сказали.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_transcript" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Показывать ответы</div><div class="d">Добавлять в лог ответы Ayris.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_answers" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Показывать ошибки</div><div class="d">Добавлять в лог сбои действий и макросов.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_errors" aria-pressed="true"><i></i></button></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Блоки управления</div>
-  <div class="srow"><div class="lbl"><div class="t">Кнопка микрофона</div><div class="d">Кнопка включения прослушивания.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Строка таймеров</div><div class="d">Активные таймеры и напоминания.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Селектор профиля</div><div class="d">Переключатель профиля голоса.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Кнопка настроек</div><div class="d">Кнопка-гамбургер, открывающая настройки.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Поле текстового ввода</div><div class="d">Строка ввода команд текстом рядом с микрофоном.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Кнопка микрофона</div><div class="d">Кнопка включения прослушивания.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_mic" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Строка таймеров</div><div class="d">Активные таймеры и напоминания.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_timers" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Селектор профиля</div><div class="d">Переключатель профиля голоса.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_profile" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Кнопка настроек</div><div class="d">Кнопка-гамбургер, открывающая настройки.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_settings_button" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Поле текстового ввода</div><div class="d">Строка ввода команд текстом рядом с микрофоном.</div></div><div class="ctl"><button class="sw" data-path="overlay.show_text_input" aria-pressed="true"><i></i></button></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Тема сферы</div>
-  <div class="srow"><div class="lbl"><div class="t">Следовать системной теме</div><div class="d">Переключать светлую и тёмную тему вслед за Windows.</div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Следовать системной теме</div><div class="d">Переключать светлую и тёмную тему вслед за Windows.</div></div><div class="ctl"><button class="sw" data-path="overlay.follow_system_theme" aria-pressed="false"><i></i></button></div></div>
   <div class="srow col"><div class="lbl"><div class="t">Палитра темы</div><div class="d">Образцы активной темы — только отражение эффекта.</div></div><div class="ctl"><div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>Фон · Панель · Акцент · Текст настраиваются на вкладке «Общие».</div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Акцент сферы</div><div class="d">Свой цвет свечения сферы. «Из темы» — наследовать акцент оформления.</div></div><div class="ctl"><div class="sbtns"><button class="btn" id="btn-pick-accent">Выбрать цвет</button><button class="btn sm" id="btn-clear-accent">Из темы</button><span class="badge2" id="accent-status">Из темы оформления</span></div></div></div>
 </div>
@@ -2294,8 +2290,8 @@ pre, code, .selectable, .selectable * {
 </div>
 <div class="sgroup"><div class="gh">Папка данных</div>
   <div class="restab">
-    <div class="rr"><span class="nm">Данные и модели хранятся в</span><span class="vv" id="data-folder-path">D:\Ayris\data</span></div>
-    <div class="rr"><span class="nm">Расположение</span><span class="vv" id="data-folder-info">выбранная папка · свободно на диске 214 ГБ</span></div>
+    <div class="rr"><span class="nm">Данные и модели хранятся в</span><span class="vv" id="data-folder-path">Загрузка…</span></div>
+    <div class="rr"><span class="nm">Расположение</span><span class="vv" id="data-folder-info">Загрузка…</span></div>
   </div>
   <div class="srow col"><div class="lbl"><div class="t">Перенос папки данных</div><div class="d">Здесь хранятся модели, база и настройки. По умолчанию это системный диск. Папку можно перенести на другой диск — данные скопируются, а новая папка вступит в силу после перезапуска Ayris.</div></div><div class="ctl"><div class="sbtns"><button class="btn" data-folder="root">Открыть папку</button><button class="btn primary" id="btn-change-models-folder">Изменить папку…</button></div></div></div>
 </div>
@@ -2349,37 +2345,24 @@ pre, code, .selectable, .selectable * {
     </div>
     <div id="devtools-module-overrides" class="d" style="margin-top:6px; color:var(--t3);">Сейчас переопределений по модулям нет.</div>
   </div>
-  <div class="srow"><div class="lbl"><div class="t">Автопрокрутка</div><div class="d">Держать прокрутку внизу, у самых свежих строк.</div></div><div class="ctl"><button class="sw" aria-pressed="true"><i></i></button></div></div>
-  <div class="srow col"><div class="lbl"><div class="t">Последние события</div><div class="d">Формат строки: время · уровень · модуль · [request_id] · сообщение. Цвет — по уровню.</div></div><div class="ctl"><textarea class="ta ro" id="devtools-recent-logs" rows="7" readonly>14:27:58  INFO   ayris.core.app  Ayris запущен, воркеры подняты
-14:28:03  INFO   ayris.core.pipeline  [r-7f3a] команда «Открыть YouTube» выполнена
-14:29:40  DEBUG  ayris.audio.stt  сегмент 1.8 с → «поставь музыку»
-14:30:11  WARN   ayris.audio.stt  переподключение к облаку
-14:30:12  INFO   ayris.audio.stt  соединение восстановлено
-14:31:02  ERROR  ayris.nlu.llm  [r-7f41] таймаут 30 с
-14:31:05  INFO   ayris.nlu.llm  ответ получен за 2.4 с</textarea></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Автопрокрутка</div><div class="d">Держать прокрутку внизу, у самых свежих строк.</div></div><div class="ctl"><button class="sw" id="sw-devtools-autoscroll" aria-pressed="true"><i></i></button></div></div>
+  <div class="srow col"><div class="lbl"><div class="t">Последние события</div><div class="d">Формат строки: время · уровень · модуль · [request_id] · сообщение. Цвет — по уровню.</div></div><div class="ctl"><textarea class="ta ro" id="devtools-recent-logs" rows="7" readonly placeholder="Журнал загружается…"></textarea></div></div>
   <div class="srow"><div class="lbl"><div class="t">Действия с журналом</div><div class="d">Открыть каталог логов в проводнике, скопировать видимые строки или очистить вид.</div></div><div class="ctl"><div class="sbtns"><button class="btn" data-folder="logs">Открыть папку логов</button><button class="btn" id="btn-devtools-copy-logs">Скопировать видимое</button><button class="btn" id="btn-devtools-clear-logs">Очистить</button></div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Экспорт для баг-репорта</div><div class="d">Собрать zip-архив с логами (значения замаскированы). Отправьте файл разработчику вручную — Ayris ничего никуда не загружает.</div></div><div class="ctl"><div class="sbtns"><button class="btn primary" id="btn-export-report">Экспорт лога для баг-репорта…</button><button class="btn" data-folder="root">Открыть папку архива</button><span class="badge2" id="export-status-badge"></span></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Пайплайн</div>
-  <div class="srow col"><div class="lbl"><div class="t">Проходы</div><div class="d">Каждый проход: распознавание → интент → действие → результат, с таймингами. Двойной клик по строке — перейти к её логу.</div></div><div class="ctl"><textarea class="ta ro" rows="5" readonly>14:31:02  r-7f41  «поставь музыку»   media.play   ЯндексМузыка    успех          420 мс
-14:30:11  r-7f3a  «который час»      time.now     —               успех           38 мс
-14:29:40  r-7f39  «ткрой ют»         —            —               не распознано   12 мс</textarea></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Фильтр по результату</div><div class="d">Показать только проходы с выбранным исходом; «К логу» — открыть выбранный проход в журнале.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>Все результаты</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Все результаты</button><button>Успех</button><button>Ошибка</button><button>Отменено</button><button>Таймаут</button><button>Отклонено</button><button>Не распознано</button></div></div><button class="btn" id="btn-goto-log">К логу</button></div></div>
+  <div class="srow col"><div class="lbl"><div class="t">Проходы</div><div class="d">Каждый проход: распознавание → интент → действие → результат, с таймингами.</div></div><div class="ctl"><textarea class="ta ro" id="devtools-pipeline-output" rows="5" readonly placeholder="Проходов пайплайна пока нет."></textarea></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Фильтр по результату</div><div class="d">Показать только проходы с выбранным исходом; «К логу» — открыть журнал.</div></div><div class="ctl"><div class="sel" id="sel-devtools-pipeline-filter"><button class="sel-btn"><span>Все результаты</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="" class="sel-on">Все результаты</button><button data-val="ok">Успех</button><button data-val="error">Ошибка</button><button data-val="cancelled">Отменено</button><button data-val="timeout">Таймаут</button><button data-val="denied">Отклонено</button><button data-val="unmatched">Не распознано</button></div></div><button class="btn" id="btn-goto-log">К логу</button></div></div>
   <div class="srow col"><div class="lbl"><div class="t">Команда текстом</div><div class="d">Идёт тем же путём, что голос: опасное действие спросит подтверждение. Up/Down — история, Enter — выполнить.</div></div><div class="ctl"><input class="ti full" id="devtools-cmd-input" placeholder="Команда текстом, напр. «который час»"></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Сухой прогон</div><div class="d">Разобрать команду, но не выполнять её.</div></div><div class="ctl"><button class="sw" aria-pressed="false"><i></i></button></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Сухой прогон</div><div class="d">Разобрать команду, но не выполнять её.</div></div><div class="ctl"><button class="sw" id="sw-devtools-dry-run" aria-pressed="false"><i></i></button></div></div>
   <div class="srow"><div class="lbl"><div class="t">Выполнить команду</div><div class="d">Прогнать введённую команду через пайплайн или повторить последнюю из истории.</div></div><div class="ctl"><div class="sbtns"><button class="btn primary" id="btn-devtools-run">Выполнить</button><button class="btn" id="btn-devtools-repeat">Повторить последнюю</button></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Консоль (REPL)</div>
   <div class="notice warn" id="notice-repl-consent"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>Консоль выполняет любой код Python в контексте приложения — с полным доступом к настройкам, базе и командам. Ошибка здесь может повредить данные. Автозапуска сохранённых сниппетов нет; каждый ввод пишется в журнал безопасности.<button class="btn sm" id="btn-repl-consent">Понимаю риски</button></div>
   <div class="srow col"><div class="lbl"><div class="t">Ввод Python</div><div class="d">Enter — выполнить, Shift+Enter — перенос, Up/Down — история, Tab — автодополнение, Esc — прервать. Выполнение идёт в фоновом потоке.</div></div><div class="ctl"><textarea class="ta" id="devtools-repl-input" rows="2" placeholder="напр. pipeline.run_text(«который час»)"></textarea><button class="btn primary" id="btn-devtools-repl-run">Выполнить</button></div></div>
-  <div class="srow col"><div class="lbl"><div class="t">Вывод</div><div class="d">Эхо ввода, результат и ошибки. Только чтение.</div></div><div class="ctl"><textarea class="ta ro" id="devtools-repl-output" rows="4" readonly>>>> app.config.voice.wake.enabled
-True
->>> list(app.commands.all())[:2]
-['Открыть YouTube', 'Поставь музыку']
->>> pipeline.run_text(«который час»)
-Результат: успех · интент: time.now · ответ: «Сейчас 14:31»</textarea></div></div>
+  <div class="srow col"><div class="lbl"><div class="t">Вывод</div><div class="d">Эхо ввода, результат и ошибки. Только чтение.</div></div><div class="ctl"><textarea class="ta ro" id="devtools-repl-output" rows="4" readonly placeholder="Вывод консоли появится здесь."></textarea></div></div>
   <div class="srow"><div class="lbl"><div class="t">Управление выводом</div><div class="d">Прервать выполняющуюся команду (best-effort) или очистить область вывода.</div></div><div class="ctl"><div class="sbtns"><button class="btn" id="btn-devtools-repl-cancel">Прервать</button><button class="btn" id="btn-devtools-repl-clear">Очистить вывод</button></div></div></div>
 </div>
 
@@ -2413,7 +2396,7 @@ True
   <div class="srow"><div class="lbl"><div class="t">История команд</div><div class="d">Удалять записи истории старше выбранного срока.</div></div><div class="ctl"><div class="sel" data-path="privacy.history_retention_days"><button class="sel-btn"><span>Никогда</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="0" class="sel-on">Никогда</button><button data-val="7">7 дней</button><button data-val="30">30 дней</button><button data-val="90">90 дней</button></div></div></div></div>
   <div class="srow"><div class="lbl"><div class="t">История буфера обмена</div><div class="d">Незакреплённые записи буфера старше срока удаляются автоматически.</div></div><div class="ctl"><div class="sel" data-path="privacy.clipboard_retention_days"><button class="sel-btn"><span>Никогда</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="0" class="sel-on">Никогда</button><button data-val="7">7 дней</button><button data-val="30">30 дней</button><button data-val="90">90 дней</button></div></div></div></div>
   <div class="srow"><div class="lbl"><div class="t">Журнал аудита</div><div class="d">Записи аудита старше срока удаляются. По умолчанию аудит не чистится.</div></div><div class="ctl"><div class="sel" data-path="privacy.audit_retention_days"><button class="sel-btn"><span>Никогда</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="0" class="sel-on">Никогда</button><button data-val="7">7 дней</button><button data-val="30">30 дней</button><button data-val="90">90 дней</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Выполнить очистку сейчас</div><div class="d">Автоочистка ещё не выполнялась. Очистка по срокам также идёт при старте и раз в сутки.</div></div><div class="ctl"><div class="sbtns"><button class="btn" id="btn-privacy-cleanup">Выполнить очистку сейчас</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Выполнить очистку сейчас</div><div class="d" id="privacy-cleanup-status">Автоочистка ещё не выполнялась. Очистка по срокам также идёт при старте и раз в сутки.</div></div><div class="ctl"><div class="sbtns"><button class="btn" id="btn-privacy-cleanup">Выполнить очистку сейчас</button></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Удаление данных</div>
@@ -2426,33 +2409,32 @@ True
 </div>
 
 <div class="sgroup"><div class="gh">Журнал аудита</div>
-  <div class="srow"><div class="lbl"><div class="t">Период</div><div class="d">Показывать записи аудита за выбранный период.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>За всё время</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">За всё время</button><button>За сутки</button><button>За неделю</button><button>За месяц</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Результат</div><div class="d">Фильтр по исходу команды.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>Любой результат</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Любой результат</button><button>Успех</button><button>Ошибка</button><button>Отменено</button><button>Таймаут</button><button>Отказано</button><button>Не распознано</button></div></div></div></div>
-  <div class="srow"><div class="lbl"><div class="t">Админ-права</div><div class="d">Фильтр по требованию прав администратора.</div></div><div class="ctl"><div class="sel"><button class="sel-btn"><span>Любые команды</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button class="sel-on">Любые команды</button><button>Только требующие админ</button><button>Только обычные</button></div></div></div></div>
-  <div class="srow col"><div class="lbl"><div class="t">Записи аудита</div><div class="d">Какая команда и с какими параметрами выполнена, с результатом и временем (UTC). Поиск по имени команды, до 500 записей на странице.</div></div><div class="ctl"><div class="sbtns"><button class="btn" id="btn-export-audit-csv">Экспорт в CSV</button><button class="btn" id="btn-export-audit-json">Экспорт в JSON</button></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Период</div><div class="d">Показывать записи аудита за выбранный период.</div></div><div class="ctl"><div class="sel" id="sel-audit-period"><button class="sel-btn"><span>За всё время</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="all" class="sel-on">За всё время</button><button data-val="day">За сутки</button><button data-val="week">За неделю</button><button data-val="month">За месяц</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Результат</div><div class="d">Фильтр по исходу команды.</div></div><div class="ctl"><div class="sel" id="sel-audit-result"><button class="sel-btn"><span>Любой результат</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="" class="sel-on">Любой результат</button><button data-val="ok">Успех</button><button data-val="error">Ошибка</button><button data-val="cancelled">Отменено</button><button data-val="timeout">Таймаут</button><button data-val="denied">Отказано</button><button data-val="unmatched">Не распознано</button></div></div></div></div>
+  <div class="srow"><div class="lbl"><div class="t">Админ-права</div><div class="d">Фильтр по требованию прав администратора.</div></div><div class="ctl"><div class="sel" id="sel-audit-admin"><button class="sel-btn"><span>Любые команды</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="sel-menu"><button data-val="all" class="sel-on">Любые команды</button><button data-val="yes">Только требующие админ</button><button data-val="no">Только обычные</button></div></div></div></div>
+  <div class="srow col"><div class="lbl"><div class="t">Записи аудита</div><div class="d">Какая команда и с какими параметрами выполнена, с результатом и временем (UTC). Поиск по имени команды, до 500 записей на странице.</div></div><div class="ctl"><div class="sbtns" style="width:100%;gap:8px;flex-wrap:wrap;"><input class="ti" id="input-audit-search" placeholder="Поиск по команде…" style="flex:1;min-width:160px;"><button class="btn" id="btn-export-audit-csv">Экспорт в CSV</button><button class="btn" id="btn-export-audit-json">Экспорт в JSON</button></div><div class="restab" id="privacy-audit-table" style="margin-top:10px;max-height:240px;overflow:auto;"><div class="rr"><span class="nm" style="color:var(--t4)">Загрузка журнала аудита…</span><span class="vv"></span></div></div></div></div>
 </div>
 
 <div class="sgroup"><div class="gh">Что и где хранится</div>
   <div class="srow col"><div class="lbl"><div class="t">Обзор данных на диске</div><div class="d">Где лежат настройки, база, модели, логи и резервные копии. Размеры считаются в фоне; кнопка открывает папку в проводнике.</div></div><div class="ctl"><div class="restab">
-    <div class="rr"><span class="nm">Настройки</span><span class="vv">12 КБ <button class="btn sm" data-folder="settings">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">База данных</span><span class="vv">8.4 МБ <button class="btn sm" data-folder="root">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Модели · распознавание</span><span class="vv">1.1 ГБ <button class="btn sm" data-folder="stt">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Модели · синтез речи</span><span class="vv">63 МБ <button class="btn sm" data-folder="tts">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Модели · активация</span><span class="vv">1.2 МБ <button class="btn sm" data-folder="wake">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Модели · языковые</span><span class="vv">4.7 ГБ <button class="btn sm" data-folder="llm">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Логи</span><span class="vv">24 МБ <button class="btn sm" data-folder="logs">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Резервные копии БД</span><span class="vv">120 МБ <button class="btn sm" data-folder="backups">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Черновики редактора</span><span class="vv">0.3 МБ <button class="btn sm" data-folder="drafts">Открыть папку</button></span></div>
-    <div class="rr"><span class="nm">Всего на диске</span><span class="vv">6.0 ГБ</span></div>
+    <div class="rr"><span class="nm">Настройки</span><span class="vv"><span id="priv-sz-settings">…</span> <button class="btn sm" data-folder="settings">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">База данных</span><span class="vv"><span id="priv-sz-db">…</span> <button class="btn sm" data-folder="root">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Модели · распознавание</span><span class="vv"><span id="priv-sz-stt">…</span> <button class="btn sm" data-folder="stt">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Модели · синтез речи</span><span class="vv"><span id="priv-sz-tts">…</span> <button class="btn sm" data-folder="tts">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Модели · активация</span><span class="vv"><span id="priv-sz-wake">…</span> <button class="btn sm" data-folder="wake">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Модели · языковые</span><span class="vv"><span id="priv-sz-llm">…</span> <button class="btn sm" data-folder="llm">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Логи</span><span class="vv"><span id="priv-sz-logs">…</span> <button class="btn sm" data-folder="logs">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Резервные копии БД</span><span class="vv"><span id="priv-sz-backups">…</span> <button class="btn sm" data-folder="backups">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Черновики редактора</span><span class="vv"><span id="priv-sz-drafts">…</span> <button class="btn sm" data-folder="drafts">Открыть папку</button></span></div>
+    <div class="rr"><span class="nm">Всего на диске</span><span class="vv"><span id="priv-sz-total">…</span></span></div>
   </div></div></div>
-  <div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>Записей в таблицах — Команды: 12, История: 348, Аудит: 1240, Буфер обмена: 56, Таймеры: 3, Переменные: 8, Версии команд: 21, Модели: 7.</div>
+  <div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span id="privacy-db-counts">Загрузка статистики таблиц…</span></div>
 </div>
 
 <div class="sgroup"><div class="gh">API-ключи</div>
   <div class="notice info"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>Ключи и токены хранятся в Диспетчере учётных данных Windows, а не в config.toml и не в базе. В config.toml лежит только имя записи (credential_ref) — ключи не попадают в экспорт профиля, в логи и в архив баг-репорта.</div>
-  <div class="srow col"><div class="lbl"><div class="t">Сохранённые ключи</div><div class="d">Ключи и токены сервисов, уже сохранённые в приложении. Показаны только сохранённые записи.</div></div><div class="ctl"><div class="restab">
-    <div class="rr"><span class="nm">OpenAI</span><span class="vv"><span class="badge2 ok">ключ сохранён</span></span></div>
-    <div class="rr"><span class="nm">Яндекс SpeechKit</span><span class="vv"><span class="badge2 ok">ключ сохранён</span></span></div>
+  <div class="srow col"><div class="lbl"><div class="t">Сохранённые ключи</div><div class="d">Ключи и токены сервисов, уже сохранённые в приложении. Показаны только сохранённые записи.</div></div><div class="ctl"><div class="restab" id="privacy-secrets-list">
+    <div class="rr"><span class="nm" style="color:var(--t4)">Проверка хранилища ключей…</span><span class="vv"></span></div>
   </div></div></div>
   <div class="srow col"><div class="lbl"><div class="t">Удалить сохранённые ключи</div><div class="d">Удаляет все ключи из Диспетчера учётных данных Windows. Действие необратимо и просит подтверждения.</div></div><div class="ctl"><div class="sbtns"><button class="btn danger" id="btn-clear-all-secrets">Удалить сохранённые ключи</button></div></div></div>
 </div>
@@ -2593,19 +2575,45 @@ if(gl){
   const lp=gl.getAttribLocation(prog,'p');gl.enableVertexAttribArray(lp);gl.vertexAttribPointer(lp,2,gl.FLOAT,false,0,0);
   const uRes=gl.getUniformLocation(prog,'uRes'),uT=gl.getUniformLocation(prog,'uT'),uTheme=gl.getUniformLocation(prog,'uTheme');
   window._themeRatio = { cur: 0.0, tgt: 0.0 };
-  let mlast=0;
-  function draw(ts){
-    requestAnimationFrame(draw);
+  let mlast=0, metalTime=0, metalRaf=null;
+  function metalShouldPause(){
     const settingsOpen=document.getElementById('settings')?.classList.contains('show');
-    if(document.hidden||settingsOpen||(ts-mlast)<33)return;
-    mlast=ts;
+    return !!(window._appPaused||document.hidden||settingsOpen);
+  }
+  function renderMetalFrame(dtSec){
+    metalTime+=Math.min(Math.max(dtSec,0),0.1);
     window._themeRatio.cur += (window._themeRatio.tgt - window._themeRatio.cur) * 0.08;
     gl.uniform2f(uRes,W,H);
-    gl.uniform1f(uT,ts*0.001);
+    gl.uniform1f(uT,metalTime);
     gl.uniform1f(uTheme,window._themeRatio.cur);
     gl.drawArrays(gl.TRIANGLES,0,3);
   }
-  requestAnimationFrame(draw);
+  function draw(ts){
+    if(metalShouldPause()){metalRaf=null;return;}
+    metalRaf=requestAnimationFrame(draw);
+    if((ts-mlast)<33)return;
+    const dtSec=mlast>0?(ts-mlast)*0.001:0.016;
+    mlast=ts;
+    renderMetalFrame(dtSec);
+  }
+  function syncMetalLoop(){
+    if(metalShouldPause()){
+      if(metalRaf!==null){cancelAnimationFrame(metalRaf);metalRaf=null;}
+      return;
+    }
+    if(metalRaf===null){
+      mlast=performance.now();
+      renderMetalFrame(0);
+      metalRaf=requestAnimationFrame(draw);
+    }
+  }
+  window._syncMetalLoop=syncMetalLoop;
+  document.addEventListener('visibilitychange',syncMetalLoop);
+  const _settingsForMetal=document.getElementById('settings');
+  if(_settingsForMetal&&typeof MutationObserver==='function'){
+    new MutationObserver(syncMetalLoop).observe(_settingsForMetal,{attributes:true,attributeFilter:['class']});
+  }
+  syncMetalLoop();
 }
 let live=false;
 // навигация / чат-поток (Astra: главная → слайд-ап чата снизу)
@@ -2849,7 +2857,10 @@ function clearChatHistory(){
   persistConversations();renderMessages();renderHistory();
 }
 $('#btn-chat').addEventListener('click',()=>openChat(false));
-$('#btn-launch').addEventListener('click',()=>openChat(true));
+$('#btn-launch').addEventListener('click',()=>{
+  if(window.isAyrisRuntime) fetch('/api/trigger-voice', {method:'POST'}).catch(()=>{});
+  else openChat(true);
+});
 $('#chatBack').addEventListener('click',closeChat);
 $('#chatHist').addEventListener('click',()=>setHistory(!chatHistory.classList.contains('show')));
   document.querySelectorAll('#chhRetPills .chh-pill').forEach(btn => {
@@ -2867,7 +2878,7 @@ cmd.addEventListener('input',saveDraft);
 function returnToHome(){
   if(typeof stopHotkeyRecording==='function')stopHotkeyRecording();
   stopWakeTest();
-  const neModal=document.getElementById('ne-fullscreen-modal');
+  const neModal=document.getElementById('node-editor-modal');
   if(neModal && neModal.style.display!=='none'){if(typeof closeNodeEditor==='function')closeNodeEditor();}
   const settings=document.getElementById('settings');
   flushAutoSaveInput();
@@ -2886,7 +2897,7 @@ addEventListener('keydown',e=>{
       if(typeof stopHotkeyRecording==='function')stopHotkeyRecording();
       return;
     }
-    const neModal=document.getElementById('ne-fullscreen-modal');
+    const neModal=document.getElementById('node-editor-modal');
     if(neModal && neModal.style.display!=='none'){
       if(typeof closeNodeEditor==='function')closeNodeEditor();
       return;
@@ -2954,7 +2965,9 @@ document.addEventListener('click',e=>{
     opt.classList.add('sel-on');
     if(sel.dataset.path?.startsWith('voice.')) syncCloudVoiceFields();
     if(sel.dataset.path){
-      const val = opt.dataset.val !== undefined ? opt.dataset.val : opt.textContent.trim();
+      const rawVal = opt.dataset.val !== undefined ? opt.dataset.val : opt.textContent.trim();
+      const intPaths = new Set(['performance.ram_limit_mb', 'overlay.target_fps', 'overlay.icosa_dock_variant', 'overlay.sphere_points', 'overlay.log_lines']);
+      const val = (intPaths.has(sel.dataset.path) || sel.dataset.path?.endsWith('_retention_days')) ? Number(rawVal) : rawVal;
       const result = saveSetting(sel.dataset.path, val);
       if (sel.id === 'endpoint-profile-sel') refreshEndpointSettings(val);
       if (sel.dataset.path === 'privacy.dialog_retention_days') {
@@ -2996,9 +3009,13 @@ function applyTheme(themeName, syncBackend = true) {
     if (!syncBackend) window._themeRatio.cur = window._themeRatio.tgt;
   }
 
-  // Forward to 3D sphere iframe
+  // Forward to 3D avatars (icosahedron + sphere iframe)
   if (window._icosaAPI && typeof window._icosaAPI.setTheme === 'function') {
     try { window._icosaAPI.setTheme(resolved); } catch(_) {}
+  }
+  const _sphF = document.querySelector('#hero-sphere iframe');
+  if (_sphF && _sphF.contentWindow && typeof _sphF.contentWindow.setTheme === 'function') {
+    try { _sphF.contentWindow.setTheme(resolved); } catch(_) {}
   }
 
   // Update dropdown selection if present
@@ -3043,7 +3060,10 @@ document.addEventListener('input',e=>{if(e.target.matches('.slider input[type=ra
 document.querySelectorAll('.slider input[type=range]').forEach(fillSlider);
 const ssearch=$('.srch input');if(ssearch)ssearch.addEventListener('input',()=>{const q=ssearch.value.trim().toLowerCase();$$('.spage.active .srow,.spage.active .hkrow').forEach(row=>{row.style.display=(!q||row.textContent.toLowerCase().includes(q))?'':'none';});});
 // микрофон
-$('#mic').addEventListener('click',()=>startListen(!live));
+$('#mic').addEventListener('click',()=>{
+  if(window.isAyrisRuntime) fetch('/api/trigger-voice', {method:'POST'}).catch(()=>{});
+  else startListen(!live);
+});
 // отправка
 function scheduleDemoReply(conversation,message){
   // Ответ принадлежит исходному диалогу, даже если за время ожидания открыт другой.
@@ -3094,8 +3114,17 @@ function say(m){toast.textContent=m;toast.classList.add('show');clearTimeout(toa
 const pfBtn=$('#pfbtn'),pfMenu=$('#pfmenu'),pfName=$('#pfname');
 function pfOpen(o){pfBtn.classList.toggle('open',o);pfMenu.classList.toggle('open',o);pfBtn.setAttribute('aria-expanded',String(o));}
 pfBtn.addEventListener('click',e=>{e.stopPropagation();pfOpen(!pfMenu.classList.contains('open'));});
-pfMenu.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{pfMenu.querySelectorAll('button').forEach(x=>x.classList.remove('sel'));
-  b.classList.add('sel');pfName.textContent=b.dataset.p;pfOpen(false);say('Профиль: '+b.dataset.p);}));
+pfMenu.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{
+  const pname = b.dataset.p;
+  pfMenu.querySelectorAll('button').forEach(x=>x.classList.remove('sel'));
+  b.classList.add('sel');pfName.textContent=pname;pfOpen(false);
+  const av = document.getElementById('sidebar-avatar');
+  if (av && pname) av.textContent = pname.trim().slice(0, 1).toUpperCase();
+  if (window.isAyrisRuntime) {
+    fetch('/api/switch-profile', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name: pname})}).catch(()=>{});
+  }
+  say('Профиль: '+pname);
+}));
 document.addEventListener('click',()=>pfOpen(false));
 // режим команда/код
 window.codeMode=false;const mode=$('#mode');
@@ -3216,6 +3245,7 @@ function updateMediaPlayer(data){
   // Live 1-second ticker for smooth real-time progress only when playing
   if(playing){
     mediaTimer = setInterval(()=>{
+      if(document.hidden) return;
       pos = pos + 1;
       if(dur > 0 && pos > dur) pos = dur;
       renderPos();
@@ -3308,11 +3338,12 @@ let mockRingTimer = setInterval(()=>{
 const app=$('.app');
 const fullscreenButton=$('#win-full');
 const settingsFullscreenButton=$('#s-win-full');
+const chatFullscreenButton=$('#c-win-full');
 function setFullscreen(active){
   document.body.classList.toggle('full',active);
   app.classList.toggle('full',active);
   const label=active?'Вернуть размер окна':'Во весь экран';
-  for(const btn of [fullscreenButton,settingsFullscreenButton]){
+  for(const btn of [fullscreenButton,settingsFullscreenButton,chatFullscreenButton]){
     if(!btn)continue;
     btn.setAttribute('aria-pressed',String(active));
     btn.title=label+' (F11)';
@@ -3333,6 +3364,7 @@ function toggleFull(){
 }
 fullscreenButton.addEventListener('click',toggleFull);
 if(settingsFullscreenButton)settingsFullscreenButton.addEventListener('click',toggleFull);
+if(chatFullscreenButton)chatFullscreenButton.addEventListener('click',toggleFull);
 
 const windowMenu=$('#window-menu');
 const windowMenuItems=[...windowMenu.querySelectorAll('button')];
@@ -3395,16 +3427,99 @@ addEventListener('offline',()=>setOffline(true));addEventListener('online',()=>s
 // быстрые действия + карточки настроек
 $('#qa-new-chat').addEventListener('click',newChat);
 $('#qa-history').addEventListener('click',()=>{openChat(false);setHistory(true);});
-function qtoggle(btn,onMsg,offMsg){let on=true;btn.classList.add('tgl','on');btn.setAttribute('aria-pressed','true');
-  btn.addEventListener('click',()=>{on=!on;btn.classList.toggle('on',on);btn.classList.toggle('off',!on);btn.setAttribute('aria-pressed',String(on));say(on?onMsg:offMsg);});}
-qtoggle($('#qa-tts'),'Голосовой ответ включён','Голосовой ответ выключен');
-qtoggle($('#qa-wake'),'Активация голосом включена','Ассистент в режиме сна');
+function syncQuickToggles(cfg) {
+  const qaTts = document.getElementById('qa-tts');
+  const qaWake = document.getElementById('qa-wake');
+  if (qaTts && cfg?.voice?.tts) {
+    const vol = Number(cfg.voice.tts.volume ?? 80);
+    const on = vol > 0;
+    qaTts.classList.add('tgl');
+    qaTts.classList.toggle('on', on);
+    qaTts.classList.toggle('off', !on);
+    qaTts.setAttribute('aria-pressed', String(on));
+  }
+  if (qaWake && cfg?.voice?.wake) {
+    const on = Boolean(cfg.voice.wake.enabled);
+    qaWake.classList.add('tgl');
+    qaWake.classList.toggle('on', on);
+    qaWake.classList.toggle('off', !on);
+    qaWake.setAttribute('aria-pressed', String(on));
+  }
+}
+window.syncQuickToggles = syncQuickToggles;
+(function initQuickToggles(){
+  const qaTts = document.getElementById('qa-tts');
+  const qaWake = document.getElementById('qa-wake');
+  if (qaTts) {
+    qaTts.classList.add('tgl', 'on');
+    qaTts.setAttribute('aria-pressed', 'true');
+    qaTts.addEventListener('click', () => {
+      const curVol = Number(window._currentAyrisSettings?.voice?.tts?.volume ?? 80);
+      if (curVol > 0) {
+        try { localStorage.setItem('ayris.lastTtsVol', String(curVol)); } catch(_) {}
+        qaTts.classList.remove('on'); qaTts.classList.add('off'); qaTts.setAttribute('aria-pressed', 'false');
+        if (window.isAyrisRuntime && typeof saveSetting === 'function') saveSetting('voice.tts.volume', 0);
+        say('Голосовой ответ выключен');
+      } else {
+        const restore = Math.max(10, Number(localStorage.getItem('ayris.lastTtsVol') || 80));
+        qaTts.classList.add('on'); qaTts.classList.remove('off'); qaTts.setAttribute('aria-pressed', 'true');
+        if (window.isAyrisRuntime && typeof saveSetting === 'function') saveSetting('voice.tts.volume', restore);
+        say('Голосовой ответ включён');
+      }
+    });
+  }
+  if (qaWake) {
+    qaWake.classList.add('tgl', 'on');
+    qaWake.setAttribute('aria-pressed', 'true');
+    qaWake.addEventListener('click', () => {
+      const curOn = qaWake.getAttribute('aria-pressed') === 'true';
+      const next = !curOn;
+      qaWake.classList.toggle('on', next); qaWake.classList.toggle('off', !next); qaWake.setAttribute('aria-pressed', String(next));
+      if (window.isAyrisRuntime && typeof saveSetting === 'function') saveSetting('voice.wake.enabled', next);
+      say(next ? 'Активация голосом включена' : 'Активация голосом выключена');
+    });
+  }
+  const attachBtn = document.getElementById('attach');
+  const attachInp = document.getElementById('chat-attach-input');
+  if (attachBtn && attachInp) {
+    attachBtn.addEventListener('click', () => attachInp.click());
+    attachInp.addEventListener('change', async () => {
+      const f = attachInp.files && attachInp.files[0];
+      attachInp.value = '';
+      if (!f) return;
+      try {
+        const txt = await f.text();
+        const snippet = txt.length > 4000 ? txt.slice(0, 4000) + '\n…[обрезано]' : txt;
+        cmd.value = (cmd.value ? cmd.value + '\n' : '') + `[Файл: ${f.name}]\n${snippet}`;
+        cmd.focus();
+        say(`Прикреплён файл: ${f.name}`);
+      } catch(err) {
+        say('Не удалось прочитать файл: ' + err, 'warn');
+      }
+    });
+  }
+})();
 // Облик главного экрана: актуальный икосаэдр приложения / сфера.
 const heroMotion=matchMedia('(prefers-reduced-motion: reduce)');
+window._winPaused=false;
+window._appPaused=Boolean(document.hidden);
+function syncAppPausedState(){
+  const paused=Boolean(window._winPaused||document.hidden);
+  window._appPaused=paused;
+  document.documentElement.classList.toggle('app-paused',paused);
+  if(typeof window._syncMetalLoop==='function')window._syncMetalLoop();
+  syncHeroMotion();
+}
+window._setWindowPaused=function(paused){
+  const next=Boolean(paused);
+  if(window._winPaused===next)return;
+  window._winPaused=next;
+  syncAppPausedState();
+};
 function syncHeroMotion(){
   const settingsOpen=document.getElementById('settings')?.classList.contains('show');
-  const chatOpen=document.getElementById('chat')?.classList.contains('open');
-  const active=!document.hidden&&!heroMotion.matches&&!settingsOpen&&!chatOpen;
+  const ovAllowed=window._currentAyrisSettings?.overlay?.animations!==false;
+  const active=!window._appPaused&&!document.hidden&&!heroMotion.matches&&!settingsOpen&&ovAllowed;
   $$('.hero-av').forEach(el=>{
     const f=el.querySelector('iframe');
     const w=f?f.contentWindow:(el.id==='hero-icosa'?window._icosaAPI:null);
@@ -3412,12 +3527,12 @@ function syncHeroMotion(){
   });
 }
 heroMotion.addEventListener('change',syncHeroMotion);
-document.addEventListener('visibilitychange',syncHeroMotion);
+document.addEventListener('visibilitychange',syncAppPausedState);
 function setHomeHero(kind){
   [['sphere','#hero-sphere'],['icosa','#hero-icosa']].forEach(([k,sel])=>{const el=$(sel);if(!el)return;const f=el.querySelector('iframe');
     if(kind===k){
       if(f&&!f.getAttribute('src')&&f.dataset.src){
-        if(sel==='#hero-sphere')f.addEventListener('load',()=>{try{const w=f.contentWindow;w.setShoulder&&w.setShoulder(0.5);w.setAlpha&&w.setAlpha(1.25,0.14);}catch(_){}});
+        if(sel==='#hero-sphere')f.addEventListener('load',()=>{try{const w=f.contentWindow;w.setShoulder&&w.setShoulder(0.5);w.setAlpha&&w.setAlpha(1.25,0.14);const curTheme=localStorage.getItem('ayris.theme')||'dark_purple';const resTheme=curTheme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'dark_purple'):curTheme;w.setTheme&&w.setTheme(resTheme);w.setMode&&w.setMode(window._lastHeroMode||'calm');if(window._currentAyrisSettings?.overlay && w.setSphereConfig){const ov=window._currentAyrisSettings.overlay;w.setSphereConfig({rotationSpeed:ov.rotation_speed,pulseAmp:ov.pulse_amplitude,waveIntensity:ov.wave_intensity});}}catch(_){}});
         f.addEventListener('load',syncHeroMotion);
         f.src=f.dataset.src;
       }
@@ -3425,11 +3540,31 @@ function setHomeHero(kind){
     }else el.hidden=true;});
   syncHeroMotion();
 }
-document.addEventListener('click',e=>{const b=e.target.closest('#homehero button');if(b){ $$('#homehero button').forEach(x=>x.classList.remove('active'));b.classList.add('active');setHomeHero(b.dataset.hero);say('Главный экран: '+b.textContent);}});
+function syncAvatarButtons(kind){
+  $$('#homehero button').forEach(x=>x.classList.toggle('active',x.dataset.hero===kind));
+  $$('#seg-avatar-choice button').forEach(x=>x.classList.toggle('active',x.dataset.val===kind));
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('#homehero button');
+  if(b){
+    syncAvatarButtons(b.dataset.hero);
+    setHomeHero(b.dataset.hero);
+    if(typeof saveSetting==='function') saveSetting('overlay.avatar', b.dataset.hero);
+    say('Главный экран: '+b.textContent);
+    return;
+  }
+  const sb=e.target.closest('#seg-avatar-choice button');
+  if(sb){
+    const kind=sb.dataset.val==='icosa'?'icosa':'sphere';
+    syncAvatarButtons(kind);
+    setHomeHero(kind);
+    if(typeof saveSetting==='function') saveSetting('overlay.avatar', kind);
+    say('Аватар: '+sb.textContent);
+  }
+});
 setHomeHero('icosa');
 // клавиатура
 addEventListener('keydown',e=>{if(e.key==='/'&&document.activeElement!==cmd){e.preventDefault();cmd.focus();}
-  if(e.key==='Escape'&&chat.classList.contains('show'))show('home');
   if(e.key==='F11'){e.preventDefault();if(!e.repeat && !window._isRecordingHotkey)toggleFull();}});
 // ─── Интеграция с рабочим ядром Ayris ───
 window.isAyrisRuntime = Boolean(location.search.includes('runtime') || navigator.userAgent.includes('QtWebEngine') || window.location.port !== '');
@@ -3570,8 +3705,13 @@ window.ayrisAPI = {
     const s = String(state).toLowerCase();
     const map = { idle: 'calm', listening: 'listening', thinking: 'thinking', speaking: 'speaking', error: 'error', calm: 'calm' };
     const target = map[s] || 'calm';
+    window._lastHeroMode = target;
     if(window._icosaAPI && window._icosaAPI.setMode){
       try { window._icosaAPI.setMode(target); } catch(_){}
+    }
+    const _sphF = document.querySelector('#hero-sphere iframe');
+    if(_sphF && _sphF.contentWindow && _sphF.contentWindow.setMode){
+      try { _sphF.contentWindow.setMode(target); } catch(_){}
     }
     const subcap = document.querySelector('.subcap');
     if(subcap){
@@ -3713,12 +3853,8 @@ $('#win-min').addEventListener('click',handleMinimizeClick);
 $('#win-close').addEventListener('click',handleCloseClick);
 $('#s-win-min')?.addEventListener('click',handleMinimizeClick);
 $('#s-win-close')?.addEventListener('click',handleCloseClick);
-$('#mic').addEventListener('click',()=>{
-  if(window.isAyrisRuntime) fetch('/api/trigger-voice', {method:'POST'}).catch(()=>{});
-});
-$('#btn-launch').addEventListener('click',()=>{
-  if(window.isAyrisRuntime) fetch('/api/trigger-voice', {method:'POST'}).catch(()=>{});
-});
+$('#c-win-min')?.addEventListener('click',handleMinimizeClick);
+$('#c-win-close')?.addEventListener('click',handleCloseClick);
 for (const dragEl of document.querySelectorAll('.top, .shead, .chat-top, .ne-topbar')) {
   dragEl.addEventListener('mousedown', e=>{
     if(e.button!==0 || e.target.closest('button, input, textarea, select, .sel, .ctl, a, .wbtns, .srch, .modeseg, .pf-wrap, .chh-actions, .ne-tools, .ne-right, .sclose'))return;
@@ -3858,6 +3994,10 @@ let audioMeterTimer;
 const meterSilenceDb = 20 * Math.log10(1 / 32768);
 function setHeroLevel(rms) {
   try { window._icosaAPI?.setLevel?.(rms); } catch (_) {}
+  try {
+    const f = document.querySelector('#hero-sphere iframe');
+    f?.contentWindow?.setLevel?.(rms);
+  } catch (_) {}
 }
 function voiceTabOpen() {
   return settings.classList.contains('show') && $('#sp-voice').classList.contains('active');
@@ -4091,6 +4231,9 @@ window.addEventListener('focus', () => {
 window._currentAyrisSettings = null;
 
 window._pathAliases = {
+  'privacy.record_transcripts': 'privacy.record_transcript',
+  'privacy.record_clipboard': 'actions.clipboard.monitor',
+  'privacy.record_audit_params': 'privacy.audit_params',
   'privacy.dialog_retention_days': 'privacy.dialog_retention_days',
   'privacy.history_retention_days': 'privacy.retention_history_days',
   'privacy.clipboard_retention_days': 'privacy.retention_clipboard_days',
@@ -4355,6 +4498,12 @@ async function sendSetting(path, value) {
       }
       target[parts[parts.length - 1]] = data.value ?? value;
     }
+    if (path.startsWith('overlay.') && typeof window.syncOverlayToAvatars === 'function') {
+      window.syncOverlayToAvatars(window._currentAyrisSettings?.overlay);
+    }
+    if (path === 'voice.stt.offline_engine' || path === 'voice.stt.offline_model' || path === 'voice.stt.mode') {
+      if (typeof window.syncSttModelNotice === 'function') window.syncSttModelNotice();
+    }
     if (stt) showSttSaveError(path);
     if (path === 'voice.stt.credential_ref') checkSecretStatus('stt', (data.value ?? value) || 'yandex');
     if (data.ai) applyAiConnectionResponse(data.ai);
@@ -4432,6 +4581,10 @@ async function checkSecretStatus(prefix, ref) {
       ? 'Ключ «' + ref + '» сохранён'
       : 'Ключ «' + ref + '» не найден в хранилище';
     badge.className = data.stored ? 'badge2 ok' : 'badge2 warn';
+    if (prefix === 'stt') {
+      const miss = document.getElementById('stt-key-missing-notice');
+      if (miss) miss.style.display = data.stored ? 'none' : 'flex';
+    }
     return true;
   } catch(_) {
     if (secretStatusRequests.get(prefix) === request) {
@@ -5252,20 +5405,34 @@ function initAiTab() {
   const btnAddDir = document.getElementById('btn-add-whitelist-dir');
   if (btnAddDir) {
     btnAddDir.addEventListener('click', async () => {
-      const folderPath = prompt('Введите путь к разрешённой папке:', 'C:\\');
-      if (folderPath && folderPath.trim()) {
+      if (window.isAyrisRuntime) {
         try {
-          const res = await fetch('/api/ai/allowed-dirs', {
+          await fetch('/api/ai/pick-folder', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({action: 'add', dir: folderPath.trim()})
+            body: JSON.stringify({target: 'actions.files.allowed_dirs'})
           });
-          const data = await res.json();
-          if (data.allowed_dirs) renderAllowedDirs(data.allowed_dirs);
-          say(`Папка добавлена в белый список: ${folderPath.trim()}`);
+          setTimeout(loadAllSettings, 600);
         } catch(err) {
-          say('Ошибка при добавлении папки: ' + err);
+          say('Ошибка открытия выбора папки: ' + err, 'warn');
         }
+        return;
+      }
+      const folderPath = prompt('Введите путь к разрешённой папке:', 'C:\\');
+      if (folderPath && folderPath.trim()) {
+        say(`Папка добавлена: ${folderPath.trim()}`);
+      }
+    });
+  }
+
+  const btnPickGguf = document.getElementById('btn-pick-gguf');
+  if (btnPickGguf) {
+    btnPickGguf.addEventListener('click', async () => {
+      try {
+        await fetch('/api/ai/pick-gguf', { method: 'POST' });
+        say('Открыт выбор файла .gguf…');
+      } catch(err) {
+        say('Ошибка выбора .gguf: ' + err, 'warn');
       }
     });
   }
@@ -5444,6 +5611,26 @@ async function loadAllSettings() {
     }
     window._currentAyrisSettings = cfg;
     if (cfg?.general?.theme) applyTheme(cfg.general.theme, false);
+    if (cfg?.overlay && typeof window.syncOverlayToAvatars === 'function') {
+      window.syncOverlayToAvatars(cfg.overlay);
+    }
+    if (typeof window.syncQuickToggles === 'function') window.syncQuickToggles(cfg);
+    const ggufBadge = document.getElementById('gguf-status');
+    if (ggufBadge && cfg?.ai) {
+      ggufBadge.textContent = cfg.ai.model_path ? cfg.ai.model_path : 'Файл модели не выбран — скачайте или укажите .gguf.';
+      ggufBadge.className = cfg.ai.model_path ? 'badge2 ok' : 'badge2';
+    }
+    const updModeSel = document.getElementById('sel-update-mode');
+    if (updModeSel && cfg?.updates) {
+      const modeVal = cfg.updates.check_on_start ? 'startup' : (Number(cfg.updates.interval_hours || 24) >= 168 ? 'manual' : 'daily');
+      const sp = updModeSel.querySelector('.sel-btn span');
+      updModeSel.querySelectorAll('.sel-menu button').forEach(b => {
+        const hit = b.dataset.val === modeVal;
+        b.classList.toggle('sel-on', hit);
+        if (hit && sp) sp.textContent = b.textContent.trim();
+      });
+    }
+    if (typeof window.syncSttModelNotice === 'function') window.syncSttModelNotice();
     if (!wakePhraseSaving) renderWakePhrases(cfg.voice?.wake?.phrases);
     if (window.isAyrisRuntime && voiceTabOpen()) loadAudioDevices();
     if(cfg?.privacy?.dialog_retention_days){
@@ -5815,30 +6002,25 @@ function initActionButtons() {
         saveSetting('overlay.sphere_points', 1500);
         saveSetting('overlay.target_fps', 60);
         saveSetting('overlay.animations', true);
-        saveSetting('overlay.particles_enabled', true);
         saveSetting('overlay.rotation', true);
         saveSetting('overlay.pulsation', true);
         saveSetting('overlay.waves', true);
-        saveSetting('overlay.glow_intensity', 1.0);
       } else if (preset === 'balanced') {
         saveSetting('overlay.sphere_points', 600);
         saveSetting('overlay.target_fps', 60);
         saveSetting('overlay.animations', true);
-        saveSetting('overlay.particles_enabled', true);
         saveSetting('overlay.rotation', true);
         saveSetting('overlay.pulsation', true);
         saveSetting('overlay.waves', true);
-        saveSetting('overlay.glow_intensity', 0.6);
       } else if (preset === 'eco') {
         saveSetting('overlay.sphere_points', 250);
         saveSetting('overlay.target_fps', 30);
         saveSetting('overlay.animations', true);
-        saveSetting('overlay.particles_enabled', false);
         saveSetting('overlay.rotation', true);
         saveSetting('overlay.pulsation', true);
         saveSetting('overlay.waves', false);
-        saveSetting('overlay.glow_intensity', 0.2);
       }
+      setTimeout(loadAllSettings, 150);
       say('Применён пресет «' + btn.textContent + '»');
     });
   });
@@ -5875,15 +6057,30 @@ function initActionButtons() {
   let lastDevCmd = '';
   if (btnDevRun && inputDevCmd) {
     btnDevRun.addEventListener('click', async () => {
-      const cmd = inputDevCmd.value.trim();
-      if (!cmd) return;
-      lastDevCmd = cmd;
-      await fetch('/api/command', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({text: cmd})
-      });
-      say('Команда отправлена: ' + cmd);
+      const cmdText = inputDevCmd.value.trim();
+      if (!cmdText) return;
+      lastDevCmd = cmdText;
+      const dryRun = document.getElementById('sw-devtools-dry-run')?.getAttribute('aria-pressed') === 'true';
+      try {
+        const res = await fetch('/api/devtools/run', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({text: cmdText, dry_run: dryRun})
+        });
+        const d = await res.json();
+        if (res.ok && d.status === 'ok') {
+          if (dryRun) {
+            say(`Сухой прогон: ${d.result || 'ok'}${d.intent ? ' · интент ' + d.intent : ''}`);
+          } else {
+            say('Команда отправлена: ' + cmdText);
+          }
+          if (typeof window.loadDevToolsMeasurements === 'function') setTimeout(window.loadDevToolsMeasurements, 300);
+        } else {
+          say('Ошибка: ' + (d.error || 'сбой'), 'warn');
+        }
+      } catch(e) {
+        say('Ошибка: ' + e, 'warn');
+      }
     });
   }
   if (btnDevRepeat) {
@@ -5954,39 +6151,158 @@ function initActionButtons() {
 
   // --- Profiles Tab Handling ---
     // --- Commands Tab Handling ---
-  loadCommandsData = async function() {
-    try {
-      const res = await fetch('/api/commands/list');
-      const data = await res.json();
-      if (!data || !data.commands) return;
+  let _cmdCache = [];
+  let _cmdFoldersCache = [];
+  let _selectedCmdId = null;
+  const _cmdFilter = { search: '', status: 'all', tag: '', conflictsOnly: false };
 
-      const container = document.getElementById('commands-list-container');
-      if (container && data.commands.length > 0) {
-        container.innerHTML = `
-          <div class="sgroup">
-            <div class="gh">Активные команды <span class="badge2">${data.commands.length}</span></div>
-            ${data.commands.map(c => `
-              <div class="srow">
-                <div class="lbl">
-                  <div class="t">${c.name}</div>
-                  <div class="d">ID #${c.id} · ${c.is_enabled ? 'Включена' : 'Отключена'}</div>
-                </div>
-                <div class="ctl">
-                  <div class="sbtns">
-                    <button class="sw" data-action="toggle-command" data-id="${c.id}" aria-pressed="${c.is_enabled ? 'true' : 'false'}"><i></i></button>
-                    <button class="btn sm" data-action="edit-command" data-id="${c.id}" data-cmd="${c.name}">Редактировать</button>
-                    <button class="btn sm danger" data-action="delete-command" data-id="${c.id}" data-cmd="${c.name}">Удалить</button>
-                  </div>
+  function renderCommandsList() {
+    const container = document.getElementById('commands-list-container');
+    if (!container) return;
+    const countBadge = document.getElementById('commands-count-badge');
+    const statusBadge = document.getElementById('commands-status-badge');
+    const enabledCount = _cmdCache.filter(c => c.is_enabled).length;
+    if (countBadge) countBadge.textContent = String(_cmdCache.length);
+    if (statusBadge) {
+      statusBadge.textContent = `Готово: включено команд — ${enabledCount} из ${_cmdCache.length}.`;
+    }
+
+    const q = _cmdFilter.search.toLowerCase();
+    const filtered = _cmdCache.filter(c => {
+      if (q && !String(c.name || '').toLowerCase().includes(q) && !String(c.description || '').toLowerCase().includes(q)) return false;
+      if (_cmdFilter.status === 'enabled' && !c.is_enabled) return false;
+      if (_cmdFilter.status === 'disabled' && c.is_enabled) return false;
+      if (_cmdFilter.tag && !(Array.isArray(c.tags) && c.tags.includes(_cmdFilter.tag))) return false;
+      if (_cmdFilter.conflictsOnly && !c.has_conflict) return false;
+      return true;
+    });
+
+    if (_cmdCache.length === 0) {
+      container.innerHTML = '<div class="sgroup"><div class="gh">Команды <span class="badge2">0</span></div><div class="srow"><div class="lbl"><div class="t" style="color:var(--t4)">В этом профиле пока нет команд</div><div class="d">Нажмите «＋ Команда» или «Импорт…», чтобы добавить первую команду.</div></div></div></div>';
+      return;
+    }
+    if (filtered.length === 0) {
+      container.innerHTML = '<div class="sgroup"><div class="gh">Команды <span class="badge2">0</span></div><div class="srow"><div class="lbl"><div class="t" style="color:var(--t4)">По выбранным фильтрам ничего не найдено</div></div></div></div>';
+      return;
+    }
+
+    const byFolder = new Map();
+    for (const f of _cmdFoldersCache) byFolder.set(f.id, { name: f.name, items: [] });
+    const ungrouped = [];
+    for (const c of filtered) {
+      if (c.folder_id && byFolder.has(c.folder_id)) byFolder.get(c.folder_id).items.push(c);
+      else ungrouped.push(c);
+    }
+
+    const renderGroup = (title, items) => `
+      <div class="sgroup">
+        <div class="gh">${_escHtml(title)} <span class="badge2">${items.length}</span></div>
+        ${items.map(c => {
+          const meta = [
+            `${c.trigger_count ?? 0} тригг.`,
+            `${c.action_count ?? 0} действ.`,
+            c.is_enabled ? 'Включена' : 'Отключена',
+          ].join(' · ');
+          const conflictBadge = c.has_conflict ? ' <span class="badge2 warn">конфликт триггера</span>' : '';
+          const selStyle = _selectedCmdId === c.id ? ' style="background:rgba(255,255,255,0.06);border-radius:10px;"' : '';
+          return `
+            <div class="srow cmd-row" data-cmd-id="${c.id}"${selStyle}>
+              <div class="lbl">
+                <div class="t">${_escHtml(c.name)}${conflictBadge}</div>
+                <div class="d">${meta}</div>
+              </div>
+              <div class="ctl">
+                <div class="sbtns">
+                  <button class="sw" data-action="toggle-command" data-id="${c.id}" aria-pressed="${c.is_enabled ? 'true' : 'false'}"><i></i></button>
+                  <button class="btn sm" data-action="edit-command" data-id="${c.id}" data-cmd="${_escHtml(c.name)}">Редактировать</button>
+                  <button class="btn sm danger" data-action="delete-command" data-id="${c.id}" data-cmd="${_escHtml(c.name)}">Удалить</button>
                 </div>
               </div>
-            `).join('')}
-          </div>
-        `;
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    let html = '';
+    for (const [, grp] of byFolder) {
+      if (grp.items.length || (!q && _cmdFilter.status === 'all' && !_cmdFilter.tag && !_cmdFilter.conflictsOnly)) {
+        html += renderGroup(grp.name, grp.items);
       }
+    }
+    if (ungrouped.length) html += renderGroup('Без группы', ungrouped);
+    container.innerHTML = html;
+  }
+
+  loadCommandsData = async function() {
+    try {
+      const res = await fetch('/api/commands/list', { cache: 'no-store' });
+      const data = await res.json();
+      if (!data || !Array.isArray(data.commands)) return;
+      _cmdCache = data.commands;
+      _cmdFoldersCache = Array.isArray(data.folders) ? data.folders : [];
+
+      const tagMenu = document.getElementById('sel-cmd-tag-menu');
+      if (tagMenu) {
+        const tags = new Set();
+        for (const c of _cmdCache) {
+          if (Array.isArray(c.tags)) c.tags.forEach(t => { if (t) tags.add(t); });
+        }
+        tagMenu.innerHTML = `<button data-val="" class="${_cmdFilter.tag === '' ? 'sel-on' : ''}">Все теги</button>` +
+          Array.from(tags).sort().map(t => `<button data-val="${_escHtml(t)}" class="${_cmdFilter.tag === t ? 'sel-on' : ''}">${_escHtml(t)}</button>`).join('');
+      }
+      renderCommandsList();
     } catch(e) {
       console.warn('loadCommandsData error:', e);
     }
-  }
+  };
+
+  // Wire command search, filters, conflicts, and row selection
+  (function initCommandFilters() {
+    const searchEl = document.getElementById('input-search-commands');
+    if (searchEl) {
+      searchEl.addEventListener('input', () => {
+        _cmdFilter.search = searchEl.value.trim();
+        renderCommandsList();
+      });
+    }
+    const statusSel = document.getElementById('sel-cmd-status');
+    if (statusSel) {
+      statusSel.querySelectorAll('.sel-menu button').forEach(b => {
+        b.addEventListener('click', () => {
+          _cmdFilter.status = b.dataset.val || 'all';
+          renderCommandsList();
+        });
+      });
+    }
+    const tagSel = document.getElementById('sel-cmd-tag');
+    if (tagSel) {
+      tagSel.addEventListener('click', e => {
+        const b = e.target.closest('.sel-menu button');
+        if (!b) return;
+        _cmdFilter.tag = b.dataset.val || '';
+        renderCommandsList();
+      });
+    }
+    const confSw = document.getElementById('sw-cmd-conflicts');
+    if (confSw) {
+      confSw.addEventListener('click', () => {
+        setTimeout(() => {
+          _cmdFilter.conflictsOnly = confSw.getAttribute('aria-pressed') === 'true';
+          renderCommandsList();
+        }, 0);
+      });
+    }
+    const listWrap = document.getElementById('commands-list-container');
+    if (listWrap) {
+      listWrap.addEventListener('click', e => {
+        const row = e.target.closest('.cmd-row');
+        if (!row || e.target.closest('button')) return;
+        _selectedCmdId = Number(row.dataset.cmdId);
+        renderCommandsList();
+      });
+    }
+  })();
 
   const btnCreateCmd = document.getElementById('btn-create-command');
   if (btnCreateCmd) {
@@ -8530,6 +8846,9 @@ function initActionButtons() {
       neStatus.className = 'badge2 ok';
     }
     if (neModal) neModal.style.display = 'flex';
+    const prefView = localStorage.getItem('ayris.cmdView') || 'nodes';
+    const viewBtn = document.querySelector(`#ne-view-seg button[data-view="${prefView}"]`);
+    if (viewBtn && !viewBtn.classList.contains('active')) viewBtn.click();
     $('#ne-test-btn').disabled = $('#ne-save-btn').disabled = Boolean(neActiveCmdId);
     showNeValidation('');
 
@@ -9471,6 +9790,10 @@ function initActionButtons() {
   const btnEditCmdTop = document.getElementById('btn-edit-command');
   if (btnEditCmdTop) {
     btnEditCmdTop.addEventListener('click', () => {
+      if (_selectedCmdId) {
+        const sel = _cmdCache.find(c => c.id === _selectedCmdId);
+        if (sel) { openNodeEditor(sel.id, sel.name); return; }
+      }
       const firstEdit = document.querySelector('#commands-list-container [data-action="edit-command"]');
       if (firstEdit) {
         openNodeEditor(firstEdit.dataset.id, firstEdit.dataset.cmd);
@@ -9482,28 +9805,69 @@ function initActionButtons() {
 
   const btnCreateFolder = document.getElementById('btn-create-folder');
   if (btnCreateFolder) {
-    btnCreateFolder.addEventListener('click', () => {
+    btnCreateFolder.addEventListener('click', async () => {
       const fName = prompt('Введите название новой папки:', 'Новая папка');
-      if (fName && fName.trim()) {
-        say('Папка «' + fName.trim() + '» создана');
+      if (!fName || !fName.trim()) return;
+      try {
+        const res = await fetch('/api/commands/create-folder', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({name: fName.trim()})
+        });
+        const d = await res.json();
+        if (res.ok && d.status === 'ok') {
+          say('Папка «' + fName.trim() + '» создана');
+          loadCommandsData();
+        } else {
+          say('Ошибка создания папки: ' + (d.error || 'сбой'), 'warn');
+        }
+      } catch(err) {
+        say('Ошибка: ' + err, 'warn');
       }
     });
   }
 
   const btnImportCmd = document.getElementById('btn-import-command');
-  if (btnImportCmd) {
-    btnImportCmd.addEventListener('click', () => {
-      say('Импорт команд: поддерживаются файлы .json и .ayris');
+  const inputImportCmdFile = document.getElementById('input-import-command-file');
+  if (btnImportCmd && inputImportCmdFile) {
+    btnImportCmd.addEventListener('click', () => inputImportCmdFile.click());
+    inputImportCmdFile.addEventListener('change', async () => {
+      const file = inputImportCmdFile.files && inputImportCmdFile.files[0];
+      inputImportCmdFile.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const res = await fetch('/api/commands/import', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(parsed)
+        });
+        const d = await res.json();
+        if (res.ok && d.status === 'ok') {
+          say(`Импортировано команд: ${d.imported ?? 0}`);
+          loadCommandsData();
+        } else {
+          say('Ошибка импорта: ' + (d.error || 'сбой'), 'warn');
+        }
+      } catch(err) {
+        say('Не удалось прочитать файл команды: ' + err, 'warn');
+      }
     });
   }
 
   const segCmdView = document.getElementById('seg-command-view');
   if (segCmdView) {
+    const savedCmdView = localStorage.getItem('ayris.cmdView') || 'nodes';
+    segCmdView.querySelectorAll('button').forEach(b => {
+      b.classList.toggle('active', b.dataset.view === savedCmdView);
+    });
     segCmdView.querySelectorAll('button').forEach(btn => {
       btn.addEventListener('click', () => {
         segCmdView.querySelectorAll('button').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
-        say('Режим отображения команд: ' + btn.textContent);
+        try { localStorage.setItem('ayris.cmdView', btn.dataset.view || 'nodes'); } catch(_) {}
+        say('Вид действий по умолчанию: ' + btn.textContent);
       });
     });
   }
@@ -9516,30 +9880,35 @@ function initActionButtons() {
       if (!data || !data.profiles) return;
 
       const container = document.getElementById('profiles-list-container');
-      if (container && data.profiles.length > 0) {
-        container.innerHTML = data.profiles.map(p => {
-          const activeBadge = p.is_active ? '<span class="badge2 ok">Активен</span>' : '';
-          const switchBtn = !p.is_active ? `<button class="btn sm primary" data-action="switch-profile" data-name="${p.name}">Сделать активным</button>` : '';
-          const deleteBtn = (!p.is_active && data.profiles.length > 1) ? `<button class="btn sm danger" data-action="delete-profile" data-name="${p.name}">Удалить</button>` : '';
-          return `
-            <div class="srow">
-              <div class="lbl">
-                <div class="t">${p.name}</div>
-                <div class="d">${p.commands} команд · ${p.folders} папок · ${p.variables} переменных · создан ${p.created_at}</div>
-              </div>
-              <div class="ctl">
-                <div class="sbtns">
-                  ${activeBadge}
-                  ${switchBtn}
-                  <button class="btn sm" data-action="rename-profile" data-name="${p.name}">Переименовать</button>
-                  <button class="btn sm" data-action="duplicate-profile" data-name="${p.name}">Дублировать</button>
-                  ${deleteBtn}
+      if (container) {
+        if (data.profiles.length > 0) {
+          container.innerHTML = data.profiles.map(p => {
+            const activeBadge = p.is_active ? '<span class="badge2 ok">Активен</span>' : '';
+            const switchBtn = !p.is_active ? `<button class="btn sm primary" data-action="switch-profile" data-name="${p.name}">Сделать активным</button>` : '';
+            const deleteBtn = (!p.is_active && data.profiles.length > 1) ? `<button class="btn sm danger" data-action="delete-profile" data-name="${p.name}">Удалить</button>` : '';
+            return `
+              <div class="srow">
+                <div class="lbl">
+                  <div class="t">${p.name}</div>
+                  <div class="d">${p.commands} команд · ${p.folders} папок · ${p.variables} переменных · создан ${p.created_at}</div>
+                </div>
+                <div class="ctl">
+                  <div class="sbtns">
+                    ${activeBadge}
+                    ${switchBtn}
+                    <button class="btn sm" data-action="rename-profile" data-name="${p.name}">Переименовать</button>
+                    <button class="btn sm" data-action="duplicate-profile" data-name="${p.name}">Дублировать</button>
+                    ${deleteBtn}
+                  </div>
                 </div>
               </div>
-            </div>
-          `;
-        }).join('');
+            `;
+          }).join('');
+        } else {
+          container.innerHTML = '<div class="srow"><div class="lbl"><div class="t" style="color:var(--t4)">Профили не найдены</div></div></div>';
+        }
       }
+      window._latestBackups = Array.isArray(data.backups) ? data.backups : [];
 
       const backupsContainer = document.getElementById('backups-list-container');
       if (backupsContainer) {
@@ -9711,7 +10080,7 @@ function initActionButtons() {
 
   // Profile creation
   const btnCreateProf = document.getElementById('btn-create-profile');
-  const inputCreateProf = document.getElementById('input-create-profile');
+  const inputCreateProf = document.getElementById('input-new-profile-name');
   if (btnCreateProf && inputCreateProf) {
     btnCreateProf.addEventListener('click', async () => {
       const pName = inputCreateProf.value.trim();
@@ -9759,36 +10128,97 @@ function initActionButtons() {
     });
   }
 
-  // Export profile
-  const btnExportProf = document.getElementById('btn-export-profile');
-  if (btnExportProf) {
-    btnExportProf.addEventListener('click', async () => {
-      say('Экспорт профиля…');
+  // Top backup restore / delete buttons (latest backup)
+  const btnRestoreBackupTop = document.getElementById('btn-restore-backup-top');
+  if (btnRestoreBackupTop) {
+    btnRestoreBackupTop.addEventListener('click', async () => {
+      const list = Array.isArray(window._latestBackups) ? window._latestBackups : [];
+      if (!list.length) {
+        say('Резервных копий пока нет', 'warn');
+        return;
+      }
+      const target = list[0].filename;
+      if (!confirm('Восстановить последнюю резервную копию «' + target + '»? Текущие данные будут заменены содержимым архива.')) return;
       try {
-        const res = await fetch('/api/profiles/export', {method: 'POST'});
+        const res = await fetch('/api/profiles/restore-backup', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({filename: target})
+        });
         const d = await res.json();
-        if (d.status === 'ok') {
-          say('Профиль экспортирован: ' + (d.filename || 'готово'));
+        if (res.ok && d.status === 'ok') {
+          say('Резервная копия «' + target + '» восстановлена');
           loadProfilesData();
         } else {
-          say('Ошибка экспорта: ' + (d.error || 'сбой'));
+          say('Ошибка восстановления: ' + (d.error || 'сбой'), 'warn');
         }
       } catch(err) {
-        say('Ошибка: ' + err);
+        say('Ошибка восстановления: ' + err, 'warn');
+      }
+    });
+  }
+  const btnDeleteBackupTop = document.getElementById('btn-delete-backup-top');
+  if (btnDeleteBackupTop) {
+    btnDeleteBackupTop.addEventListener('click', async () => {
+      const list = Array.isArray(window._latestBackups) ? window._latestBackups : [];
+      if (!list.length) {
+        say('Резервных копий пока нет', 'warn');
+        return;
+      }
+      const target = list[0].filename;
+      if (!confirm('Удалить последнюю резервную копию «' + target + '»?')) return;
+      try {
+        const res = await fetch('/api/profiles/delete-backup', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({filename: target})
+        });
+        const d = await res.json();
+        if (res.ok && d.status === 'ok') {
+          say('Резервная копия «' + target + '» удалена');
+          loadProfilesData();
+        } else {
+          say('Ошибка удаления: ' + (d.error || 'сбой'), 'warn');
+        }
+      } catch(err) {
+        say('Ошибка удаления: ' + err, 'warn');
       }
     });
   }
 
-  // Import profile
+  // Export profile (native save dialog)
+  const btnExportProf = document.getElementById('btn-export-profile');
+  if (btnExportProf) {
+    btnExportProf.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/profiles/export', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({native: true})
+        });
+        const d = await res.json();
+        if (d.status !== 'ok') say('Ошибка экспорта: ' + (d.error || 'сбой'), 'warn');
+      } catch(err) {
+        say('Ошибка: ' + err, 'warn');
+      }
+    });
+  }
+
+  // Import profile (native open dialog)
   const btnImportProf = document.getElementById('btn-import-profile');
   if (btnImportProf) {
     btnImportProf.addEventListener('click', async () => {
-      say('Открытие диалога импорта архива профиля…');
-      await fetch('/api/system/open-folder', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({folder: 'root'})
-      });
+      try {
+        const res = await fetch('/api/profiles/import', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({})
+        });
+        const d = await res.json();
+        if (d.status !== 'ok') say('Ошибка импорта: ' + (d.error || 'сбой'), 'warn');
+      } catch(err) {
+        say('Ошибка: ' + err, 'warn');
+      }
     });
   }
 
@@ -9859,7 +10289,10 @@ function initActionButtons() {
       const logsArea = document.getElementById('devtools-recent-logs');
       if (logsArea && logsData.logs && logsData.logs.length > 0) {
         logsArea.value = logsData.logs.join('\n');
-        logsArea.scrollTop = logsArea.scrollHeight;
+        const autoScroll = document.getElementById('sw-devtools-autoscroll');
+        if (!autoScroll || autoScroll.getAttribute('aria-pressed') !== 'false') {
+          logsArea.scrollTop = logsArea.scrollHeight;
+        }
       }
     } catch(e) {
       console.error('loadDevToolsState failed:', e);
@@ -9950,7 +10383,7 @@ function initActionButtons() {
     });
   }
 
-  // Workers Restart & Pause
+  // Workers Restart & Pause (real backend control)
   const btnDevWorkersRestart = document.getElementById('btn-devtools-workers-restart');
   const btnDevWorkersPause = document.getElementById('btn-devtools-workers-pause');
   let _workersPaused = false;
@@ -9976,36 +10409,152 @@ function initActionButtons() {
           say('Воркеры перезапущены' + (d.restarted ? ` (${d.restarted})` : ''));
         }, 700);
       } catch(err) {
-        say('Ошибка перезапуска: ' + err);
+        say('Ошибка перезапуска: ' + err, 'warn');
         loadDevToolsWorkers();
       }
     });
   }
   if (btnDevWorkersPause) {
-    btnDevWorkersPause.addEventListener('click', () => {
-      _workersPaused = !_workersPaused;
-      btnDevWorkersPause.textContent = _workersPaused ? 'Возобновить' : 'Пауза';
-      const table = document.getElementById('devtools-workers-table');
-      if (table) {
-        table.querySelectorAll('.badge2').forEach(b => {
-          if (_workersPaused) {
-            b.className = 'badge2 warn';
-            b.textContent = 'приостановлен';
-          } else {
-            b.className = 'badge2 ok';
-            b.textContent = 'работает';
-          }
-        });
+    btnDevWorkersPause.addEventListener('click', async () => {
+      const endpoint = _workersPaused ? '/api/devtools/workers/resume' : '/api/devtools/workers/pause';
+      btnDevWorkersPause.disabled = true;
+      try {
+        const res = await fetch(endpoint, { method: 'POST' });
+        const d = await res.json();
+        if (!res.ok || d.status !== 'ok') {
+          say('Ошибка: ' + (d.error || 'не удалось изменить состояние воркеров'), 'warn');
+          return;
+        }
+        _workersPaused = !_workersPaused;
+        btnDevWorkersPause.textContent = _workersPaused ? 'Возобновить' : 'Пауза';
+        say(_workersPaused ? `Воркеры остановлены (${d.stopped ?? 0})` : `Воркеры запущены (${d.started ?? 0})`);
+        setTimeout(loadDevToolsWorkers, 400);
+      } catch(err) {
+        say('Ошибка: ' + err, 'warn');
+      } finally {
+        btnDevWorkersPause.disabled = false;
       }
-      say(_workersPaused ? 'Воркеры приостановлены' : 'Воркеры возобновлены');
     });
   }
 
-  // REPL Console
+  // DevTools Copy / Clear Logs & Pipeline Measurements
+  const btnCopyLogs = document.getElementById('btn-devtools-copy-logs');
+  if (btnCopyLogs) {
+    btnCopyLogs.addEventListener('click', async () => {
+      const ta = document.getElementById('devtools-recent-logs');
+      const txt = ta ? ta.value : '';
+      try {
+        await navigator.clipboard.writeText(txt);
+        say('Логи скопированы в буфер обмена');
+      } catch(_) {
+        if (ta) { ta.select(); document.execCommand('copy'); }
+        say('Логи скопированы');
+      }
+    });
+  }
+  const btnClearLogs = document.getElementById('btn-devtools-clear-logs');
+  if (btnClearLogs) {
+    btnClearLogs.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/devtools/clear-logs', { method: 'POST' });
+        const d = await res.json();
+        const ta = document.getElementById('devtools-recent-logs');
+        if (ta) ta.value = '';
+        if (res.ok && d.status === 'ok') say('Журнал очищен');
+        else say('Ошибка очистки журнала: ' + (d.error || 'сбой'), 'warn');
+      } catch(err) {
+        say('Ошибка: ' + err, 'warn');
+      }
+    });
+  }
+
+  let _pipeFilter = '';
+  window.loadDevToolsMeasurements = async function loadDevToolsMeasurements() {
+    const out = document.getElementById('devtools-pipeline-output');
+    if (!out) return;
+    try {
+      const res = await fetch('/api/devtools/measurements', { cache: 'no-store' });
+      const data = await res.json();
+      const items = Array.isArray(data?.measurements) ? data.measurements : [];
+      const filtered = _pipeFilter
+        ? items.filter(m => String(m.result || m.outcome || '').toLowerCase() === _pipeFilter)
+        : items;
+      if (!filtered.length) {
+        out.value = '';
+        out.placeholder = 'Проходов пайплайна по фильтру пока нет.';
+        return;
+      }
+      out.value = filtered.slice(-50).reverse().map(m => {
+        const t = m.ts ? new Date(m.ts).toLocaleTimeString('ru-RU') : '—';
+        const ms = m.total_ms !== undefined ? `${Math.round(m.total_ms)} мс` : '—';
+        return `${t}  ${m.id || m.request_id || '—'}  «${m.text || ''}»  ${m.intent || '—'}  ${m.result || m.outcome || '—'}  ${ms}`;
+      }).join('\n');
+    } catch(_) {}
+  };
+  const pipeFilterSel = document.getElementById('sel-devtools-pipeline-filter');
+  if (pipeFilterSel) {
+    pipeFilterSel.querySelectorAll('.sel-menu button').forEach(b => {
+      b.addEventListener('click', () => {
+        _pipeFilter = b.dataset.val || '';
+        window.loadDevToolsMeasurements();
+      });
+    });
+  }
+
+  // Updates mode selector (startup / daily / manual)
+  const selUpdateMode = document.getElementById('sel-update-mode');
+  if (selUpdateMode) {
+    selUpdateMode.querySelectorAll('.sel-menu button').forEach(b => {
+      b.addEventListener('click', () => {
+        const v = b.dataset.val;
+        if (v === 'startup') {
+          saveSetting('updates.check_on_start', true);
+          saveSetting('updates.interval_hours', 24);
+        } else if (v === 'daily') {
+          saveSetting('updates.check_on_start', false);
+          saveSetting('updates.interval_hours', 24);
+        } else if (v === 'manual') {
+          saveSetting('updates.check_on_start', false);
+          saveSetting('updates.interval_hours', 168);
+        }
+        say('Режим проверки обновлений: ' + b.textContent.trim());
+      });
+    });
+  }
+
+  // Recommended model RAM badges
+  window.updateAiRamBadges = async function updateAiRamBadges() {
+    try {
+      const res = await fetch('/api/system/resources', { cache: 'no-store' });
+      const data = await res.json();
+      const totalMb = Number(data?.system?.sysTotalGb || 0) * 1024;
+      if (!totalMb) return;
+      document.querySelectorAll('#sp-ai [data-ram-mb]').forEach(badge => {
+        const need = Number(badge.dataset.ramMb || 0);
+        if (totalMb >= need * 2.0) {
+          badge.textContent = 'влезет';
+          badge.className = 'badge2 ok';
+        } else if (totalMb >= need * 1.25) {
+          badge.textContent = 'впритык';
+          badge.className = 'badge2 warn';
+        } else {
+          badge.textContent = 'не влезет';
+          badge.className = 'badge2 danger';
+        }
+      });
+    } catch(_) {}
+  };
+
+  // REPL Console with persisted consent & AbortController cancel
   const btnReplConsent = document.getElementById('btn-repl-consent');
   const noticeReplConsent = document.getElementById('notice-repl-consent');
+  let _replAccepted = false;
+  try { _replAccepted = localStorage.getItem('ayris.replConsent') === '1'; } catch(_) {}
+  if (_replAccepted && noticeReplConsent) noticeReplConsent.style.display = 'none';
   if (btnReplConsent) {
     btnReplConsent.addEventListener('click', () => {
+      _replAccepted = true;
+      try { localStorage.setItem('ayris.replConsent', '1'); } catch(_) {}
       if (noticeReplConsent) noticeReplConsent.style.display = 'none';
       const replInput = document.getElementById('devtools-repl-input');
       if (replInput) replInput.focus();
@@ -10014,25 +10563,47 @@ function initActionButtons() {
   }
 
   const btnReplRun = document.getElementById('btn-devtools-repl-run');
+  const btnReplCancel = document.getElementById('btn-devtools-repl-cancel');
   const inputRepl = document.getElementById('devtools-repl-input');
   const outputRepl = document.getElementById('devtools-repl-output');
   const btnReplClear = document.getElementById('btn-devtools-repl-clear');
+  let _replAbort = null;
   if (btnReplRun && inputRepl && outputRepl) {
     btnReplRun.addEventListener('click', async () => {
+      if (!_replAccepted) {
+        if (noticeReplConsent) noticeReplConsent.style.display = 'flex';
+        say('Сначала подтвердите риски в баннере «Понимаю риски»', 'warn');
+        return;
+      }
       const code = inputRepl.value.trim();
       if (!code) return;
+      if (_replAbort) _replAbort.abort();
+      _replAbort = new AbortController();
       try {
         const res = await fetch('/api/devtools/repl', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({code})
+          body: JSON.stringify({code}),
+          signal: _replAbort.signal
         });
         const d = await res.json();
         outputRepl.value = (outputRepl.value ? outputRepl.value + '\n' : '') + '>>> ' + code + '\n' + (d.output || 'Выполнено');
         outputRepl.scrollTop = outputRepl.scrollHeight;
       } catch(err) {
-        outputRepl.value = (outputRepl.value ? outputRepl.value + '\n' : '') + '>>> ' + code + '\nОшибка: ' + err;
+        if (err && err.name === 'AbortError') {
+          outputRepl.value = (outputRepl.value ? outputRepl.value + '\n' : '') + '>>> ' + code + '\n[прервано]';
+        } else {
+          outputRepl.value = (outputRepl.value ? outputRepl.value + '\n' : '') + '>>> ' + code + '\nОшибка: ' + err;
+        }
+      } finally {
+        _replAbort = null;
       }
+    });
+  }
+  if (btnReplCancel) {
+    btnReplCancel.addEventListener('click', () => {
+      if (_replAbort) { _replAbort.abort(); _replAbort = null; say('Выполнение REPL прервано'); }
+      else { fetch('/api/cancel', {method:'POST'}).catch(()=>{}); say('Запрос отмены отправлен'); }
     });
   }
   if (btnReplClear && outputRepl) {
@@ -10715,10 +11286,10 @@ function initActionButtons() {
       // Render system hotkeys
       if (Array.isArray(data.system)) {
         sysContainer.innerHTML = data.system.map(item => `
-          <div class="hkrow" data-field="${item.field}" data-type="system">
-            <span class="hk-nm">${item.title}</span>
-            <span class="hk-ks" id="hk-ks-sys-${item.field}">${renderKbdBadges(item.combo)}</span>
-            <button class="btn sm" data-action="edit-hotkey" data-field="${item.field}" data-title="${item.title}" data-type="system">Изменить</button>
+          <div class="hkrow" data-field="${_escHtml(item.field)}" data-type="system">
+            <span class="hk-nm">${_escHtml(item.title)}</span>
+            <span class="hk-ks" id="hk-ks-sys-${_escHtml(item.field)}">${renderKbdBadges(item.combo)}</span>
+            <button class="btn sm" data-action="edit-hotkey" data-field="${_escHtml(item.field)}" data-title="${_escHtml(item.title)}" data-type="system">Изменить</button>
           </div>
         `).join('');
       }
@@ -10730,11 +11301,11 @@ function initActionButtons() {
         } else {
           cmdContainer.innerHTML = data.commands.map(cmd => `
             <div class="hkrow" data-cmd-id="${cmd.id}" data-type="command">
-              <span class="hk-nm">${cmd.name}</span>
+              <span class="hk-nm">${_escHtml(cmd.name)}</span>
               <span class="hk-ks" id="hk-ks-cmd-${cmd.id}">${renderKbdBadges(cmd.combo)}</span>
               <div style="display:flex;gap:6px;">
-                <button class="btn sm" data-action="edit-hotkey" data-cmd-id="${cmd.id}" data-title="${cmd.name}" data-type="command">${cmd.combo ? 'Изменить' : 'Назначить'}</button>
-                ${cmd.combo ? `<button class="btn sm" data-action="clear-cmd-hotkey" data-cmd-id="${cmd.id}" data-title="${cmd.name}">Очистить</button>` : ''}
+                <button class="btn sm" data-action="edit-hotkey" data-cmd-id="${cmd.id}" data-title="${_escHtml(cmd.name)}" data-type="command">${cmd.combo ? 'Изменить' : 'Назначить'}</button>
+                ${cmd.combo ? `<button class="btn sm" data-action="clear-cmd-hotkey" data-cmd-id="${cmd.id}" data-title="${_escHtml(cmd.name)}">Очистить</button>` : ''}
               </div>
             </div>
           `).join('');
@@ -11025,9 +11596,202 @@ function initActionButtons() {
 }
 
 function showCleanupResult(at,removed){
+  const el = document.getElementById('privacy-cleanup-status');
+  if (!el) return;
   const stamp = new Date(at).toLocaleString('ru-RU');
-  $('#privacy-cleanup-status').textContent = 'Последняя очистка ' + stamp + ' · удалено записей ' + removed;
+  el.textContent = 'Последняя очистка ' + stamp + ' · удалено записей ' + removed;
 }
+
+let _lastPrivacyCounts = {};
+const _auditState = { period: 'all', result: '', admin: 'all', search: '' };
+
+function _escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function _downloadBlob(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 100);
+}
+
+window.loadAuditRecords = async function loadAuditRecords() {
+  const table = document.getElementById('privacy-audit-table');
+  if (!table) return;
+  try {
+    const qs = new URLSearchParams({
+      period: _auditState.period,
+      result: _auditState.result,
+      admin: _auditState.admin,
+      search: _auditState.search,
+      limit: '200',
+    });
+    const res = await fetch('/api/privacy/audit?' + qs.toString(), { cache: 'no-store' });
+    const data = await res.json();
+    if (!data || data.status !== 'ok') return;
+    const rows = Array.isArray(data.records) ? data.records : [];
+    if (!rows.length) {
+      table.innerHTML = '<div class="rr"><span class="nm" style="color:var(--t4)">Записей аудита по выбранному фильтру нет</span><span class="vv">0</span></div>';
+      return;
+    }
+    const resCls = (r) => r === 'ok' ? 'ok' : (r === 'error' || r === 'denied' || r === 'timeout' ? 'danger' : 'warn');
+    table.innerHTML = rows.map(r => {
+      const ts = r.ts ? new Date(r.ts).toLocaleString('ru-RU') : '—';
+      const adm = r.require_admin ? ' · админ' : '';
+      return `<div class="rr"><span class="nm">${_escHtml(r.command_name)} <span style="color:var(--t4);font-size:12px;">· ${ts}${adm}</span></span><span class="vv"><span class="badge2 ${resCls(r.result)}">${_escHtml(r.result)}</span></span></div>`;
+    }).join('');
+  } catch (e) {
+    console.error('loadAuditRecords failed:', e);
+  }
+};
+
+window.loadPrivacyData = async function loadPrivacyData() {
+  try {
+    const res = await fetch('/api/privacy/overview', { cache: 'no-store' });
+    const data = await res.json();
+    if (data && data.status === 'ok') {
+      const sz = data.sizes || {};
+      for (const k of ['settings', 'db', 'stt', 'tts', 'wake', 'llm', 'logs', 'backups', 'drafts', 'total']) {
+        const el = document.getElementById('priv-sz-' + k);
+        if (el && sz[k] !== undefined) el.textContent = sz[k];
+      }
+      const c = data.counts || {};
+      _lastPrivacyCounts = c;
+      const countsEl = document.getElementById('privacy-db-counts');
+      if (countsEl) {
+        countsEl.textContent = `Записей в таблицах — Команды: ${c.commands ?? 0}, История: ${c.history ?? 0}, Аудит: ${c.audit ?? 0}, Буфер обмена: ${c.clipboard_history ?? 0}, Таймеры: ${c.timers ?? 0}, Переменные: ${c.variables ?? 0}, Версии команд: ${c.command_versions ?? 0}, Модели: ${c.models ?? 0}.`;
+      }
+      const secEl = document.getElementById('privacy-secrets-list');
+      if (secEl) {
+        const secrets = Array.isArray(data.secrets) ? data.secrets : [];
+        if (secrets.length) {
+          secEl.innerHTML = secrets.map(s => `<div class="rr"><span class="nm">${_escHtml(s.title)}</span><span class="vv"><span class="badge2 ok">ключ сохранён</span></span></div>`).join('');
+        } else {
+          secEl.innerHTML = '<div class="rr"><span class="nm" style="color:var(--t4)">Сохранённых ключей пока нет</span><span class="vv">—</span></div>';
+        }
+      }
+    }
+  } catch (e) {
+    console.error('loadPrivacyData failed:', e);
+  }
+  loadAuditRecords();
+};
+
+(function initPrivacyControls() {
+  const wireSimple = (id, url, confirmMsg, okFallback) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('click', async () => {
+      const msg = typeof confirmMsg === 'function' ? confirmMsg() : confirmMsg;
+      if (!confirm(msg)) return;
+      el.disabled = true;
+      try {
+        const res = await fetch(url, { method: 'POST' });
+        const d = await res.json();
+        if (res.ok && d.status === 'ok') {
+          say(d.message || okFallback);
+          loadPrivacyData();
+        } else {
+          say('Ошибка: ' + (d.error || 'сбой'), 'warn');
+        }
+      } catch (e) {
+        say('Ошибка: ' + e, 'warn');
+      } finally {
+        el.disabled = false;
+      }
+    });
+  };
+  wireSimple('btn-delete-history', '/api/privacy/clear-history', () => `Удалить всю историю команд? Будет удалено записей: ${_lastPrivacyCounts.history ?? '?'}. Это действие необратимо.`, 'История команд удалена');
+  wireSimple('btn-clear-clipboard', '/api/privacy/clear-clipboard', () => `Очистить всю историю буфера обмена (включая закреплённые)? Будет удалено записей: ${_lastPrivacyCounts.clipboard_history ?? '?'}.`, 'Буфер обмена очищен');
+  wireSimple('btn-clear-models-cache', '/api/privacy/clear-cache', 'Очистить временные файлы и кэш загрузки моделей?', 'Кэш моделей очищен');
+  wireSimple('btn-delete-logs', '/api/privacy/delete-logs', 'Удалить файлы логов из папки logs? Текущий занятый файл может остаться.', 'Логи удалены');
+
+  const btnResetProf = document.getElementById('btn-reset-profile');
+  if (btnResetProf) {
+    btnResetProf.addEventListener('click', async () => {
+      const typed = prompt('Для полного сброса данных профиля (история, аудит, буфер, переменные, таймеры, версии команд) введите слово: СБРОС');
+      if (typed !== 'СБРОС') {
+        if (typed !== null) say('Сброс отменён: нужно ввести точное слово «СБРОС»', 'warn');
+        return;
+      }
+      btnResetProf.disabled = true;
+      try {
+        const res = await fetch('/api/privacy/reset-profile', { method: 'POST' });
+        const d = await res.json();
+        if (res.ok && d.status === 'ok') {
+          say(d.message || 'Данные профиля сброшены');
+          loadPrivacyData();
+        } else {
+          say('Ошибка: ' + (d.error || 'сбой'), 'warn');
+        }
+      } catch (e) {
+        say('Ошибка: ' + e, 'warn');
+      } finally {
+        btnResetProf.disabled = false;
+      }
+    });
+  }
+
+  const wireExportAudit = (id, fmt) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/privacy/export-audit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ format: fmt, ..._auditState }),
+        });
+        const d = await res.json();
+        if (!res.ok || d.status !== 'ok') {
+          say('Ошибка экспорта аудита: ' + (d.error || 'сбой'), 'warn');
+          return;
+        }
+        const stamp = new Date().toISOString().slice(0, 10);
+        if (fmt === 'csv') {
+          _downloadBlob(`ayris-audit-${stamp}.csv`, '\uFEFF' + (d.csv || ''), 'text/csv;charset=utf-8');
+        } else {
+          _downloadBlob(`ayris-audit-${stamp}.json`, JSON.stringify(d.records || [], null, 2), 'application/json;charset=utf-8');
+        }
+        say(`Экспортировано записей аудита: ${d.count ?? 0}`);
+      } catch (e) {
+        say('Ошибка экспорта: ' + e, 'warn');
+      }
+    });
+  };
+  wireExportAudit('btn-export-audit-csv', 'csv');
+  wireExportAudit('btn-export-audit-json', 'json');
+
+  const wireAuditSel = (id, key) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    sel.querySelectorAll('.sel-menu button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        _auditState[key] = btn.dataset.val ?? '';
+        loadAuditRecords();
+      });
+    });
+  };
+  wireAuditSel('sel-audit-period', 'period');
+  wireAuditSel('sel-audit-result', 'result');
+  wireAuditSel('sel-audit-admin', 'admin');
+
+  const auditSearch = document.getElementById('input-audit-search');
+  if (auditSearch) {
+    let t = null;
+    auditSearch.addEventListener('input', () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        _auditState.search = auditSearch.value.trim();
+        loadAuditRecords();
+      }, 250);
+    });
+  }
+})();
 
 // Accent change callback from Qt
 if (!window.ayrisAPI) window.ayrisAPI = {};
@@ -11040,12 +11804,150 @@ window.ayrisAPI.onAccentChanged = function(hex) {
   say('Выбран цвет: ' + hex);
 };
 
+window.syncOverlayToAvatars = function syncOverlayToAvatars(ov) {
+  if (!ov || typeof ov !== 'object') return;
+  if (ov.avatar === 'icosa' || ov.avatar === 'sphere') {
+    if (typeof syncAvatarButtons === 'function') syncAvatarButtons(ov.avatar);
+    const curShown = !document.getElementById('hero-icosa')?.hidden ? 'icosa' : 'sphere';
+    if (curShown !== ov.avatar && typeof setHomeHero === 'function') setHomeHero(ov.avatar);
+  }
+  if (window._icosaAPI && typeof window._icosaAPI.setIcosaConfig === 'function') {
+    try {
+      window._icosaAPI.setIcosaConfig({
+        opacity: ov.icosa_opacity,
+        calmSpin: ov.icosa_calm_spin,
+        flip: {
+          listen: { h: ov.icosa_listen_rot_h, v: ov.icosa_listen_rot_v },
+          think: { h: ov.icosa_think_rot_h, v: ov.icosa_think_rot_v },
+        },
+        twist: {
+          calm: ov.icosa_calm_twist,
+          listen: ov.icosa_listen_twist,
+          think: ov.icosa_think_twist,
+          speak: ov.icosa_speak_twist,
+        },
+        dockVariant: ov.icosa_dock_variant,
+        palette: ov.icosa_palette,
+      });
+      if (typeof ov.target_fps === 'number' && window._icosaAPI.setFps) {
+        window._icosaAPI.setFps(ov.target_fps);
+      }
+    } catch(_) {}
+  }
+  const sphF = document.querySelector('#hero-sphere iframe');
+  if (sphF && sphF.contentWindow && sphF.contentWindow.setSphereConfig) {
+    try {
+      sphF.contentWindow.setSphereConfig({
+        rotationSpeed: ov.rotation_speed,
+        pulseAmp: ov.pulse_amplitude,
+        waveIntensity: ov.wave_intensity,
+      });
+    } catch(_) {}
+  }
+  if (typeof syncHeroMotion === 'function') syncHeroMotion();
+};
+
+window.syncSttModelNotice = async function syncSttModelNotice() {
+  const notice = document.getElementById('stt-missing-model-notice');
+  if (!notice) return;
+  const stt = window._currentAyrisSettings?.voice?.stt;
+  if (!stt || stt.mode === 'online') {
+    notice.style.display = 'none';
+    return;
+  }
+  try {
+    const res = await fetch('/api/models/list', { cache: 'no-store' });
+    const data = await res.json();
+    const installed = Array.isArray(data?.installed) ? data.installed : [];
+    const hasEngineModel = installed.some(m => m.kind === 'stt' && String(m.engine || '').toLowerCase() === String(stt.offline_engine || '').toLowerCase());
+    notice.style.display = hasEngineModel ? 'none' : 'flex';
+  } catch(_) {}
+};
+
+// Live FPS readout while #sp-overlay is visible
+let _ovFpsRaf = null;
+function startOverlayFpsProbe() {
+  const out = document.getElementById('overlay-perf-readout');
+  if (!out || _ovFpsRaf !== null) return;
+  let frames = 0, start = performance.now();
+  const step = (now) => {
+    const overlayActive = document.getElementById('settings')?.classList.contains('show') && document.getElementById('sp-overlay')?.classList.contains('active');
+    if (!overlayActive || document.hidden) { _ovFpsRaf = null; return; }
+    frames++;
+    const elapsed = now - start;
+    if (elapsed >= 500) {
+      const fps = Math.round((frames * 1000) / elapsed);
+      const ms = (elapsed / frames).toFixed(1);
+      const engine = !document.getElementById('hero-icosa')?.hidden ? 'Икосаэдр · WebGL' : 'Сфера · WebGL';
+      out.textContent = `${fps} к/с · ${ms} мс/кадр · ${engine}`;
+      frames = 0; start = now;
+    }
+    _ovFpsRaf = requestAnimationFrame(step);
+  };
+  _ovFpsRaf = requestAnimationFrame(step);
+}
+
 // Hook into openSP and settings opening to reload settings
 const origOpenSP = window.openSP;
 window.openSP = function(key) {
   if (typeof origOpenSP === 'function') origOpenSP(key);
   loadAllSettings();
+  if (key === 'privacy' && typeof window.loadPrivacyData === 'function') window.loadPrivacyData();
+  if (key === 'hotkeys') {
+    if (typeof window.loadHotkeysTab === 'function') window.loadHotkeysTab();
+    if (typeof window.checkInterceptionStatus === 'function') window.checkInterceptionStatus();
+  }
+  if (key === 'profiles' && typeof loadProfilesData === 'function') loadProfilesData();
+  if (key === 'commands' && typeof loadCommandsData === 'function') loadCommandsData();
+  if (key === 'overlay') startOverlayFpsProbe();
+  if (key === 'voice' && typeof window.syncSttModelNotice === 'function') window.syncSttModelNotice();
+  if (key === 'ai' && typeof window.updateAiRamBadges === 'function') window.updateAiRamBadges();
+  if (key === 'devtools' && typeof window.loadDevToolsMeasurements === 'function') window.loadDevToolsMeasurements();
 };
+
+let weatherLoaded = false;
+let weatherRetryTimer = null;
+async function updateWeatherChip() {
+  const chip = document.getElementById('weather-chip');
+  const tempEl = document.getElementById('weather-temp');
+  const condEl = document.getElementById('weather-cond');
+  const iconEl = document.getElementById('weather-icon');
+  if (!chip || !tempEl || !condEl || document.hidden) return;
+  clearTimeout(weatherRetryTimer);
+  try {
+    const res = await fetch('/api/system/weather', { signal: AbortSignal.timeout(15000) });
+    const d = await res.json();
+    if (!res.ok || !d || d.status !== 'ok' || d.temperature_c === null || d.temperature_c === undefined) {
+      if (!weatherLoaded) chip.style.display = 'none';
+      weatherRetryTimer = setTimeout(updateWeatherChip, 30000);
+      return;
+    }
+    const t = Math.round(Number(d.temperature_c));
+    tempEl.textContent = (t > 0 ? '+' : '') + t + '°';
+    const cond = String(d.condition_ru || '').trim();
+    condEl.textContent = cond ? (cond.charAt(0).toUpperCase() + cond.slice(1)) : '';
+    const code = Number(d.code);
+    let svg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19"/></svg>';
+    if ([95, 96, 99].includes(code)) {
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 15a4 4 0 0 1 0-8 5 5 0 0 1 9.8-1A3.5 3.5 0 0 1 18 15"/><path d="m13 13-2 4h3l-2 4"/></svg>';
+    } else if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 15a4 4 0 0 1 0-8 5 5 0 0 1 9.8-1A3.5 3.5 0 0 1 18 15"/><path d="M9 18h.01M12 19h.01M15 18h.01"/></svg>';
+    } else if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 15a4 4 0 0 1 0-8 5 5 0 0 1 9.8-1A3.5 3.5 0 0 1 18 15"/><path d="M9 17l-1 3M13 17l-1 3M17 17l-1 3"/></svg>';
+    } else if ([2, 3, 45, 48].includes(code)) {
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 18h11a4 4 0 0 0 .5-7.97A5.5 5.5 0 0 0 7 9a4 4 0 0 0-1 9z"/></svg>';
+    }
+    if (iconEl) iconEl.innerHTML = svg;
+    chip.title = d.summary || `${d.city || ''} ${tempEl.textContent} ${condEl.textContent}`.trim();
+    chip.style.display = 'inline-flex';
+    weatherLoaded = true;
+  } catch (_) {
+    if (!weatherLoaded) chip.style.display = 'none';
+    weatherRetryTimer = setTimeout(updateWeatherChip, 30000);
+  }
+}
+setTimeout(updateWeatherChip, 1200);
+setInterval(updateWeatherChip, 10 * 60 * 1000);
 
 // Initialise settings and listeners
 initActionButtons();
@@ -12220,7 +13122,7 @@ import * as THREE from 'three';
   function frame(now) {
     rafId = requestAnimationFrame(frame);
     const dt = (now - last) / 1000;
-    const minDt = targetFps > 0 ? 1 / targetFps : 0;
+    const minDt = targetFps > 0 ? Math.max(0, 1 / targetFps - 0.002) : 0;
     if (dt < minDt) return;
     last = now;
     tick(Math.min(dt, 0.1));
@@ -12246,7 +13148,7 @@ import * as THREE from 'three';
   icosaAPI.setAnimations = function (on) {
     animations = !!on;
     if (animations) startLoop();
-    else { stopLoop(); tick(0); }     // один статичный кадр
+    else { stopLoop(); if (!window._appPaused) tick(0); }     // один статичный кадр только когда окно видимо
   };
   icosaAPI.setPointCount = function () { /* топология фиксирована: 20 граней */ };
   icosaAPI.setBackground = function (color) {
@@ -12257,9 +13159,6 @@ import * as THREE from 'three';
     void color;
     scene.background = null;
     renderer.setClearColor(0x000000, 0);
-  };
-  icosaAPI.setPanel = function (v) {
-    const _p = document.getElementById('panel'); if (_p) _p.style.display = v ? 'flex' : 'none';
   };
   // маркеры помеченной вершины/граней (в приложении обычно выключены)
   icosaAPI.setMarks = function (on) { markGroup.visible = !!on; };

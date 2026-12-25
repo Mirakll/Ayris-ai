@@ -276,7 +276,9 @@
 
   const clock = new THREE.Clock();
   const damp = (a, b, l) => a + (b - a) * l;
-  let micLevel = 0, rafId = null, intervalId = null, lastTick = 0, alive = true;
+  let micLevel = 0, rafId = null, intervalId = null, lastTick = 0, alive = true, animationsEnabled = true;
+  let rotSpeedMult = 1.0, pulseMult = 1.0, waveMult = 1.0;
+  let activeTheme = 'dark_purple';
   const perfNow = () => (window.performance && performance.now) ? performance.now() : Date.now();
   function tick() {
     const dt = clock.getDelta(), t = clock.elapsedTime;
@@ -285,28 +287,23 @@
       current[key] = damp(current[key], target[key], k);
     current.colorA.lerp(target.colorA, k); current.colorB.lerp(target.colorB, k); current.edge.lerp(target.edge, k);
     uniforms.uTime.value = t; uniforms.uAmp.value = current.amp; uniforms.uFreq.value = current.freq;
-    uniforms.uSpeed.value = current.speed; uniforms.uWaveAmp.value = current.waveAmp;
+    uniforms.uSpeed.value = current.speed; uniforms.uWaveAmp.value = current.waveAmp * waveMult;
     uniforms.uWaveFreq.value = current.waveFreq; uniforms.uTwist.value = current.twist;
     uniforms.uJitter.value = current.jitter;
     uniforms.uColorA.value.copy(current.colorA); uniforms.uColorB.value.copy(current.colorB);
     uniforms.uColorEdge.value.copy(current.edge);
     if (micLevel > 0) uniforms.uAmp.value = current.amp + micLevel * 0.05;
-    uniforms.uBreath.value = Math.sin(t * modeMeta.breathHz * Math.PI * 2) * modeMeta.breathAmp;
-    group.rotation.y += modeMeta.spin * dt;
+    uniforms.uBreath.value = Math.sin(t * modeMeta.breathHz * Math.PI * 2) * modeMeta.breathAmp * pulseMult;
+    group.rotation.y += modeMeta.spin * rotSpeedMult * dt;
     camera.getWorldPosition(uniforms.uCamPos.value);
     bloom.strength = current.bloom;
     composer.render();
   }
   function renderFrozenFrame() { camera.getWorldPosition(uniforms.uCamPos.value); composer.render(); }
   function frame() { lastTick = perfNow(); tick(); }
-  // Драйвер анимации. RAF даёт плавность, НО во вложенном iframe некоторых вебвью
-  // (панель предпросмотра, отдельное окно, приложение) RAF душится до нуля — тогда
-  // сфера не рисуется вовсе или пропадает при ресайзе. Дублируем таймером-сторожем:
-  // если RAF молчит >100 мс, кадры гонит setInterval (в видимом окне ~30 к/с, в
-  // фоне ~1 к/с, но никогда не ноль). Когда RAF работает — сторож простаивает.
-  function rafLoop() { if (!alive) return; rafId = requestAnimationFrame(rafLoop); frame(); }
+  function rafLoop() { if (!alive || !animationsEnabled) { rafId = null; return; } rafId = requestAnimationFrame(rafLoop); frame(); }
   rafLoop();
-  intervalId = setInterval(() => { if (alive && perfNow() - lastTick > 100) frame(); }, 1000 / 30);
+  intervalId = setInterval(() => { if (alive && animationsEnabled && perfNow() - lastTick > 100) frame(); }, 1000 / 30);
   setMode(START_MODE);
 
   // Заморозку кадра включаем ТОЛЬКО в галерее (home/index.html), где десяток
@@ -364,6 +361,46 @@
   window.setFill = (v) => { uniforms.uFill.value = Math.max(0, Number(v) || 0); };
   window.setLevel = (v) => { micLevel = Math.max(0, Math.min(1, Number(v) || 0)); };
   window.setBackground = (hex) => { if (!hex) { scene.background = null; renderer.setClearColor(0x000000, 0); } else { const c = new THREE.Color(hex); scene.background = c; renderer.setClearColor(c, 1); } };
+  window.setAnimations = (on) => {
+    const next = Boolean(on);
+    if (animationsEnabled === next) return;
+    animationsEnabled = next;
+    if (animationsEnabled) {
+      clock.getDelta();
+      if (alive && rafId === null) rafLoop();
+    } else {
+      if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+      renderFrozenFrame();
+    }
+  };
+  window.setTheme = (theme) => {
+    activeTheme = String(theme || 'dark_purple');
+    const isDark = activeTheme === 'dark';
+    const pal = isDark
+      ? { a: '#52525c', b: '#d4d4dc', e: '#f4f4f8' }
+      : { a: COL_A, b: COL_B, e: COL_E };
+    for (const k of ['calm', 'listening', 'thinking', 'speaking']) {
+      if (MODES[k]) { MODES[k].colorA = pal.a; MODES[k].colorB = pal.b; MODES[k].edge = pal.e; }
+    }
+    const m = MODES[Object.keys(MODES).find(n => MODES[n] === modeMeta) || 'calm'];
+    target = flatten(m);
+    if (!animationsEnabled) {
+      current.colorA.copy(target.colorA);
+      current.colorB.copy(target.colorB);
+      current.edge.copy(target.edge);
+      uniforms.uColorA.value.copy(current.colorA);
+      uniforms.uColorB.value.copy(current.colorB);
+      uniforms.uColorEdge.value.copy(current.edge);
+      renderFrozenFrame();
+    }
+  };
+  window.setSphereConfig = (cfg) => {
+    if (!cfg || typeof cfg !== 'object') return;
+    if (typeof cfg.rotationSpeed === 'number') rotSpeedMult = Math.max(0, cfg.rotationSpeed);
+    if (typeof cfg.pulseAmp === 'number') pulseMult = Math.max(0, cfg.pulseAmp);
+    if (typeof cfg.waveIntensity === 'number') waveMult = Math.max(0, cfg.waveIntensity);
+    if (!animationsEnabled) renderFrozenFrame();
+  };
   </script>
 </body>
 </html>
